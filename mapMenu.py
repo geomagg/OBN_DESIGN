@@ -1,0 +1,4191 @@
+import sys,os,shutil,struct,statistics
+from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayout,
+                             qApp, QApplication, QLabel, QPushButton,QLCDNumber, QSlider, 
+                             QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
+                             QMessageBox, QColorDialog, QStatusBar, QInputDialog,
+                             QDockWidget, QWidget, QProgressDialog, QDialog)
+from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
+from PyQt5.QtCore import Qt, QDateTime
+from PyQt5.QtPrintSupport import QPrinter
+from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify, 
+                      QgisInterface,QgsMapToolIdentify)
+from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRasterLayer, QgsRaster,
+                       QgsDistanceArea,QgsColorRampShader,QgsRasterShader,
+                       QgsMarkerSymbol,QgsSingleSymbolRenderer,QgsSingleBandPseudoColorRenderer,
+                       QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,
+                       QgsFillSymbol,QgsRendererRange,QgsGraduatedSymbolRenderer,
+                       QgsSimpleFillSymbolLayer,
+                       QgsWkbTypes)
+from map_tool import ConnectTool
+from map_tool import infoTool
+from map_tool import RectSelectTool
+import math
+import time
+import urllib.parse
+import json
+import icons
+
+# Binary format for the CMP cache file: 4-byte magic + a fixed header
+# (extent + max offset, as 5 doubles) + one 32-byte record (mx,my,offset,
+# azimuth as 4 doubles) per source-receiver pair. Reading/writing raw
+# bytes like this is much faster than parsing a CSV line by line, and the
+# file is smaller on disk too.
+CMP_MAGIC = b'CMP1'
+CMP_HEADER_FMT = '<5d'   # xmin, xmax, ymin, ymax, max_offset
+CMP_HEADER_SIZE = struct.calcsize(CMP_HEADER_FMT)
+CMP_RECORD_FMT = '<4d'   # mx, my, offset, azimuth
+CMP_RECORD_SIZE = struct.calcsize(CMP_RECORD_FMT)
+
+APP_VERSION = "2.6"
+APP_PROJECT = "UFF / SHELL"
+
+# Small JSON file, next to mapMenu.py, holding persisted app settings --
+# currently just input_dir/output_dir (see _loadParams/_saveParams). Kept
+# next to the script itself (not inside input_dir/output_dir) so it isn't
+# affected by changing either of those.
+PARAMS_FILENAME = "obn_design_params.json"
+
+# GISIS logo image, expected next to mapMenu.py -- used as the window/
+# taskbar icon and as a corner overlay on the map canvas. If the file is
+# missing, the app runs normally with no logo shown (see __init__/initUI).
+LOGO_FILENAME = "gisis_logo.png"
+
+HELP_HTML = """
+<h2>OBN Design -- Manual rapido</h2>
+<p>Ferramenta para desenho e QC de aquisicao sismica OBN: plotagem de nodes,
+shots, sail lines e poligonos de area, alem de calculo de fold, azimute e
+diagramas offset-azimute.</p>
+
+<h3>Barra de ferramentas</h3>
+<ul>
+<li><b>Pan / Zoom in / Zoom out / Full extent</b> -- navegacao basica no mapa.</li>
+<li><b>Connect</b> -- clique em dois pontos no mapa; mostra distancia (km) e
+azimute (graus) entre eles.</li>
+<li><b>Select Area</b> -- arraste um retangulo no mapa; mostra quantos
+<i>nodes</i> e <i>shots</i> caem dentro dele.</li>
+<li><b>Info tool</b> -- clique numa feicao pra ver seus atributos
+(linha/estacao, X/Y).</li>
+</ul>
+
+<h3>Menu Layers</h3>
+<p>Carregar camadas manualmente, por shapefile (<i>Shape_files</i>) ou por
+arquivo texto delimitado (<i>txtfiles</i>): Nodes, Shots, Sail, Grid, Node
+Polygon, Shot Polygon. Os poligonos (pol2/polshot) sao montados
+automaticamente a partir de uma lista ordenada de vertices. Recarregar
+qualquer uma dessas camadas <b>substitui</b> a anterior (nao fica a antiga
+"escondida" por baixo) e ja exibe a nova automaticamente.</p>
+<p><i>pol2.txt</i> e <i>polshot.txt</i>/<i>pol3.txt</i> sao carregados e
+exibidos automaticamente ao abrir o programa, se estiverem na pasta de
+dados (se algum desses arquivos nao existir ou for invalido, o programa
+abre normalmente sem ele). <i>Nodes/Shots/Sail/Grid</i> precisam ser
+carregados manualmente pelo menu Layers.</p>
+<p>Ao carregar Nodes, Shots ou Sail manualmente (shapefile ou txt), o
+programa pergunta <b>"Quer entrar com o azimute e o espacamento X/Y das
+linhas?"</b>. Respondendo <i>Sim</i>, voce informa diretamente a direcao
+real das linhas (azimute, 0 = Norte, sentido horario) e os espacamentos X
+(ao longo da linha) e Y (entre linhas) -- esses valores passam a ser
+usados tal e qual no <b>Survey Report</b>, em vez de o programa tentar
+medi-los a partir da geometria carregada (o que e menos confiavel com
+dados reais: uma estacao faltando, ruido de coordenadas ou efeitos de
+borda perto de um poligono irregular podem distorcer a medida). Cancelar
+qualquer um dos campos individualmente volta a medir/estimar so aquele
+valor a partir da geometria; respondendo <i>Nao</i> à pergunta inicial,
+tudo e medido/estimado automaticamente, como antes. Camadas geradas pelo
+<b>Design > Gerar Nodes/Shots</b> ja guardam azimute e espacamento
+usados automaticamente, sem perguntar de novo.</p>
+
+<h3>Menu View</h3>
+<p>Checkboxes pra mostrar/esconder cada camada carregada (nodes, shots,
+sail, grid, poligonos, raster de batimetria, fold map, azimuth map).</p>
+
+<h3>Menu Layer Preferences</h3>
+<p>Cor e tamanho de nodes/shots/sail; cor e espessura de linha dos poligonos;
+transparencia e legenda de cores do fold map e do azimuth map.</p>
+
+<h3>Menu Preferences</h3>
+<ul>
+<li><b>Background color</b> -- cor de fundo do canvas.</li>
+<li><b>Diretorio de dados</b> -- pasta padrao aberta pelos dialogos de
+"Open file" do menu Layers. Configure aqui a pasta onde estao seus arquivos
+de nodes/shots/etc, pra nao precisar navegar toda vez.</li>
+</ul>
+
+<h3>Menu Design</h3>
+<ul>
+<li><b>Gerar Nodes (grid no Poligono)</b> -- cria um grid regular de nodes
+dentro do poligono <i>pol2</i> (Node Polygon), a partir do espacamento entre
+nodes na linha (X, padrao 50 m), espacamento entre linhas (Y, padrao 50 m),
+e a direcao das linhas (azimute, 0 = Norte). Opcao de <i>incluir na
+borda</i> e de <i>alternar (escalonar) entre linhas</i> (linhas pares
+deslocadas em dx/2, padrao "tijolo"). Pede onde salvar (sugestao:
+<i>nodes_design.txt</i>) e ja carrega a camada.</li>
+<li><b>Gerar Shots (grid no Poligono)</b> -- mesma logica, dentro do
+poligono <i>polshot</i> (Shot Polygon), gerando a camada de shots (mesmos
+defaults de 50 m). Em vez do escalonamento simples, pergunta o
+<i>numero de fontes do navio</i> (1 a 6) pra simular o padrao de disparo
+flip-flop/flip-flap-flop: cada fonte dispara em rodizio a um intervalo
+fixo -- o "pop" (intervalo real entre disparos de uma mesma fonte) =
+intervalo de tiro / numero de fontes -- deslocando cada linha ao longo do
+rumo por `(indice da linha mod numero de fontes) x pop`. Com 1 fonte nao
+ha escalonamento. Tambem pede onde salvar o shots.txt.
+<p><b>Alem disso, ao gerar Shots, as Sail Lines (linhas de navegacao) sao
+calculadas e salvas automaticamente</b> -- nao existe um item de menu
+separado pra isso, e nenhuma pergunta extra e feita. A logica: uma sail
+line nao e independente das linhas de tiro, ela e definida por elas.
+Reaproveitando os mesmos parametros que voce acabou de informar pro
+Shots:
+  <ul>
+  <li><b>espacamento entre sail lines</b> = numero de fontes x espacamento
+  entre linhas de tiro (ex.: 2 fontes com linhas de tiro a cada 50 m ->
+  sail lines a cada 100 m);</li>
+  <li>cada sail line fica <b>centrada</b> entre seu grupo de linhas de
+  fonte (com 2 fontes: entre as linhas de tiro 1 e 2, depois entre 3 e 4,
+  e assim por diante);</li>
+  <li><b>espacamento entre pontos ao longo da sail line</b> = "pop"
+  (intervalo de tiro / numero de fontes).</li>
+  </ul>
+A numeracao das sail lines (L/S) e independente da numeracao das linhas
+de tiro -- sempre comeca em 1. O resultado e salvo <b>sem pedir
+confirmacao</b>, sempre como <i>sail.txt</i> na pasta de dados
+(sobrescrevendo a versao anterior), e ja carregado como a camada
+<i>sail</i>.</p></li>
+</ul>
+<p>Nodes e Shots tem em comum ainda: <i>Numero da primeira linha/estacao</i>
+(numeracao inicial L/S dos pontos gerados).</p>
+
+<h3>Menu Help</h3>
+<p>Este manual (<b>Manual / Ajuda</b>) e a caixa <b>Sobre</b> (versao do app
+e projeto associado).</p>
+
+<h3>Menu Computations</h3>
+<ul>
+<li><b>Fold Map</b> -- mapa de fold (cobertura CMP) por bin, numa faixa de
+offset escolhida (minimo e maximo).</li>
+<li><b>Azimuth Map</b> -- azimute medio (circular) por bin, na mesma logica
+de bins do Fold Map.</li>
+<li><b>Fold Rose (Azimute)</b> -- diagrama polar offset x azimute: angulo =
+azimute (0 = Norte, sentido horario), raio = offset (aneis), cor = fold.
+Requer a biblioteca <i>matplotlib</i> instalada no Python do QGIS.</li>
+<li><b>Arquivo CMP</b> -- cache em disco (formato binario .cmp, compacto e
+rapido de ler/escrever) dos pares fonte-receptor (midpoint, offset,
+azimute). Gerado e atualizado automaticamente na primeira vez que voce
+calcula Fold/Azimuth/Rose; calculos seguintes com offset menor ou igual ao
+ja calculado reaproveitam o arquivo, sem refazer a busca espacial nem
+estourar memoria em levantamentos grandes (os pares sao gravados direto no
+disco conforme sao calculados, nunca ficam todos na RAM de uma vez). O
+cache e reconhecido automaticamente entre sessoes (mesmo fechando e
+reabrindo o programa) e e invalidado sozinho se voce recarregar
+nodes/shots com dados diferentes. Normalmente voce nao precisa mexer
+neste submenu -- ele existe pra quem quiser gerar/salvar/carregar o cache
+manualmente.</li>
+<li><b>Survey Report (PDF)</b> -- gera um relatorio resumindo as camadas
+<i>nodes</i>, <i>shots</i> e <i>sail</i> que estiverem carregadas no
+momento (cada secao e pulada, com um aviso, se a camada correspondente
+nao estiver carregada). Abre numa <b>janela</b> assim que e calculado,
+alem de ser salvo em <b>PDF</b> (a janela aparece mesmo que voce cancele
+a caixa de salvar o PDF).
+<p>O <b>numero de linhas</b> (nodes/shots/sail) NAO e contado pelo
+atributo "l" do arquivo -- e determinado <b>geometricamente</b>,
+agrupando os pontos pela posicao deles na direcao perpendicular ao
+azimute (real ou estimado). Isso evita contar errado quando o atributo
+"l" do arquivo nao corresponde de fato as linhas fisicas alinhadas com o
+azimute informado (por exemplo, valores repetidos, fora de ordem, ou uma
+linha fisica dividida em varios valores de "l"). O espacamento X (ao
+longo da linha) e Y (entre linhas) usa, por padrao, o valor
+<b>informado</b> ao carregar a camada (Design, ou a pergunta de
+azimute/espacamento do menu Layers) -- e so tenta <b>medir</b> a partir
+da geometria quando nenhum valor foi informado, projetando cada
+distancia na direcao real do azimute (e na sua perpendicular, pra Y) e
+usando a <b>mediana</b> dos espacamentos individuais (nao a media),
+robusta a estacoes faltando ou ruido de coordenadas. O relatorio marca,
+pra cada camada, se o azimute e o espacamento X/Y usados foram
+"informados" ou "medidos/estimados".</p>
+Para nodes: area do poligono (<i>pol2</i>), numero de nodes,
+<b>densidade de nodes (nodes/km&sup2;)</b>, espacamento X/Y, numero de
+linhas, <b>numero maximo e minimo de nodes por linha</b>, km total e
+comprimento medio das linhas. Para Fontes (shots): os mesmos itens
+(poligono <i>polshot</i>, densidade em shots/km&sup2;, maximo/minimo de
+shots por linha), mais o <b>tempo de contaminacao</b> (= "pop", intervalo
+real entre disparos, dividido pela velocidade do navio) -- sem o tempo
+estimado de navegacao (que fica concentrado na secao de Sail Lines, ja
+que e o navio que efetivamente navega). Para Sail Lines: numero de
+pontos, espacamento X/Y, numero de linhas, km total e comprimento medio
+(sem area de poligono, ja que reaproveita o poligono de Shots), mais o
+tempo total navegando as sail lines, o numero de mudancas de linha, o
+tempo total de mudanca de linha/virada (numero de mudancas x tempo medio
+por mudanca) e o tempo total estimado (soma dos dois) -- todos os tempos
+em horas, com os dias equivalentes entre parenteses (1 dia = 24 h). Pede
+a velocidade do navio (nos) e o tempo medio de mudanca de linha (minutos)
+antes de calcular, e depois onde salvar o PDF.</li>
+</ul>
+
+<h3>Dica de fluxo de trabalho</h3>
+<ol>
+<li>Configure o <b>Diretorio de dados</b> (Preferences) apontando pra pasta
+dos seus arquivos.</li>
+<li>Carregue Nodes, Shots e Sail (ou Grid, se precisar) pelo menu Layers --
+ou use <b>Design > Gerar Nodes/Shots</b> pra criar um grid novo dentro do
+poligono (Gerar Shots ja gera as Sail Lines junto, automaticamente).</li>
+<li>Ajuste cores/tamanhos em Layer Preferences, se quiser.</li>
+<li>Calcule Fold Map, Azimuth Map ou Fold Rose em Computations -- o cache
+
+CMP cuida de deixar os calculos seguintes rapidos.</li>
+<li>Gere o <b>Survey Report (PDF)</b> em Computations pra um resumo final
+(area, contagens, espacamento, km e tempo estimado das sail lines).</li>
+</ol>
+"""
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        QMainWindow.__init__(self)
+        self.setWindowTitle("OBN Design v%s" % APP_VERSION)
+        self.setGeometry(500, 500, 1400, 800)
+        self.project = QgsProject()
+        global curr_dir
+        curr_dir = os.path.dirname(os.path.realpath(__file__))
+
+        # GISIS logo -- window/taskbar icon, plus a corner overlay on the
+        # map canvas set up in initUI(). The image ships next to
+        # mapMenu.py (LOGO_FILENAME); if it's missing, the app runs
+        # normally with no logo shown.
+        self.logo_path = os.path.join(curr_dir, LOGO_FILENAME)
+        if os.path.exists(self.logo_path):
+            self.setWindowIcon(QIcon(self.logo_path))
+
+        # Line azimuth/spacing known for each layer, used by
+        # _layerLineStats/Survey Report to report line-to-line spacing
+        # precisely instead of guessing it from the geometry. Set
+        # automatically when a layer is generated by Design > Gerar
+        # Nodes/Shots (already known exactly then), or asked explicitly
+        # when a nodes/shots/sail layer is loaded manually via the
+        # Layers menu (see _askLineGeometry). None means "measure/
+        # estimate automatically from the geometry", same as before this
+        # feature existed.
+        self.nodesAzimuth = None
+        self.nodesDx = None
+        self.nodesDy = None
+        self.shotsAzimuth = None
+        self.shotsDx = None
+        self.shotsDy = None
+        self.sailAzimuth = None
+        self.sailDx = None
+        self.sailDy = None
+
+        # input_dir: default folder shown by the "Open file" dialogs (Layers
+        # menu) and used to auto-load pol2.txt/polshot.txt at startup.
+        # output_dir: default folder where generated/computed files are
+        # saved (design grids, sail.txt, cmp_cache.cmp, survey_report.pdf).
+        # nodesIncludeBoundary/shotsIncludeBoundary: whether Design > Gerar
+        # Nodes/Shots includes points that fall exactly on the polygon's
+        # boundary line (True) or only strictly inside it (False) --
+        # previously asked every single time via a Yes/No dialog; now a
+        # persisted default, changeable via Preferences, so it's not
+        # asked on every run.
+        # nodesDesign*/shotsDesign*: the dx/dy/azimuth/start_line/
+        # start_station/stagger (nodes) or n_sources/use_halo (shots)
+        # parameters used by Design > Gerar Nodes/Gerar Shots --
+        # previously asked every run via a series of dialogs; now
+        # persisted defaults, used directly with no dialogs at all
+        # (change them via Design > Nodes Grid (Design) / Shots Grid
+        # (Design)). nodesOutputFilename/shotsOutputFilename: the output
+        # file name each one is saved to (under output_dir), also no
+        # longer asked via a "Save as" dialog.
+        # All of these are persisted in a small params file (see
+        # _loadParams/_saveParams) so they survive across restarts;
+        # change them via the Preferences/Design menus.
+        self.input_dir = curr_dir
+        self.output_dir = curr_dir
+        self.nodesIncludeBoundary = True
+        self.shotsIncludeBoundary = True
+        self.nodesDesignDx = 50.0
+        self.nodesDesignDy = 50.0
+        self.nodesDesignAzimuth = 0.0
+        self.nodesDesignStartLine = 1
+        self.nodesDesignStartStation = 1
+        self.nodesDesignStagger = False
+        self.nodesOutputFilename = "nodes_design.txt"
+        self.shotsDesignDx = 50.0
+        self.shotsDesignDy = 50.0
+        self.shotsDesignAzimuth = 0.0
+        self.shotsDesignStartLine = 1
+        self.shotsDesignStartStation = 1
+        self.shotsDesignNSources = 2
+        self.shotsDesignUseHalo = False
+        self.shotsOutputFilename = "shots_design.txt"
+
+        # default layer styling (color/size/transparency/legend
+        # visibility), can be changed via Layer Preferences menu -- also
+        # persisted in the params file (see _loadParams/_saveParams
+        # below), so set BEFORE calling _loadParams() so a saved value
+        # properly overrides the hardcoded default here, not the other
+        # way around.
+        self.nodesColor = QColor(255, 0, 0)
+        self.nodesSize = 3
+        self.shotsColor = QColor(0, 0, 255)
+        self.shotsSize = 2
+        self.sailColor = QColor(0, 100, 0)
+        self.sailSize = 1
+        self.polNodeColor = QColor(4, 126, 14)
+        self.polNodeOutlineWidth = 0.5
+        self.polShotColor = QColor(128, 128, 255)
+        self.polShotOutlineWidth = 0.5
+        self.haloColor = QColor(255, 140, 0)
+        self.haloOutlineWidth = 0.5
+        self.foldOpacity = 0.6
+        self.foldRanges = []
+        self.foldLegendVisible = False
+        self.azimuthOpacity = 0.6
+        self.azimuthRanges = []
+        self.azimuthLegendVisible = False
+        self.cmp_file = None        # path to the on-disk CMP cache (mx,my,offset,azimuth), or None
+        self.cmp_max_offset = None  # max offset covered by self.cmp_file
+        self.cmp_extent = None      # (xmin, xmax, ymin, ymax) of nodes+shots, for stable binning
+        self.pairs_error = None
+        self.pairs_canceled = False
+        self.pairs_from_cache = False
+
+        # View menu checkboxes -- whether each layer/the statusbar is
+        # shown -- also persisted, so the app reopens with the same
+        # layers checked as when it was closed. Note: viewPolNodeLayer/
+        # viewPolShotLayer are only the STARTING default here -- right
+        # after initUI() runs, the pol2.txt/polshot.txt auto-load block
+        # below still overrides them based on whether that file was
+        # actually found on disk this time (file presence wins over a
+        # stale remembered checkbox state for those two).
+        self.viewStatusbar = True
+        self.viewNodesLayer = False
+        self.viewShotsLayer = False
+        self.viewSailLayer = False
+        self.viewGridLayer = False
+        self.viewPolNodeLayer = False
+        self.viewPolShotLayer = False
+        self.viewHaloLayer = False
+        self.viewRasterBathyLayer = False
+        self.viewFoldLayer = False
+        self.viewAzimuthLayer = False
+
+        self._loadParams()
+
+        self.initUI()
+
+### ---- READING  the file shots.txt, nodes.txt, sail.txt, pol2.txt, pol3.txt, grid.txt
+
+        global lay
+        lay=[]
+
+        # pol2.txt/polshot.txt (below) are auto-loaded from input_dir --
+        # previously this used the process' current working directory
+        # (os.curdir), which could silently differ from input_dir/
+        # data_dir depending on how the app was launched; now both use
+        # the same, explicitly configured folder.
+        curr_d = self.input_dir
+        print ('input_dir', curr_d)
+
+        # nodes.txt, shots.txt, sail.txt e grid.txt NAO sao carregados
+        # automaticamente no startup por escolha do usuario -- use os menus
+        # Layers > Shape_files ou Layers > txtfiles para carrega-los
+        # manualmente quando precisar (carregar nodes/shots/sail assim
+        # tambem pergunta o azimute/espacamento das linhas, ver
+        # _askLineGeometry).
+
+        pol2path = "/pol2.txt"
+        filename = "file://"+curr_d+pol2path
+        uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+        raw_layer = QgsVectorLayer(uri, "pol2", "delimitedtext")
+        pol2_ok = raw_layer.isValid()
+        if pol2_ok:
+            poly_layer = self.toPolygonLayer(raw_layer, "pol2")
+            if poly_layer:
+                lay.append(poly_layer)
+            else:
+                pol2_ok = False
+        # if invalid/unavailable, silently skip -- the app opens fine without it
+
+        pol3path = "/polshot.txt"
+        filename = "file://"+curr_d+pol3path
+        uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+        raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
+        if not raw_layer.isValid():
+            # fallback: some setups name this file "pol3.txt" instead of "polshot.txt"
+            pol3path_alt = "/pol3.txt"
+            filename = "file://"+curr_d+pol3path_alt
+            uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+            raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
+        polshot_ok = raw_layer.isValid()
+        if polshot_ok:
+            poly_layer = self.toPolygonLayer(raw_layer, "polshot")
+            if poly_layer:
+                lay.append(poly_layer)
+            else:
+                polshot_ok = False
+        # if invalid/unavailable, silently skip -- the app opens fine without it
+
+        # show whichever polygons actually loaded; nodes/shots/sail/grid are
+        # only loaded (and shown) once the user brings them in via Layers
+        self.actShowPolNodeLayer.setChecked(pol2_ok)
+        self.actShowPolShotLayer.setChecked(polshot_ok)
+        self.showVisibleMapLayers()
+
+        # reuse a CMP cache left over from a previous run, if one exists
+        # in the data folder (silent -- no popup at startup)
+        self._tryAutoLoadCMPCache(notify=False)
+
+###-----------------------------------------------------------------------------------------
+
+    def initUI(self):
+
+        # status bar
+
+        self.statusbar = self.statusBar()
+        self.statusbar.showMessage('Ready')
+
+        # Canvas
+        frame = QFrame(self)
+        self.setCentralWidget(frame)
+        self.grid_layout = QGridLayout(frame)
+        self.map_canvas = QgsMapCanvas()
+        self.grid_layout.addWidget(self.map_canvas)
+        self.map_canvas.setCanvasColor(QColor(200, 200,200))
+        # performance: cache each layer's rendered image and reuse it across
+        # zoom/pan when the data hasn't changed, and render layers in parallel
+        # -- helps a lot with layers that have many points (like shots)
+        self.map_canvas.setCachingEnabled(True)
+        self.map_canvas.setParallelRenderingEnabled(True)
+#
+#
+        # GISIS logo overlay -- bottom-right corner of the map canvas,
+        # repositioned on resize (see resizeEvent/_positionLogo below).
+        # Mouse-transparent so it never blocks map interaction.
+        self.logoLabel = None
+        if os.path.exists(getattr(self, 'logo_path', '')):
+            logo_pix = QPixmap(self.logo_path)
+            if not logo_pix.isNull():
+                logo_pix = logo_pix.scaledToHeight(96, Qt.SmoothTransformation)
+                self.logoLabel = QLabel(self.map_canvas)
+                self.logoLabel.setPixmap(logo_pix)
+                self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                self.logoLabel.adjustSize()
+                self.logoLabel.raise_()
+                self._positionLogo()
+#
+        # Fold map legend dock (hidden by default)
+        self.foldLegendDock = QDockWidget("Fold Map - Legenda", self)
+        self.foldLegendWidget = QWidget()
+        self.foldLegendLayout = QVBoxLayout()
+        self.foldLegendWidget.setLayout(self.foldLegendLayout)
+        self.foldLegendDock.setWidget(self.foldLegendWidget)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.foldLegendDock)
+        self.foldLegendDock.hide()
+
+        # Azimuth map legend dock (hidden by default)
+        self.azimuthLegendDock = QDockWidget("Azimuth Map - Legenda", self)
+        self.azimuthLegendWidget = QWidget()
+        self.azimuthLegendLayout = QVBoxLayout()
+        self.azimuthLegendWidget.setLayout(self.azimuthLegendLayout)
+        self.azimuthLegendDock.setWidget(self.azimuthLegendWidget)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.azimuthLegendDock)
+        self.azimuthLegendDock.hide()
+
+        # coordinates bar
+        self.lblXY = QLabel()
+        self.lblXY.setFrameStyle(QFrame.Box )
+        self.lblXY.setMinimumWidth( 170 )
+        self.lblXY.setAlignment( Qt.AlignCenter )
+        self.statusbar.setSizeGripEnabled( False )
+        self.statusbar.addPermanentWidget( self.lblXY, 0)
+        self.map_canvas.xyCoordinates.connect(self.showXY)
+
+        # Water depth  bar
+        self.lblDep = QLabel()
+        self.lblDep.setFrameStyle( QFrame.StyledPanel )
+        self.lblDep.setMinimumWidth( 100 )
+        self.statusbar.addPermanentWidget( self.lblDep, 0)
+        self.map_canvas.xyCoordinates.connect(self.showDEP)
+
+        # Scale bar 
+        self.lblScale = QLabel()
+        self.lblScale.setFrameStyle( QFrame.StyledPanel )
+        self.lblScale.setMinimumWidth( 140 )
+        self.statusbar.addPermanentWidget( self.lblScale, 0 )
+        self.map_canvas.scaleChanged.connect(self.showScale)
+
+#  Menu bar
+        menubar = self.menuBar()
+
+        #  File
+        fileMenu = menubar.addMenu('&File')
+
+        openFile = QAction(QIcon(":/icons/open.png"), 'Open', self)
+        openFile.setShortcut('Ctrl+O')
+        openFile.setStatusTip('Open new File')
+        openFile.triggered.connect(self.showDialog)
+
+        exitAct = QAction(QIcon(":/icons/quit.png"), '&Exit', self)
+        exitAct.setShortcut('Ctrl+Q')
+        exitAct.setStatusTip('Exit application')
+        exitAct.triggered.connect(qApp.quit)
+
+        fileMenu.addAction(openFile)
+        fileMenu.addAction(exitAct)
+
+        #  Layers
+
+        # Shapefiles
+        layerMenu = menubar.addMenu('Layers')
+        typeMenu = QMenu('Shape_files', self)
+        typeMenu1 = QMenu('txtfiles', self)
+        typeMenu2 = QMenu('raster files', self)
+
+        readAct = QAction(QIcon(":/icons/nodes.png"), 'Nodes', self)
+        readAct.setShortcut('Ctrl+t')
+        readAct.setStatusTip('Read Nodes file')
+        readAct1 = QAction(QIcon(":/icons/shot.png"),'Shots', self)
+        readAct1.setShortcut('Ctrl+n')
+        readAct1.setStatusTip('Read Shots file')
+        readAct2 = QAction(QIcon(":/icons/sail.png"),'Sail', self)
+        readAct2.setShortcut('Ctrl+s')
+        readAct2.setStatusTip('Read Sail file')
+        readAct3 = QAction(QIcon(":/icons/polygon.png"),'Node Polygon', self)
+        readAct3.setShortcut('Ctrl+p')
+        readAct3.setStatusTip('Read pol2 file')
+        readAct4 = QAction(QIcon(":/icons/polygon.png"),'Shot Polygon', self)
+        readAct4.setShortcut('Ctrl+q')
+        readAct4.setStatusTip('Read polshot file')
+        readAct11 = QAction(QIcon(":/icons/sail.png"),'Grid', self)
+        readAct11.setShortcut('Ctrl+a')
+        readAct11.setStatusTip('Read Grid file')
+
+
+        typeMenu.addAction(readAct)
+        typeMenu.addAction(readAct1)
+        typeMenu.addAction(readAct2)
+        typeMenu.addAction(readAct3)
+        typeMenu.addAction(readAct4)
+        typeMenu.addAction(readAct11)
+
+        layerMenu.addMenu(typeMenu)
+        readAct.triggered.connect(self.ogrNodesInput)
+        readAct1.triggered.connect(self.ogrShotsInput)
+        readAct2.triggered.connect(self.ogrSailInput)
+        readAct3.triggered.connect(self.ogrPol2Input)
+        readAct4.triggered.connect(self.ogrPol3Input)
+        readAct11.triggered.connect(self.ogrGridInput)
+
+
+        # txt files
+        readAct5 = QAction(QIcon(":/icons/nodes.png"), 'Nodes', self)
+        readAct5.setShortcut('Ctrl+i')
+        readAct5.setStatusTip('Read Nodes file')
+        readAct6 = QAction(QIcon(":/icons/shot.png"),'Shots', self)
+        readAct6.setShortcut('Ctrl+j')
+        readAct6.setStatusTip('Read Shots file')
+        readAct7 = QAction(QIcon(":/icons/sail.png"),'Sail', self)
+        readAct7.setShortcut('Ctrl+k')
+        readAct7.setStatusTip('Read Sail file')
+        readAct8 = QAction(QIcon(":/icons/polygon.png"),'Node Polygon', self)
+        readAct8.setShortcut('Ctrl+l')
+        readAct8.setStatusTip('Read pol2 file')
+        readAct9 = QAction(QIcon(":/icons/polygon.png"),'Shot Polygon', self)
+        readAct9.setShortcut('Ctrl+m')
+        readAct9.setStatusTip('Read polshot file')
+
+        readAct12 = QAction(QIcon(":/icons/sail.png"),'Grid', self)
+        readAct12.setShortcut('Ctrl+k')
+        readAct12.setStatusTip('Read Grid file')
+
+
+        typeMenu1.addAction(readAct5)
+        typeMenu1.addAction(readAct6)
+        typeMenu1.addAction(readAct7)
+        typeMenu1.addAction(readAct8)
+        typeMenu1.addAction(readAct9)
+        typeMenu1.addAction(readAct12)
+
+        layerMenu.addMenu(typeMenu1)
+        readAct5.triggered.connect(self.txtNodesInput)
+        readAct6.triggered.connect(self.txtShotsInput)
+        readAct7.triggered.connect(self.txtSailInput)
+        readAct8.triggered.connect(self.txtPol2Input)
+        readAct9.triggered.connect(self.txtPol3Input)
+        readAct12.triggered.connect(self.txtGridInput)
+
+        readAct10 = QAction(QIcon(":/icons/polygon.png"),'Bathymetry raster', self)
+        readAct10.setShortcut('Ctrl+e')
+        readAct10.setStatusTip('Read bathymetry raster file')
+
+        typeMenu2.addAction(readAct10)
+
+        layerMenu.addMenu(typeMenu2)
+        readAct10.triggered.connect(self.rasterBathymetry)
+
+
+        # View
+        viewMenu = menubar.addMenu('View')
+
+        self.viewStatAct = QAction('View statusbar', self, checkable=True)
+#        exitAct.setShortcut('Ctrl+l')
+        self.viewStatAct.setStatusTip('View statusbar')
+        self.viewStatAct.setChecked(self.viewStatusbar)
+        self.viewStatAct.triggered.connect(self.toggleMenu)
+        viewMenu.addAction(self.viewStatAct)
+        # apply the loaded/default state to the statusbar directly (not
+        # via toggleMenu(), which also calls _saveParams() -- and the
+        # other View checkboxes it reads don't exist yet at this point
+        # in menu construction)
+        if self.viewStatusbar:
+            self.statusbar.show()
+        else:
+            self.statusbar.hide()
+
+        self.actShowNodesLayer = QAction('View nodes layer', self, checkable=True)
+        self.actShowNodesLayer.setStatusTip('View nodes layer')
+        self.actShowNodesLayer.setChecked(self.viewNodesLayer)
+        self.actShowNodesLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowNodesLayer)
+
+        self.actShowShotsLayer = QAction('View shots layer', self, checkable=True)
+        self.actShowShotsLayer.setStatusTip('View shots layer')
+        self.actShowShotsLayer.setChecked(self.viewShotsLayer)
+        self.actShowShotsLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowShotsLayer)
+
+        self.actShowSailLayer = QAction('View sail layer', self, checkable=True)
+        self.actShowSailLayer.setStatusTip('View sail layer')
+        self.actShowSailLayer.setChecked(self.viewSailLayer)
+        self.actShowSailLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowSailLayer)
+
+        self.actShowGridLayer = QAction('View grid layer', self, checkable=True)
+        self.actShowGridLayer.setStatusTip('View grid layer')
+        self.actShowGridLayer.setChecked(self.viewGridLayer)
+        self.actShowGridLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowGridLayer)
+
+
+        self.actShowPolNodeLayer = QAction('View Polnode layer', self, checkable=True)
+        self.actShowPolNodeLayer.setStatusTip('View Polnode layer')
+        self.actShowPolNodeLayer.setChecked(self.viewPolNodeLayer)
+        self.actShowPolNodeLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowPolNodeLayer)
+
+        self.actShowPolShotLayer = QAction('View Polshot layer', self, checkable=True)
+        self.actShowPolShotLayer.setStatusTip('View Polshot layer')
+        self.actShowPolShotLayer.setChecked(self.viewPolShotLayer)
+        self.actShowPolShotLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowPolShotLayer)
+
+        self.actShowHaloLayer = QAction('View Halo layer', self, checkable=True)
+        self.actShowHaloLayer.setStatusTip('View Halo (expanded nodes polygon) layer')
+        self.actShowHaloLayer.setChecked(self.viewHaloLayer)
+        self.actShowHaloLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowHaloLayer)
+
+        self.actShowRasterBathyLayer = QAction('View raster bathymetry layer', self, checkable=True)
+        self.actShowRasterBathyLayer.setStatusTip('View raster bathymetry layer')
+        self.actShowRasterBathyLayer.setChecked(self.viewRasterBathyLayer)
+        self.actShowRasterBathyLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowRasterBathyLayer)
+
+        self.actShowFoldLayer = QAction('View fold map layer', self, checkable=True)
+        self.actShowFoldLayer.setStatusTip('View fold map layer')
+        self.actShowFoldLayer.setChecked(self.viewFoldLayer)
+        self.actShowFoldLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowFoldLayer)
+
+        self.actShowAzimuthLayer = QAction('View azimuth map layer', self, checkable=True)
+        self.actShowAzimuthLayer.setStatusTip('View azimuth map layer')
+        self.actShowAzimuthLayer.setChecked(self.viewAzimuthLayer)
+        self.actShowAzimuthLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowAzimuthLayer)
+
+        # Layer Preferences
+        layerPreferencesMenu = menubar.addMenu('&Layer Preferences')
+        nodesTypeMenu = QMenu('Nodes Layer', self)
+        shotsTypeMenu = QMenu('Shots Layer', self)
+        sailTypeMenu = QMenu('Sail Layer', self)
+        polNodesTypeMenu = QMenu('Nodes Polygon Layer', self)
+
+        # Nodes: color + size
+        actPreferencesNodesColor = QAction('Cor', self)
+        actPreferencesNodesColor.setStatusTip('Nodes color')
+        nodesTypeMenu.addAction(actPreferencesNodesColor)
+        actPreferencesNodesColor.triggered.connect(self.setNodesColor)
+
+        actPreferencesNodesSize = QAction('Tamanho', self)
+        actPreferencesNodesSize.setStatusTip('Nodes size')
+        nodesTypeMenu.addAction(actPreferencesNodesSize)
+        actPreferencesNodesSize.triggered.connect(self.setNodesSize)
+
+        layerPreferencesMenu.addMenu(nodesTypeMenu)
+
+        # Shots: color + size
+        actPreferencesShotsColor = QAction('Cor', self)
+        actPreferencesShotsColor.setStatusTip('Shots color')
+        shotsTypeMenu.addAction(actPreferencesShotsColor)
+        actPreferencesShotsColor.triggered.connect(self.setShotsColor)
+
+        actPreferencesShotsSize = QAction('Tamanho', self)
+        actPreferencesShotsSize.setStatusTip('Shots size')
+        shotsTypeMenu.addAction(actPreferencesShotsSize)
+        actPreferencesShotsSize.triggered.connect(self.setShotsSize)
+
+        layerPreferencesMenu.addMenu(shotsTypeMenu)
+
+        # Sail line: color + size
+        actPreferencesSailColor = QAction('Cor', self)
+        actPreferencesSailColor.setStatusTip('Sail line color')
+        sailTypeMenu.addAction(actPreferencesSailColor)
+        actPreferencesSailColor.triggered.connect(self.setSailColor)
+
+        actPreferencesSailSize = QAction('Tamanho', self)
+        actPreferencesSailSize.setStatusTip('Sail line size')
+        sailTypeMenu.addAction(actPreferencesSailSize)
+        actPreferencesSailSize.triggered.connect(self.setSailSize)
+
+        layerPreferencesMenu.addMenu(sailTypeMenu)
+
+        # Nodes polygon (pol2): color + line width
+        actPreferencesPolNodeColor = QAction('Cor', self)
+        actPreferencesPolNodeColor.setStatusTip('Nodes polygon outline color')
+        polNodesTypeMenu.addAction(actPreferencesPolNodeColor)
+        actPreferencesPolNodeColor.triggered.connect(self.setPolNodeColor)
+
+        actPreferencesPolNodeWidth = QAction('Espessura da linha', self)
+        actPreferencesPolNodeWidth.setStatusTip('Nodes polygon outline width')
+        polNodesTypeMenu.addAction(actPreferencesPolNodeWidth)
+        actPreferencesPolNodeWidth.triggered.connect(self.setPolNodeWidth)
+
+        layerPreferencesMenu.addMenu(polNodesTypeMenu)
+
+        # Shots polygon (polshot): color + line width
+        polShotsTypeMenu = QMenu('Shots Polygon Layer', self)
+
+        actPreferencesPolShotColor = QAction('Cor', self)
+        actPreferencesPolShotColor.setStatusTip('Shots polygon outline color')
+        polShotsTypeMenu.addAction(actPreferencesPolShotColor)
+        actPreferencesPolShotColor.triggered.connect(self.setPolShotColor)
+
+        actPreferencesPolShotWidth = QAction('Espessura da linha', self)
+        actPreferencesPolShotWidth.setStatusTip('Shots polygon outline width')
+        polShotsTypeMenu.addAction(actPreferencesPolShotWidth)
+        actPreferencesPolShotWidth.triggered.connect(self.setPolShotWidth)
+
+        layerPreferencesMenu.addMenu(polShotsTypeMenu)
+
+        # Halo polygon (expanded nodes polygon): color + line width
+        haloTypeMenu = QMenu('Halo Polygon Layer', self)
+
+        actPreferencesHaloColor = QAction('Cor', self)
+        actPreferencesHaloColor.setStatusTip('Halo polygon outline color')
+        haloTypeMenu.addAction(actPreferencesHaloColor)
+        actPreferencesHaloColor.triggered.connect(self.setHaloColor)
+
+        actPreferencesHaloWidth = QAction('Espessura da linha', self)
+        actPreferencesHaloWidth.setStatusTip('Halo polygon outline width')
+        haloTypeMenu.addAction(actPreferencesHaloWidth)
+        actPreferencesHaloWidth.triggered.connect(self.setHaloWidth)
+
+        layerPreferencesMenu.addMenu(haloTypeMenu)
+
+        # Fold map: transparency + color scale legend
+        foldTypeMenu = QMenu('Fold Map Layer', self)
+
+        actFoldTransparency = QAction('Transparência', self)
+        actFoldTransparency.setStatusTip('Fold map transparency')
+        foldTypeMenu.addAction(actFoldTransparency)
+        actFoldTransparency.triggered.connect(self.setFoldTransparency)
+
+        self.actShowFoldLegend = QAction('Mostrar escala de cores', self, checkable=True)
+        self.actShowFoldLegend.setStatusTip('Show/hide fold map color legend')
+        self.actShowFoldLegend.setChecked(self.foldLegendVisible)
+        foldTypeMenu.addAction(self.actShowFoldLegend)
+        self.actShowFoldLegend.triggered.connect(self.toggleFoldLegend)
+        self.toggleFoldLegend(self.foldLegendVisible)  # apply the loaded/default state to the dock itself
+
+        layerPreferencesMenu.addMenu(foldTypeMenu)
+
+        # Azimuth map: transparency + color scale legend
+        azimuthTypeMenu = QMenu('Azimuth Map Layer', self)
+
+        actAzimuthTransparency = QAction('Transparência', self)
+        actAzimuthTransparency.setStatusTip('Azimuth map transparency')
+        azimuthTypeMenu.addAction(actAzimuthTransparency)
+        actAzimuthTransparency.triggered.connect(self.setAzimuthTransparency)
+
+        self.actShowAzimuthLegend = QAction('Mostrar escala de cores', self, checkable=True)
+        self.actShowAzimuthLegend.setStatusTip('Show/hide azimuth map color legend')
+        self.actShowAzimuthLegend.setChecked(self.azimuthLegendVisible)
+        azimuthTypeMenu.addAction(self.actShowAzimuthLegend)
+        self.actShowAzimuthLegend.triggered.connect(self.toggleAzimuthLegend)
+        self.toggleAzimuthLegend(self.azimuthLegendVisible)  # apply the loaded/default state to the dock itself
+
+        layerPreferencesMenu.addMenu(azimuthTypeMenu)
+
+        # Preferences
+        preferencesMenu = menubar.addMenu('&Preferences')
+        colorAct = QAction(QIcon(":/icons/backgroundcolor.png"), 'Background color', self)
+        colorAct.setShortcut('Ctrl+w')
+        colorAct.setStatusTip('Background color')
+        preferencesMenu.addAction(colorAct)
+        colorAct.triggered.connect(self.colorDialog)
+
+        dataDirAct = QAction('Diretorio de dados (entrada)', self)
+        dataDirAct.setStatusTip('Pasta padrao aberta pelos dialogos de "Open file" (Layers) e usada '
+            'para carregar pol2/polshot automaticamente ao abrir o programa')
+        preferencesMenu.addAction(dataDirAct)
+        dataDirAct.triggered.connect(self.setInputDir)
+
+        outputDirAct = QAction('Diretorio dos calculados (saida)', self)
+        outputDirAct.setStatusTip('Pasta padrao onde sao salvos os arquivos gerados (grids, sail, '
+            'CMP, relatorio)')
+        preferencesMenu.addAction(outputDirAct)
+        outputDirAct.triggered.connect(self.setOutputDir)
+
+        # Nodes/Shots Grid (Design) parameters (dx/dy/azimuth/start line-
+        # station/staggered/etc, output filenames) live under the Design
+        # menu itself, next to Gerar Nodes/Gerar Shots -- see below.
+
+        # Computations
+        computationsMenu = menubar.addMenu('&Computations')
+        compAct = QAction(QIcon('backgroundcolor.png'), 'Total Number of Nodes', self)
+
+        foldAct = QAction(QIcon(":/icons/polygon.png"), 'Fold Map', self)
+        foldAct.setStatusTip('Compute fold map from nodes and shots positions')
+        computationsMenu.addAction(foldAct)
+        foldAct.triggered.connect(self.computeFoldMap)
+
+        azimuthAct = QAction(QIcon(":/icons/polygon.png"), 'Azimuth Map', self)
+        azimuthAct.setStatusTip('Compute azimuth map from nodes and shots positions')
+        computationsMenu.addAction(azimuthAct)
+        azimuthAct.triggered.connect(self.computeAzimuthMap)
+
+        foldRoseAct = QAction(QIcon(":/icons/polygon.png"), 'Fold Rose (Azimute)', self)
+        foldRoseAct.setStatusTip('Compute fold distribution by azimuth sector (polar diagram)')
+        computationsMenu.addAction(foldRoseAct)
+        foldRoseAct.triggered.connect(self.computeFoldRose)
+
+        cmpMenu = QMenu('Arquivo CMP', self)
+
+        buildCmpAct = QAction('Gerar arquivo CMP', self)
+        buildCmpAct.setStatusTip('Compute and cache all node-shot pairs (midpoint, offset, azimuth) up to a max offset')
+        cmpMenu.addAction(buildCmpAct)
+        buildCmpAct.triggered.connect(self.buildCMPTable)
+
+        saveCmpAct = QAction('Salvar arquivo CMP', self)
+        saveCmpAct.setStatusTip('Save the cached CMP table to a CSV file')
+        cmpMenu.addAction(saveCmpAct)
+        saveCmpAct.triggered.connect(self.saveCMPTable)
+
+        loadCmpAct = QAction('Carregar arquivo CMP', self)
+        loadCmpAct.setStatusTip('Load a previously saved CMP table from a CSV file')
+        cmpMenu.addAction(loadCmpAct)
+        loadCmpAct.triggered.connect(self.loadCMPTable)
+
+        computationsMenu.addMenu(cmpMenu)
+
+        surveyReportAct = QAction(QIcon(":/icons/info.png"), 'Survey Report (PDF)', self)
+        surveyReportAct.setStatusTip('Generate a PDF report summarizing nodes, shots and sail lines '
+            '(area, count, spacing, line count/length, and acquisition time)')
+        computationsMenu.addAction(surveyReportAct)
+        surveyReportAct.triggered.connect(self.generateSurveyReport)
+
+        haloAct = QAction(QIcon(":/icons/polygon.png"), 'Nodes Halo (Expand Polygon)', self)
+        haloAct.setStatusTip('Expand the pol2 (Node Polygon) boundary outward by a fixed '
+            'distance, so every point of the new boundary is that distance from the original')
+        computationsMenu.addAction(haloAct)
+        haloAct.triggered.connect(self.computeNodesHalo)
+
+        # Design
+        designMenu = menubar.addMenu('&Design')
+        self.designMenu = designMenu
+
+        designNodesAct = QAction(QIcon(":/icons/polygon.png"), 'Gerar Nodes (grid no Poligono)', self)
+        designNodesAct.setStatusTip('Generate a regular nodes grid inside the pol2 (Node Polygon) boundary '
+            '-- uses the dx/dy/azimuth/start line-station/staggered/output filename settings from '
+            'Nodes Grid (Design) below, no dialogs asked')
+        designMenu.addAction(designNodesAct)
+        designNodesAct.triggered.connect(self.designNodesGrid)
+
+        # Nodes Grid (Design) parameters -- dx/dy/azimuth/start line &
+        # station/staggered/output filename, used directly by Gerar
+        # Nodes above with no dialogs asked at run time (see
+        # designNodesGrid)
+        nodesDesignMenu = QMenu('Nodes Grid (Design)', self)
+
+        actNodesDesignDx = QAction('Espacamento X (dx)', self)
+        actNodesDesignDx.setStatusTip('Espacamento entre nodes na linha - eixo X (m)')
+        nodesDesignMenu.addAction(actNodesDesignDx)
+        actNodesDesignDx.triggered.connect(self.setNodesDesignDx)
+
+        actNodesDesignDy = QAction('Espacamento Y (dy)', self)
+        actNodesDesignDy.setStatusTip('Espacamento entre linhas de nodes - eixo Y (m)')
+        nodesDesignMenu.addAction(actNodesDesignDy)
+        actNodesDesignDy.triggered.connect(self.setNodesDesignDy)
+
+        actNodesDesignAzimuth = QAction('Direcao da linha (azimute)', self)
+        actNodesDesignAzimuth.setStatusTip('Direcao das linhas de nodes (azimute, graus, 0 = Norte)')
+        nodesDesignMenu.addAction(actNodesDesignAzimuth)
+        actNodesDesignAzimuth.triggered.connect(self.setNodesDesignAzimuth)
+
+        actNodesDesignStartLine = QAction('Numero inicial de linha (L)', self)
+        actNodesDesignStartLine.setStatusTip('Numero da primeira linha (L) gerada')
+        nodesDesignMenu.addAction(actNodesDesignStartLine)
+        actNodesDesignStartLine.triggered.connect(self.setNodesDesignStartLine)
+
+        actNodesDesignStartStation = QAction('Numero inicial de node (S)', self)
+        actNodesDesignStartStation.setStatusTip('Numero da primeira estacao/node (S) gerado')
+        nodesDesignMenu.addAction(actNodesDesignStartStation)
+        actNodesDesignStartStation.triggered.connect(self.setNodesDesignStartStation)
+
+        self.actNodesDesignStagger = QAction('Alternar (staggered) nodes entre linhas', self, checkable=True)
+        self.actNodesDesignStagger.setStatusTip('Linhas pares deslocadas em metade do espacamento '
+            '(dx/2) -- padrao "tijolo"')
+        self.actNodesDesignStagger.setChecked(self.nodesDesignStagger)
+        nodesDesignMenu.addAction(self.actNodesDesignStagger)
+        self.actNodesDesignStagger.triggered.connect(self.toggleNodesDesignStagger)
+
+        self.actNodesIncludeBoundary = QAction('Ate a linha do poligono', self, checkable=True)
+        self.actNodesIncludeBoundary.setStatusTip('Incluir os pontos que caem exatamente em cima da '
+            'linha do poligono (em vez de so os estritamente internos)')
+        self.actNodesIncludeBoundary.setChecked(self.nodesIncludeBoundary)
+        nodesDesignMenu.addAction(self.actNodesIncludeBoundary)
+        self.actNodesIncludeBoundary.triggered.connect(self.toggleNodesIncludeBoundary)
+
+        actNodesOutputFilename = QAction('Nome do arquivo de saida', self)
+        actNodesOutputFilename.setStatusTip('Nome do arquivo salvo em output_dir ao gerar o grid de nodes')
+        nodesDesignMenu.addAction(actNodesOutputFilename)
+        actNodesOutputFilename.triggered.connect(self.setNodesOutputFilename)
+
+        designMenu.addMenu(nodesDesignMenu)
+
+        designShotsAct = QAction(QIcon(":/icons/polygon.png"), 'Gerar Shots (grid no Poligono)', self)
+        designShotsAct.setStatusTip('Generate a regular shots grid (and the matching Sail Lines) -- uses '
+            'the dx/dy/azimuth/start line-station/n sources/polygon/output filename settings from '
+            'Shots Grid (Design) below, no dialogs asked')
+        designMenu.addAction(designShotsAct)
+        designShotsAct.triggered.connect(self.designShotsGrid)
+
+        # Shots Grid (Design) parameters -- same idea as Nodes Grid
+        # (Design) above, plus n_sources (flip-flop) and which polygon
+        # to clip against (loaded polshot, or the expanded halo)
+        shotsDesignMenu = QMenu('Shots Grid (Design)', self)
+
+        actShotsDesignDx = QAction('Espacamento de tiro (dx)', self)
+        actShotsDesignDx.setStatusTip('Intervalo entre tiros de uma mesma fonte, na linha (m)')
+        shotsDesignMenu.addAction(actShotsDesignDx)
+        actShotsDesignDx.triggered.connect(self.setShotsDesignDx)
+
+        actShotsDesignDy = QAction('Espacamento entre linhas (dy)', self)
+        actShotsDesignDy.setStatusTip('Espacamento entre linhas de tiro (m)')
+        shotsDesignMenu.addAction(actShotsDesignDy)
+        actShotsDesignDy.triggered.connect(self.setShotsDesignDy)
+
+        actShotsDesignAzimuth = QAction('Direcao da linha (azimute)', self)
+        actShotsDesignAzimuth.setStatusTip('Direcao das linhas de shots (azimute, graus, 0 = Norte)')
+        shotsDesignMenu.addAction(actShotsDesignAzimuth)
+        actShotsDesignAzimuth.triggered.connect(self.setShotsDesignAzimuth)
+
+        actShotsDesignStartLine = QAction('Numero inicial de linha (L)', self)
+        actShotsDesignStartLine.setStatusTip('Numero da primeira linha (L) gerada')
+        shotsDesignMenu.addAction(actShotsDesignStartLine)
+        actShotsDesignStartLine.triggered.connect(self.setShotsDesignStartLine)
+
+        actShotsDesignStartStation = QAction('Numero inicial de shot (S)', self)
+        actShotsDesignStartStation.setStatusTip('Numero da primeira estacao/shot (S) gerado')
+        shotsDesignMenu.addAction(actShotsDesignStartStation)
+        actShotsDesignStartStation.triggered.connect(self.setShotsDesignStartStation)
+
+        actShotsDesignNSources = QAction('Numero de fontes (flip-flop)', self)
+        actShotsDesignNSources.setStatusTip('1 = sem flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop '
+            '-- ate 6')
+        shotsDesignMenu.addAction(actShotsDesignNSources)
+        actShotsDesignNSources.triggered.connect(self.setShotsDesignNSources)
+
+        self.actShotsIncludeBoundary = QAction('Ate a linha do poligono', self, checkable=True)
+        self.actShotsIncludeBoundary.setStatusTip('Incluir os pontos que caem exatamente em cima da '
+            'linha do poligono (em vez de so os estritamente internos)')
+        self.actShotsIncludeBoundary.setChecked(self.shotsIncludeBoundary)
+        shotsDesignMenu.addAction(self.actShotsIncludeBoundary)
+        self.actShotsIncludeBoundary.triggered.connect(self.toggleShotsIncludeBoundary)
+
+        self.actShotsDesignUseHalo = QAction('Usar poligono expandido (halo)', self, checkable=True)
+        self.actShotsDesignUseHalo.setStatusTip('Marcado: calcula em cima da camada "halo" (poligono '
+            'expandido). Desmarcado: usa o poligono de shots carregado (polshot)')
+        self.actShotsDesignUseHalo.setChecked(self.shotsDesignUseHalo)
+        shotsDesignMenu.addAction(self.actShotsDesignUseHalo)
+        self.actShotsDesignUseHalo.triggered.connect(self.toggleShotsDesignUseHalo)
+
+        actShotsOutputFilename = QAction('Nome do arquivo de saida', self)
+        actShotsOutputFilename.setStatusTip('Nome do arquivo salvo em output_dir ao gerar o grid de shots')
+        shotsDesignMenu.addAction(actShotsOutputFilename)
+        actShotsOutputFilename.triggered.connect(self.setShotsOutputFilename)
+
+        designMenu.addMenu(shotsDesignMenu)
+
+        self.shootingDiagramAct = QAction(QIcon(":/icons/polygon.png"),
+            'Shooting Diagram', self)
+        self.shootingDiagramAct.setStatusTip("Shows the shot line / navigation line / pops "
+            "diagram (asks number of sources, spacings, passes and extent)")
+        designMenu.addAction(self.shootingDiagramAct)
+        self.shootingDiagramAct.triggered.connect(self.showShootingDiagram)
+
+        # Help
+        helpMenu = menubar.addMenu('&Help')
+        helpAct = QAction(QIcon(":/icons/info.png"), 'Manual / Ajuda', self)
+        helpAct.setStatusTip('Ver o manual de uso do programa')
+        helpMenu.addAction(helpAct)
+        helpAct.triggered.connect(self.showHelp)
+
+        aboutAct = QAction(QIcon(":/icons/info.png"), 'Sobre', self)
+        aboutAct.setStatusTip('Sobre este programa')
+        helpMenu.addAction(aboutAct)
+        aboutAct.triggered.connect(self.showAbout)
+
+# Tool bar
+
+        self.toolbar = self.addToolBar("Map Tools")
+
+        # Pan
+        self.actionPan = QAction(QIcon(":/icons/pan.png"), 'Pan', self)
+        self.actionPan.setShortcut("Ctrl+1")
+        self.actionPan.setCheckable(True)
+        self.actionPan.setStatusTip('Pan mode')
+        self.toolbar.addAction(self.actionPan)
+        self.actionPan.triggered.connect(self.tool_pan)
+        self.tool_pan = QgsMapToolPan(self.map_canvas)
+
+        # Zoom in
+        self.actionZoomin = QAction(QIcon(":/icons/zoomin.png"),'Zoom In',self)
+        self.actionZoomin.setShortcut("Ctrl+2")
+        self.actionZoomin.setCheckable(True)
+        self.actionZoomin.setStatusTip('Zoom in mode')
+        self.toolbar.addAction(self.actionZoomin)
+        self.actionZoomin.triggered.connect(self.zoom_in)
+        self.tool_zoomin = QgsMapToolZoom(self.map_canvas,False)
+
+        # Full zoom
+        self.actionFullZoom= QAction(QIcon(":/icons/fullzoom.png"), 'Full Zoom', self)
+        self.actionFullZoom.setShortcut("Ctrl+3")
+        self.actionFullZoom.setCheckable(True)
+        self.actionFullZoom.setStatusTip('Full Zoom  mode')
+        self.toolbar.addAction(self.actionFullZoom)
+        self.actionFullZoom.triggered.connect(self.zoomExtent)
+        self.tool_fullzoom = QgsMapToolZoom(self.map_canvas,False)
+
+        # Zoom out
+        self.actionZoomout= QAction(QIcon(":/icons/zoomout.png"), 'Zoom Out', self)
+        self.actionZoomout.setShortcut("Ctrl+4")
+        self.actionZoomout.setCheckable(True)
+        self.actionZoomout.setStatusTip('Zoom Out  mode')
+        self.toolbar.addAction(self.actionZoomout)
+        self.actionZoomout.triggered.connect(self.zoomOut)
+        self.tool_zoomout = QgsMapToolZoom(self.map_canvas,False)
+
+        # Info
+        self.actionInfo= QAction(QIcon(":/icons/info.png"), 'Info', self)
+        self.actionInfo.setShortcut("Ctrl+5")
+        self.actionInfo.setCheckable(True)
+        self.actionInfo.setStatusTip('Info mode')
+        self.toolbar.addAction(self.actionInfo)
+        self.actionInfo.triggered.connect(self.setInfoMode)
+        self.tool_info =  infoTool(self.map_canvas)
+
+        # Connect
+
+        self.connect_action = QAction(QIcon(":/icons/distance.png"),"Connect",self)
+        self.connect_action.setCheckable(True)
+        self.toolbar.addAction(self.connect_action)
+        self.connect_action.triggered.connect(self.connect_pt)
+        self.tool_connect = ConnectTool(self.map_canvas)
+        self.tool_connect.line_complete.connect(self.connect_complete)
+
+        # Select area (count nodes/shots)
+        self.area_select_action = QAction(QIcon(":/icons/polygon.png"), "Select Area", self)
+        self.area_select_action.setCheckable(True)
+        self.area_select_action.setStatusTip('Arraste um retangulo no mapa para contar nodes/shots na area')
+        self.toolbar.addAction(self.area_select_action)
+        self.area_select_action.triggered.connect(self.selectArea)
+        self.tool_area_select = RectSelectTool(self.map_canvas)
+        self.tool_area_select.area_selected.connect(self.countInArea)
+
+        # Exit 
+        exitAct1 = QAction(QIcon(":/icons/quit.png"), 'Exit', self)
+        exitAct1.setShortcut('Ctrl+Q')
+        exitAct1.triggered.connect(qApp.quit)
+        exitAct1.setStatusTip('Quit')
+        self.toolbar.addAction(exitAct1)
+        self.toolbar = self.addToolBar('Exit')
+
+        # make tools checkable
+
+        tool_group = QActionGroup(self)
+
+        tool_group.addAction(self.actionZoomin)
+        tool_group.addAction(self.actionPan)
+        tool_group.addAction(self.actionFullZoom)
+        tool_group.addAction(self.actionZoomout)
+        tool_group.addAction(self.actionInfo)
+        tool_group.addAction(self.connect_action)
+
+        # Event
+
+        self.statusBar()
+
+    def replaceLayerInLay(self, name, new_layer):
+        """ Remove any existing layer(s) named `name` from the global `lay`
+        list (and from the project, if already registered) before appending
+        the freshly loaded one. Without this, a stale/invalid layer with the
+        same name (e.g. from the startup auto-load) can shadow the new one,
+        since lookups always take the first match by name. """
+        existing = [x for x in lay if x.name() == name]
+        for old in existing:
+            lay.remove(old)
+            try:
+                self.project.instance().removeMapLayer(old.id())
+            except Exception:
+                pass
+        lay.append(new_layer)
+
+        if name in ('nodes', 'shots'):
+            # the CMP cache (fold/azimuth/rose) was computed from the
+            # previous nodes/shots geometry -- it's now stale, so drop it
+            # rather than silently reusing wrong results
+            self.cmp_file = None
+            self.cmp_max_offset = None
+            self.cmp_extent = None
+
+    def toPolygonLayer(self, point_layer, name):
+        """ Build a single closed polygon from an ordered set of vertex points
+        (e.g. loaded from a txt file). If the layer given is already a polygon
+        layer (e.g. loaded from a polygon shapefile via ogr), return it as-is. """
+
+        if not point_layer or not point_layer.isValid():
+            return None
+
+        if point_layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+            return point_layer
+
+        pts = [f.geometry().asPoint() for f in point_layer.getFeatures()
+              if f.geometry() and not f.geometry().isEmpty()]
+        if len(pts) < 3:
+            return None
+        if pts[0] != pts[-1]:
+            pts.append(pts[0])
+
+        poly_layer = QgsVectorLayer("Polygon?crs=epsg:31983", name, "memory")
+        prov = poly_layer.dataProvider()
+        feat = QgsFeature()
+        feat.setGeometry(QgsGeometry.fromPolygonXY([pts]))
+        prov.addFeatures([feat])
+        poly_layer.updateExtents()
+        return poly_layer
+
+    def showVisibleMapLayers(self):
+     lay1=[]
+     self.project.instance().addMapLayers(lay)
+
+     if (next((x for x in lay if x.name() == 'nodes'), None)):
+       layer=next((x for x in lay if x.name() == 'nodes'), None)
+       if self.actShowNodesLayer.isChecked():
+         isymbol = QgsMarkerSymbol.createSimple({'color' : self.nodesColor.name(),
+                  'size' : str(self.nodesSize), 'name' : "circle" })
+         renderer = QgsSingleSymbolRenderer(isymbol)
+         layer.setRenderer(renderer)
+         lay1.append(layer)
+     else:
+       if self.actShowNodesLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Nodes shapefile NOT loaded")
+         self.actShowNodesLayer.setChecked(False)
+
+     if (next((x for x in lay if x.name() == 'shots'), None)):
+       layer=next((x for x in lay if x.name() == 'shots'), None)
+       if self.actShowShotsLayer.isChecked():
+         isymbol = QgsMarkerSymbol.createSimple({'color' : self.shotsColor.name(),
+                  'size' : str(self.shotsSize), 'name' : "star" })
+         renderer = QgsSingleSymbolRenderer(isymbol)
+         layer.setRenderer(renderer)
+         lay1.append(layer)
+
+     else:
+       if self.actShowShotsLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile NOT loaded")
+         self.actShowShotsLayer.setChecked(False)
+
+
+#PORRA99999
+     if (next((x for x in lay if x.name() == 'sail'), None)):
+       layer=next((x for x in lay if x.name() == 'sail'), None)
+       if self.actShowSailLayer.isChecked():
+          isymbol = QgsMarkerSymbol.createSimple({'color' : self.sailColor.name(),
+                  'size' : str(self.sailSize), 'name' : "square" })
+          renderer = QgsSingleSymbolRenderer(isymbol)
+          layer.setRenderer(renderer)
+          lay1.append(layer)
+     else:
+       if self.actShowSailLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Sail shapefile NOT loaded")
+         self.actShowSailLayer.setChecked(False)
+
+
+
+     if (next((x for x in lay if x.name() == 'grid'), None)):
+       layer=next((x for x in lay if x.name() == 'grid'), None)
+       if self.actShowGridLayer.isChecked():
+          isymbol = QgsMarkerSymbol.createSimple({'color' : "255,0,5",
+                  'size' : ".5", 'name' : "circle" })
+          renderer = QgsSingleSymbolRenderer(isymbol)
+          layer.setRenderer(renderer)
+          lay1.append(layer)
+     else:
+       if self.actShowGridLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Grid shapefile NOT loaded")
+         self.actShowGridLayer.setChecked(False)
+
+
+
+
+
+
+     if (next((x for x in lay if x.name() == 'pol2'), None)):
+       layer=next((x for x in lay if x.name() == 'pol2'), None)
+       if self.actShowPolNodeLayer.isChecked():
+         fill_color = QColor(self.polNodeColor.red(), self.polNodeColor.green(),
+                     self.polNodeColor.blue(), 60)
+         symbol_layer = QgsSimpleFillSymbolLayer()
+         symbol_layer.setColor(fill_color)
+         symbol_layer.setStrokeColor(self.polNodeColor)
+         symbol_layer.setStrokeWidth(self.polNodeOutlineWidth)
+         isymbol = QgsFillSymbol()
+         isymbol.changeSymbolLayer(0, symbol_layer)
+         renderer = QgsSingleSymbolRenderer(isymbol)
+         layer.setRenderer(renderer)
+         layer.triggerRepaint()
+         lay1.append(layer)
+     else:
+       if self.actShowPolNodeLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Pol2 shapefile NOT loaded")
+         self.actShowPolNodeLayer.setChecked(False)
+
+     if (next((x for x in lay if x.name() == 'polshot'), None)):
+       layer=next((x for x in lay if x.name() == 'polshot'), None)
+       if self.actShowPolShotLayer.isChecked():
+        fill_color = QColor(self.polShotColor.red(), self.polShotColor.green(),
+                    self.polShotColor.blue(), 60)
+        symbol_layer = QgsSimpleFillSymbolLayer()
+        symbol_layer.setColor(fill_color)
+        symbol_layer.setStrokeColor(self.polShotColor)
+        symbol_layer.setStrokeWidth(self.polShotOutlineWidth)
+        isymbol = QgsFillSymbol()
+        isymbol.changeSymbolLayer(0, symbol_layer)
+        renderer = QgsSingleSymbolRenderer(isymbol)
+        layer.setRenderer(renderer)
+        layer.triggerRepaint()
+        lay1.append(layer)
+     else:
+       if self.actShowPolShotLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Polshot shapefile NOT loaded")
+         self.actShowPolShotLayer.setChecked(False)
+
+     if (next((x for x in lay if x.name() == 'halo'), None)):
+       layer=next((x for x in lay if x.name() == 'halo'), None)
+       if self.actShowHaloLayer.isChecked():
+        fill_color = QColor(self.haloColor.red(), self.haloColor.green(),
+                    self.haloColor.blue(), 0)
+        symbol_layer = QgsSimpleFillSymbolLayer()
+        symbol_layer.setColor(fill_color)
+        symbol_layer.setStrokeColor(self.haloColor)
+        symbol_layer.setStrokeWidth(self.haloOutlineWidth)
+        isymbol = QgsFillSymbol()
+        isymbol.changeSymbolLayer(0, symbol_layer)
+        renderer = QgsSingleSymbolRenderer(isymbol)
+        layer.setRenderer(renderer)
+        layer.triggerRepaint()
+        lay1.append(layer)
+     else:
+       if self.actShowHaloLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Halo layer NOT loaded")
+         self.actShowHaloLayer.setChecked(False)
+
+     # Rasters
+     if (next((x for x in lay if x.name() == 'bathymetry'), None)):
+       layer=next((x for x in lay if x.name() == 'bathymetry'), None)
+       if self.actShowRasterBathyLayer.isChecked():
+
+         fcn = QgsColorRampShader()
+         fcn.setColorRampType(QgsColorRampShader.Interpolated)
+         lst = [ QgsColorRampShader.ColorRampItem(0, QColor(255,0,0)), \
+         QgsColorRampShader.ColorRampItem(50, QColor(255,140,0)), \
+         QgsColorRampShader.ColorRampItem(100, QColor(255,250,205)), \
+         QgsColorRampShader.ColorRampItem(155, QColor(144,238,144)), \
+         QgsColorRampShader.ColorRampItem(255, QColor(100,249,237)) ]
+
+         fcn.setColorRampItemList(lst)
+         shader = QgsRasterShader()
+         shader.setRasterShaderFunction(fcn)
+
+         renderer = QgsSingleBandPseudoColorRenderer(layer.dataProvider(), 1, shader)
+         layer.setRenderer(renderer)
+         layer.renderer().setOpacity(0.6)
+
+         lay1.append(layer)
+
+     else:
+       if self.actShowRasterBathyLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Raster BAthymetry  NOT loaded")
+         self.actShowRasterBathyLayer.setChecked(False)
+
+     # Fold map (computed layer)
+     if (next((x for x in lay if x.name() == 'fold_map'), None)):
+       layer=next((x for x in lay if x.name() == 'fold_map'), None)
+       if self.actShowFoldLayer.isChecked():
+         self.applyFoldRenderer(layer)
+         lay1.append(layer)
+     else:
+       if self.actShowFoldLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Fold map NOT computed yet")
+         self.actShowFoldLayer.setChecked(False)
+
+     # Azimuth map (computed layer)
+     if (next((x for x in lay if x.name() == 'azimuth_map'), None)):
+       layer=next((x for x in lay if x.name() == 'azimuth_map'), None)
+       if self.actShowAzimuthLayer.isChecked():
+         self.applyAzimuthRenderer(layer)
+         lay1.append(layer)
+     else:
+       if self.actShowAzimuthLayer.isChecked():
+         QMessageBox.about(self, "LAYER LOADED!", "Azimuth map NOT computed yet")
+         self.actShowAzimuthLayer.setChecked(False)
+
+     self.project.instance().addMapLayers(lay1)
+     self.map_canvas.setLayers(lay1)
+
+
+     self.map_canvas.zoomToFullExtent()
+###
+    def ogrNodesInput(self):
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           (name, ext) = os.path.basename(path[0]).split('.')
+           layer = QgsVectorLayer(path[0], 'nodes', 'ogr')
+           if layer.isValid():
+             self.replaceLayerInLay('nodes', layer)
+             self.actShowNodesLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             self.nodesAzimuth, self.nodesDx, self.nodesDy = self._askLineGeometry("nodes", "LAYER LOADED")
+             QMessageBox.about(self, "LAYER LOADED", "Nodes shapefile loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Nodes shapefile NOT loaded")
+ 
+    def ogrShotsInput(self):
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           layer = QgsVectorLayer(path[0], 'shots', 'ogr')
+           if layer.isValid():
+             self.replaceLayerInLay('shots', layer)
+             self.actShowShotsLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             self.shotsAzimuth, self.shotsDx, self.shotsDy = self._askLineGeometry("shots", "LAYER LOADED!")
+             QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Shot shapefile NOT loaded")
+
+    def ogrSailInput(self):
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           layer = QgsVectorLayer(path[0], 'sail', 'ogr')
+           if layer.isValid():
+             self.replaceLayerInLay('sail', layer)
+             self.actShowSailLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             self.sailAzimuth, self.sailDx, self.sailDy = self._askLineGeometry("sail lines", "LAYER LOADED!")
+             QMessageBox.about(self, "LAYER LOADED!", "Sail shapefile loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Sail shapefile NOT loaded")
+
+    def ogrGridInput(self):
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           layer = QgsVectorLayer(path[0], 'grid', 'ogr')
+           if layer.isValid():
+             self.replaceLayerInLay('grid', layer)
+             self.actShowGridLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             QMessageBox.about(self, "LAYER LOADED!", "Grid shapefile loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Grid shapefile NOT loaded")
+
+
+
+
+
+    def ogrPol2Input(self):
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           raw_layer = QgsVectorLayer(path[0], 'pol2', 'ogr')
+           if raw_layer.isValid():
+             poly_layer = self.toPolygonLayer(raw_layer, 'pol2')
+             if poly_layer:
+               self.replaceLayerInLay('pol2', poly_layer)
+               self.actShowPolNodeLayer.setChecked(True)
+               self.showVisibleMapLayers()
+               ext = poly_layer.extent()
+               QMessageBox.about(self, "LAYER LOADED!",
+                   "Pol2 shapefile loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                       raw_layer.featureCount(),
+                       ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
+             else:
+               QMessageBox.about(self, "LAYER NOT LOADED",
+                   "Pol2: menos de 3 pontos validos, nao foi possivel montar o poligono")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Pol2 shapefile NOT loaded")
+
+    def ogrPol3Input(self):
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           raw_layer = QgsVectorLayer(path[0], 'polshot', 'ogr')
+           if raw_layer.isValid():
+             poly_layer = self.toPolygonLayer(raw_layer, 'polshot')
+             if poly_layer:
+               self.replaceLayerInLay('polshot', poly_layer)
+               self.actShowPolShotLayer.setChecked(True)
+               self.showVisibleMapLayers()
+               ext = poly_layer.extent()
+               QMessageBox.about(self, "LAYER LOADED!",
+                   "Polshot shapefile loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                       raw_layer.featureCount(),
+                       ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
+             else:
+               QMessageBox.about(self, "LAYER NOT LOADED",
+                   "Polshot: menos de 3 pontos validos, nao foi possivel montar o poligono")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Polshot shapefile NOT loaded")
+
+    def txtNodesInput(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+         filename = "file://"+path[0]
+         uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+         layer = QgsVectorLayer(uri, "nodes", "delimitedtext")
+         if layer.isValid():
+             self.replaceLayerInLay('nodes', layer)
+             self.actShowNodesLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             self.nodesAzimuth, self.nodesDx, self.nodesDy = self._askLineGeometry("nodes", "LAYER LOADED!")
+             QMessageBox.about(self, "LAYER LOADED!", "Nodes txt layer  loaded")
+         else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Nodes txt-delimited NOT loaded")
+
+    def txtShotsInput(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+           filename = "file://"+path[0]   
+           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           layer = QgsVectorLayer(uri, "shots", "delimitedtext")
+           if layer.isValid():
+             self.replaceLayerInLay('shots', layer)
+             self.actShowShotsLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             self.shotsAzimuth, self.shotsDx, self.shotsDy = self._askLineGeometry("shots", "LAYER LOADED!")
+             QMessageBox.about(self, "LAYER LOADED!", "Shots txt layer  loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Shots txt-delimited NOT loaded")
+
+    def txtSailInput(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+           filename = "file://"+path[0]   
+           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           layer = QgsVectorLayer(uri, "sail", "delimitedtext")
+           if layer.isValid():
+             self.replaceLayerInLay('sail', layer)
+             self.actShowSailLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             self.sailAzimuth, self.sailDx, self.sailDy = self._askLineGeometry("sail lines", "LAYER LOADED!")
+             QMessageBox.about(self, "LAYER LOADED!", "Sail txt layer  loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Sail txt-delimited NOT loaded")
+
+    def txtGridInput(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+           filename = "file://"+path[0]   
+           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           layer = QgsVectorLayer(uri, "grid", "delimitedtext")
+           if layer.isValid():
+             self.replaceLayerInLay('grid', layer)
+             self.actShowGridLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             QMessageBox.about(self, "LAYER LOADED!", "Grid txt layer  loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Grid txt-delimited NOT loaded")
+
+
+
+
+    def txtPol2Input(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+           filename = "file://"+path[0]   
+           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           raw_layer = QgsVectorLayer(uri, "pol2", "delimitedtext")
+           if raw_layer.isValid():
+             poly_layer = self.toPolygonLayer(raw_layer, 'pol2')
+             if poly_layer:
+               self.replaceLayerInLay('pol2', poly_layer)
+               self.actShowPolNodeLayer.setChecked(True)
+               self.showVisibleMapLayers()
+               ext = poly_layer.extent()
+               QMessageBox.about(self, "LAYER LOADED!",
+                   "Pol2 txt layer loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                       raw_layer.featureCount(),
+                       ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
+             else:
+               QMessageBox.about(self, "LAYER NOT LOADED",
+                   "Pol2: menos de 3 pontos validos, nao foi possivel montar o poligono")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Pol2 txt-delimited NOT loaded")
+
+    def txtPol3Input(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+           filename = "file://"+path[0]   
+           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
+           if raw_layer.isValid():
+             poly_layer = self.toPolygonLayer(raw_layer, 'polshot')
+             if poly_layer:
+               self.replaceLayerInLay('polshot', poly_layer)
+               self.actShowPolShotLayer.setChecked(True)
+               self.showVisibleMapLayers()
+               ext = poly_layer.extent()
+               QMessageBox.about(self, "LAYER LOADED!",
+                   "Polshot txt layer loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                       raw_layer.featureCount(),
+                       ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
+             else:
+               QMessageBox.about(self, "LAYER NOT LOADED",
+                   "Polshot: menos de 3 pontos validos, nao foi possivel montar o poligono")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Polshot txt-delimited NOT loaded")
+
+    def rasterBathymetry(self):
+       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       if path[0]:
+           layer = QgsRasterLayer(path[0], "bathymetry")
+           if layer.isValid():
+             lay.append(layer)
+             QMessageBox.about(self, "LAYER LOADED!", "Bathymetry raster layer loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Bathymetry raster NOT loaded")
+
+    def closeEvent(self, event):
+
+        reply = QMessageBox.question(self, 'Message',
+            "Are you sure to quit?", QMessageBox.Yes | 
+            QMessageBox.No, QMessageBox.No)
+
+        if reply == QMessageBox.Yes:
+            event.accept()
+        else:
+            event.ignore()        
+
+    def showLayer(self):
+        self._saveParams()
+        self.showVisibleMapLayers()
+
+    def toggleMenu(self, state):
+        self.viewStatusbar = bool(state)
+        self._saveParams()
+        if state:
+            self.statusbar.show()
+        else:
+            self.statusbar.hide()
+
+    def tool_pan(self):
+        self.map_canvas.setMapTool(self.tool_pan)
+        self.actionPan.setChecked(True)
+
+    def zoom_in(self):
+        self.map_canvas.setMapTool(self.tool_zoomin)
+        self.actionZoomin.setChecked(True)
+
+    def zoomExtent(self):
+        self.map_canvas.zoomToFullExtent()
+
+    def zoomOut(self):
+        self.map_canvas.zoomOut()
+
+    def setInfoMode(self):
+        self.map_canvas.setMapTool(self.tool_info)
+
+    def contextMenuEvent(self, event):
+           cmenu = QMenu(self)
+           newAct = cmenu.addAction("New")
+           opnAct = cmenu.addAction("Open")
+           quitAct = cmenu.addAction("Quit")
+           action = cmenu.exec_(self.mapToGlobal(event.pos()))
+           if action == quitAct:
+              qApp.quit()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.close()
+
+    def showDialog(self):
+        fname = QFileDialog.getOpenFileName(self, 'Open file', '/home')
+        if fname[0]:
+            f = open(fname[0], 'r')
+
+            with f:
+                data = f.read()
+                self.textEdit.setText(data)    
+
+    def colorDialog(self):
+
+        col = QColorDialog.getColor()
+
+        if col.isValid():
+#            self.frame.setStyleSheet("QWidget { background-color: %s }"
+#                % col.name())
+
+          self.map_canvas.setCanvasColor(QColor(col))
+
+    def _readCMPHeader(self, path):
+        """ Read just the metadata header of a CMP cache file (binary
+        format): returns (extent, max_offset, count) where extent is
+        (xmin,xmax,ymin,ymax) or None, max_offset is a float or None, and
+        count is the number of pair records in the file (computed from
+        the file size -- no need to scan the records). Returns
+        (None, None, 0) on any read error or if the file isn't a
+        recognized CMP cache file. """
+        try:
+            with open(path, 'rb') as f:
+                magic = f.read(len(CMP_MAGIC))
+                if magic != CMP_MAGIC:
+                    return None, None, 0
+                header_bytes = f.read(CMP_HEADER_SIZE)
+                if len(header_bytes) < CMP_HEADER_SIZE:
+                    return None, None, 0
+                xmin, xmax, ymin, ymax, max_offset = struct.unpack(CMP_HEADER_FMT, header_bytes)
+            total_size = os.path.getsize(path)
+            data_size = total_size - len(CMP_MAGIC) - CMP_HEADER_SIZE
+            count = max(0, data_size // CMP_RECORD_SIZE)
+            return (xmin, xmax, ymin, ymax), max_offset, count
+        except Exception:
+            return None, None, 0
+
+    def _paramsFilePath(self):
+        return os.path.join(curr_dir, PARAMS_FILENAME)
+
+    def _paramNumber(self, params, key):
+        """ Return params[key] if it's a plain number (int/float, not
+        bool -- isinstance(True, int) is True in Python, so bool needs
+        excluding explicitly), else None. """
+        val = params.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val
+        return None
+
+    def _paramFilename(self, params, key):
+        """ Return params[key] as a safe bare filename (no path
+        separators -- os.path.basename strips any directory component
+        someone might have put in the params file, so this can never be
+        used to write outside output_dir), or None if missing/blank. """
+        val = params.get(key)
+        if not isinstance(val, str):
+            return None
+        name = os.path.basename(val.strip())
+        return name if name else None
+
+    def _paramColor(self, params, key):
+        """ Return params[key] (a "#rrggbb" hex string, as saved by
+        _saveParams via QColor.name()) as a QColor, or None if missing/
+        not a valid color. """
+        val = params.get(key)
+        if not isinstance(val, str):
+            return None
+        col = QColor(val)
+        return col if col.isValid() else None
+
+    def _loadParams(self):
+        """ Load persisted settings (input_dir/output_dir, the nodes/
+        shots include-boundary defaults, and the Nodes Grid (Design)
+        defaults) from the JSON params file next to mapMenu.py, if it
+        exists. Any missing/invalid key, or a folder that no longer
+        exists on disk, is silently left at its default -- this is
+        best-effort, never fatal: a missing or corrupt params file just
+        means the app starts with the same defaults it always had. """
+        path = self._paramsFilePath()
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, 'r') as f:
+                params = json.load(f)
+        except Exception:
+            return
+
+        in_dir = params.get('input_dir')
+        if in_dir and os.path.isdir(in_dir):
+            self.input_dir = in_dir
+
+        out_dir = params.get('output_dir')
+        if out_dir and os.path.isdir(out_dir):
+            self.output_dir = out_dir
+
+        if isinstance(params.get('nodes_include_boundary'), bool):
+            self.nodesIncludeBoundary = params['nodes_include_boundary']
+
+        if isinstance(params.get('shots_include_boundary'), bool):
+            self.shotsIncludeBoundary = params['shots_include_boundary']
+
+        val = self._paramNumber(params, 'nodes_design_dx')
+        if val is not None and val > 0:
+            self.nodesDesignDx = val
+
+        val = self._paramNumber(params, 'nodes_design_dy')
+        if val is not None and val > 0:
+            self.nodesDesignDy = val
+
+        val = self._paramNumber(params, 'nodes_design_azimuth')
+        if val is not None and 0.0 <= val < 360.0:
+            self.nodesDesignAzimuth = val
+
+        val = self._paramNumber(params, 'nodes_design_start_line')
+        if val is not None and val >= 1:
+            self.nodesDesignStartLine = int(val)
+
+        val = self._paramNumber(params, 'nodes_design_start_station')
+        if val is not None and val >= 1:
+            self.nodesDesignStartStation = int(val)
+
+        if isinstance(params.get('nodes_design_stagger'), bool):
+            self.nodesDesignStagger = params['nodes_design_stagger']
+
+        name = self._paramFilename(params, 'nodes_output_filename')
+        if name:
+            self.nodesOutputFilename = name
+
+        val = self._paramNumber(params, 'shots_design_dx')
+        if val is not None and val > 0:
+            self.shotsDesignDx = val
+
+        val = self._paramNumber(params, 'shots_design_dy')
+        if val is not None and val > 0:
+            self.shotsDesignDy = val
+
+        val = self._paramNumber(params, 'shots_design_azimuth')
+        if val is not None and 0.0 <= val < 360.0:
+            self.shotsDesignAzimuth = val
+
+        val = self._paramNumber(params, 'shots_design_start_line')
+        if val is not None and val >= 1:
+            self.shotsDesignStartLine = int(val)
+
+        val = self._paramNumber(params, 'shots_design_start_station')
+        if val is not None and val >= 1:
+            self.shotsDesignStartStation = int(val)
+
+        val = self._paramNumber(params, 'shots_design_n_sources')
+        if val is not None and 1 <= val <= 6:
+            self.shotsDesignNSources = int(val)
+
+        if isinstance(params.get('shots_design_use_halo'), bool):
+            self.shotsDesignUseHalo = params['shots_design_use_halo']
+
+        name = self._paramFilename(params, 'shots_output_filename')
+        if name:
+            self.shotsOutputFilename = name
+
+        # Layer Preferences: nodes/shots/sail color+size, pol2/polshot/
+        # halo polygon outline color+width, fold/azimuth map opacity and
+        # color-legend visibility
+        col = self._paramColor(params, 'nodes_color')
+        if col:
+            self.nodesColor = col
+        val = self._paramNumber(params, 'nodes_size')
+        if val is not None and val > 0:
+            self.nodesSize = val
+
+        col = self._paramColor(params, 'shots_color')
+        if col:
+            self.shotsColor = col
+        val = self._paramNumber(params, 'shots_size')
+        if val is not None and val > 0:
+            self.shotsSize = val
+
+        col = self._paramColor(params, 'sail_color')
+        if col:
+            self.sailColor = col
+        val = self._paramNumber(params, 'sail_size')
+        if val is not None and val > 0:
+            self.sailSize = val
+
+        col = self._paramColor(params, 'pol_node_color')
+        if col:
+            self.polNodeColor = col
+        val = self._paramNumber(params, 'pol_node_outline_width')
+        if val is not None and val > 0:
+            self.polNodeOutlineWidth = val
+
+        col = self._paramColor(params, 'pol_shot_color')
+        if col:
+            self.polShotColor = col
+        val = self._paramNumber(params, 'pol_shot_outline_width')
+        if val is not None and val > 0:
+            self.polShotOutlineWidth = val
+
+        col = self._paramColor(params, 'halo_color')
+        if col:
+            self.haloColor = col
+        val = self._paramNumber(params, 'halo_outline_width')
+        if val is not None and val > 0:
+            self.haloOutlineWidth = val
+
+        val = self._paramNumber(params, 'fold_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.foldOpacity = val
+
+        if isinstance(params.get('fold_legend_visible'), bool):
+            self.foldLegendVisible = params['fold_legend_visible']
+
+        val = self._paramNumber(params, 'azimuth_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.azimuthOpacity = val
+
+        if isinstance(params.get('azimuth_legend_visible'), bool):
+            self.azimuthLegendVisible = params['azimuth_legend_visible']
+
+        # View menu: which layers/statusbar are checked
+        view_bool_keys = {
+            'view_statusbar': 'viewStatusbar',
+            'view_nodes_layer': 'viewNodesLayer',
+            'view_shots_layer': 'viewShotsLayer',
+            'view_sail_layer': 'viewSailLayer',
+            'view_grid_layer': 'viewGridLayer',
+            'view_pol_node_layer': 'viewPolNodeLayer',
+            'view_pol_shot_layer': 'viewPolShotLayer',
+            'view_halo_layer': 'viewHaloLayer',
+            'view_raster_bathy_layer': 'viewRasterBathyLayer',
+            'view_fold_layer': 'viewFoldLayer',
+            'view_azimuth_layer': 'viewAzimuthLayer',
+        }
+        for param_key, attr_name in view_bool_keys.items():
+            if isinstance(params.get(param_key), bool):
+                setattr(self, attr_name, params[param_key])
+
+    def _saveParams(self):
+        """ Persist input_dir/output_dir, the nodes/shots include-boundary
+        defaults, the Nodes/Shots Grid (Design) defaults, and all Layer
+        Preferences (colors/sizes/widths/opacities/legend visibility) to
+        the JSON params file so they survive across app restarts.
+        Best-effort: a write failure (e.g. read-only folder) is reported
+        but never blocks the setting change itself -- the new value is
+        still used for the rest of this session. """
+        path = self._paramsFilePath()
+        params = {
+            'input_dir': self.input_dir,
+            'output_dir': self.output_dir,
+            'nodes_include_boundary': self.nodesIncludeBoundary,
+            'shots_include_boundary': self.shotsIncludeBoundary,
+            'nodes_design_dx': self.nodesDesignDx,
+            'nodes_design_dy': self.nodesDesignDy,
+            'nodes_design_azimuth': self.nodesDesignAzimuth,
+            'nodes_design_start_line': self.nodesDesignStartLine,
+            'nodes_design_start_station': self.nodesDesignStartStation,
+            'nodes_design_stagger': self.nodesDesignStagger,
+            'nodes_output_filename': self.nodesOutputFilename,
+            'shots_design_dx': self.shotsDesignDx,
+            'shots_design_dy': self.shotsDesignDy,
+            'shots_design_azimuth': self.shotsDesignAzimuth,
+            'shots_design_start_line': self.shotsDesignStartLine,
+            'shots_design_start_station': self.shotsDesignStartStation,
+            'shots_design_n_sources': self.shotsDesignNSources,
+            'shots_design_use_halo': self.shotsDesignUseHalo,
+            'shots_output_filename': self.shotsOutputFilename,
+            'nodes_color': self.nodesColor.name(),
+            'nodes_size': self.nodesSize,
+            'shots_color': self.shotsColor.name(),
+            'shots_size': self.shotsSize,
+            'sail_color': self.sailColor.name(),
+            'sail_size': self.sailSize,
+            'pol_node_color': self.polNodeColor.name(),
+            'pol_node_outline_width': self.polNodeOutlineWidth,
+            'pol_shot_color': self.polShotColor.name(),
+            'pol_shot_outline_width': self.polShotOutlineWidth,
+            'halo_color': self.haloColor.name(),
+            'halo_outline_width': self.haloOutlineWidth,
+            'fold_opacity': self.foldOpacity,
+            'fold_legend_visible': self.foldLegendVisible,
+            'azimuth_opacity': self.azimuthOpacity,
+            'azimuth_legend_visible': self.azimuthLegendVisible,
+            # View menu -- read straight off the live checkboxes rather
+            # than a separate shadow attribute for each, since showLayer()
+            # (the one triggered slot shared by all of them) has no way
+            # to know which single one changed
+            'view_statusbar': self.viewStatusbar,
+            'view_nodes_layer': self.actShowNodesLayer.isChecked(),
+            'view_shots_layer': self.actShowShotsLayer.isChecked(),
+            'view_sail_layer': self.actShowSailLayer.isChecked(),
+            'view_grid_layer': self.actShowGridLayer.isChecked(),
+            'view_pol_node_layer': self.actShowPolNodeLayer.isChecked(),
+            'view_pol_shot_layer': self.actShowPolShotLayer.isChecked(),
+            'view_halo_layer': self.actShowHaloLayer.isChecked(),
+            'view_raster_bathy_layer': self.actShowRasterBathyLayer.isChecked(),
+            'view_fold_layer': self.actShowFoldLayer.isChecked(),
+            'view_azimuth_layer': self.actShowAzimuthLayer.isChecked(),
+        }
+        try:
+            with open(path, 'w') as f:
+                json.dump(params, f, indent=2)
+        except Exception as e:
+            QMessageBox.warning(self, "Parametros",
+                "A opcao foi alterada para esta sessao, mas nao foi possivel "
+                "salvar em disco (%s): %s" % (path, str(e)))
+
+    def _tryAutoLoadCMPCache(self, notify=False):
+        """ If <output_dir>/cmp_cache.cmp exists, adopt it as the current
+        CMP cache (self.cmp_file/self.cmp_max_offset/self.cmp_extent) so
+        it is reused instead of silently ignored -- this is what lets the
+        cache survive across app restarts, since only the in-memory
+        reference (not the file itself) is lost when the app closes. """
+        candidate = os.path.join(self.output_dir, "cmp_cache.cmp")
+        if not os.path.exists(candidate):
+            return False
+
+        extent, max_offset_cap, count = self._readCMPHeader(candidate)
+        if count == 0 or max_offset_cap is None:
+            return False
+
+        self.cmp_file = candidate
+        self.cmp_extent = extent
+        self.cmp_max_offset = max_offset_cap
+
+        if notify:
+            QMessageBox.information(self, "Arquivo CMP",
+                "Cache CMP encontrado e carregado automaticamente:\n%s\n\n"
+                "%d pares, offset maximo = %.1f m"
+                % (candidate, count, max_offset_cap))
+        return True
+
+    def setInputDir(self):
+        """ Folder used as the default location for the "Open file"
+        dialogs (Layers menu): nodes/shots/sail/grid/pol2/pol3, and for
+        auto-loading pol2.txt/polshot.txt at startup. """
+        new_dir = QFileDialog.getExistingDirectory(self,
+            "Escolha a pasta com seus arquivos de entrada (nodes, shots, sail, pol2, pol3, etc.)",
+            self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        if new_dir:
+            self.input_dir = new_dir
+            self._saveParams()
+
+    def setOutputDir(self):
+        """ Folder used as the default save location for generated/
+        computed files: design grids (nodes/shots), sail.txt,
+        cmp_cache.cmp and survey_report.pdf. Changing it also checks for
+        (and offers to reuse) a cmp_cache.cmp already sitting there. """
+        new_dir = QFileDialog.getExistingDirectory(self,
+            "Escolha a pasta onde salvar os arquivos calculados (grids, sail, CMP, relatorio)",
+            self.output_dir, options=QFileDialog.DontUseNativeDialog)
+        if new_dir:
+            self.output_dir = new_dir
+            self._saveParams()
+            self._tryAutoLoadCMPCache(notify=True)
+
+    def toggleNodesIncludeBoundary(self, checked):
+        self.nodesIncludeBoundary = checked
+        self._saveParams()
+
+    def toggleShotsIncludeBoundary(self, checked):
+        self.shotsIncludeBoundary = checked
+        self._saveParams()
+
+    def setNodesDesignDx(self):
+        val, ok = QInputDialog.getDouble(self, "Nodes Grid (Design)",
+            "Espacamento entre nodes na linha - eixo X (m):", self.nodesDesignDx, 0.1, 100000.0, 1)
+        if ok:
+            self.nodesDesignDx = val
+            self._saveParams()
+
+    def setNodesDesignDy(self):
+        val, ok = QInputDialog.getDouble(self, "Nodes Grid (Design)",
+            "Espacamento entre linhas de nodes - eixo Y (m):", self.nodesDesignDy, 0.1, 100000.0, 1)
+        if ok:
+            self.nodesDesignDy = val
+            self._saveParams()
+
+    def setNodesDesignAzimuth(self):
+        val, ok = QInputDialog.getDouble(self, "Nodes Grid (Design)",
+            "Direcao das linhas de nodes (azimute, graus, 0 = Norte):",
+            self.nodesDesignAzimuth, 0.0, 359.9, 1)
+        if ok:
+            self.nodesDesignAzimuth = val
+            self._saveParams()
+
+    def setNodesDesignStartLine(self):
+        val, ok = QInputDialog.getInt(self, "Nodes Grid (Design)",
+            "Numero da primeira linha (L):", self.nodesDesignStartLine, 1, 999999, 1)
+        if ok:
+            self.nodesDesignStartLine = val
+            self._saveParams()
+
+    def setNodesDesignStartStation(self):
+        val, ok = QInputDialog.getInt(self, "Nodes Grid (Design)",
+            "Numero da primeira estacao/node (S):", self.nodesDesignStartStation, 1, 999999, 1)
+        if ok:
+            self.nodesDesignStartStation = val
+            self._saveParams()
+
+    def toggleNodesDesignStagger(self, checked):
+        self.nodesDesignStagger = checked
+        self._saveParams()
+
+    def setNodesOutputFilename(self):
+        name, ok = QInputDialog.getText(self, "Nodes Grid (Design)",
+            "Nome do arquivo de saida (salvo em output_dir):", text=self.nodesOutputFilename)
+        if ok and name.strip():
+            name = os.path.basename(name.strip())
+            if not name.lower().endswith('.txt'):
+                name += '.txt'
+            self.nodesOutputFilename = name
+            self._saveParams()
+
+    def setShotsDesignDx(self):
+        val, ok = QInputDialog.getDouble(self, "Shots Grid (Design)",
+            "Espacamento de tiro - intervalo entre tiros de uma mesma fonte, na linha (m):",
+            self.shotsDesignDx, 0.1, 100000.0, 1)
+        if ok:
+            self.shotsDesignDx = val
+            self._saveParams()
+
+    def setShotsDesignDy(self):
+        val, ok = QInputDialog.getDouble(self, "Shots Grid (Design)",
+            "Espacamento entre linhas de tiro (m):", self.shotsDesignDy, 0.1, 100000.0, 1)
+        if ok:
+            self.shotsDesignDy = val
+            self._saveParams()
+
+    def setShotsDesignAzimuth(self):
+        val, ok = QInputDialog.getDouble(self, "Shots Grid (Design)",
+            "Direcao das linhas de shots (azimute, graus, 0 = Norte):",
+            self.shotsDesignAzimuth, 0.0, 359.9, 1)
+        if ok:
+            self.shotsDesignAzimuth = val
+            self._saveParams()
+
+    def setShotsDesignStartLine(self):
+        val, ok = QInputDialog.getInt(self, "Shots Grid (Design)",
+            "Numero da primeira linha (L):", self.shotsDesignStartLine, 1, 999999, 1)
+        if ok:
+            self.shotsDesignStartLine = val
+            self._saveParams()
+
+    def setShotsDesignStartStation(self):
+        val, ok = QInputDialog.getInt(self, "Shots Grid (Design)",
+            "Numero da primeira estacao/shot (S):", self.shotsDesignStartStation, 1, 999999, 1)
+        if ok:
+            self.shotsDesignStartStation = val
+            self._saveParams()
+
+    def setShotsDesignNSources(self):
+        val, ok = QInputDialog.getInt(self, "Shots Grid (Design)",
+            "Numero de fontes do navio:\n1 = sem flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop -- ate 6",
+            self.shotsDesignNSources, 1, 6, 1)
+        if ok:
+            self.shotsDesignNSources = val
+            self._saveParams()
+
+    def toggleShotsDesignUseHalo(self, checked):
+        self.shotsDesignUseHalo = checked
+        self._saveParams()
+
+    def setShotsOutputFilename(self):
+        name, ok = QInputDialog.getText(self, "Shots Grid (Design)",
+            "Nome do arquivo de saida (salvo em output_dir):", text=self.shotsOutputFilename)
+        if ok and name.strip():
+            name = os.path.basename(name.strip())
+            if not name.lower().endswith('.txt'):
+                name += '.txt'
+            self.shotsOutputFilename = name
+            self._saveParams()
+
+    def showHelp(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Ajuda - OBN Design")
+        dialog.resize(700, 600)
+        layout = QVBoxLayout(dialog)
+
+        text = QTextEdit()
+        text.setReadOnly(True)
+        text.setHtml(HELP_HTML)
+        layout.addWidget(text)
+
+        close_btn = QPushButton("Fechar")
+        close_btn.clicked.connect(dialog.close)
+        layout.addWidget(close_btn)
+
+        dialog.setLayout(layout)
+        dialog.exec_()
+
+    def showAbout(self):
+        QMessageBox.about(self, "Sobre o OBN Design",
+            "<h3>OBN Design</h3>"
+            "<p>Versao %s</p>"
+            "<p>Desenvolvido no ambito do projeto <b>%s</b>.</p>"
+            "<p>Ferramenta para desenho e QC de aquisicao sismica OBN "
+            "(Ocean Bottom Node): plotagem de nodes, shots, sail lines e "
+            "poligonos de area; geracao de grid de nodes/shots; calculo de "
+            "fold, azimute e diagramas offset-azimute.</p>"
+            % (APP_VERSION, APP_PROJECT))
+
+    def colorLayerDialog(self):
+
+        col= QColorDialog.getColor()
+        if col.isValid():
+           isymbol = QgsMarkerSymbolV2.createSimple({'color' : col,
+                  'size' : "5", 'name' : "circle" })
+           renderer = QgsSingleSymbolRendererV2(isymbol)
+           self.layer.setRendererV2(renderer)
+
+    def setNodesColor(self):
+        col = QColorDialog.getColor(self.nodesColor, self, "Cor dos Nodes")
+        if col.isValid():
+            self.nodesColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setNodesSize(self):
+        size, ok = QInputDialog.getDouble(self, "Tamanho dos Nodes",
+            "Tamanho:", self.nodesSize, 0.1, 50.0, 1)
+        if ok:
+            self.nodesSize = size
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setShotsColor(self):
+        col = QColorDialog.getColor(self.shotsColor, self, "Cor dos Shots")
+        if col.isValid():
+            self.shotsColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setShotsSize(self):
+        size, ok = QInputDialog.getDouble(self, "Tamanho dos Shots",
+            "Tamanho:", self.shotsSize, 0.1, 50.0, 1)
+        if ok:
+            self.shotsSize = size
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setSailColor(self):
+        col = QColorDialog.getColor(self.sailColor, self, "Cor da Sail Line")
+        if col.isValid():
+            self.sailColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setSailSize(self):
+        size, ok = QInputDialog.getDouble(self, "Tamanho da Sail Line",
+            "Tamanho:", self.sailSize, 0.1, 50.0, 1)
+        if ok:
+            self.sailSize = size
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setPolNodeColor(self):
+        col = QColorDialog.getColor(self.polNodeColor, self, "Cor do Poligono de Nodes")
+        if col.isValid():
+            self.polNodeColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setPolNodeWidth(self):
+        width, ok = QInputDialog.getDouble(self, "Espessura da linha - Poligono de Nodes",
+            "Espessura (mm):", self.polNodeOutlineWidth, 0.1, 20.0, 2)
+        if ok:
+            self.polNodeOutlineWidth = width
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setPolShotColor(self):
+        col = QColorDialog.getColor(self.polShotColor, self, "Cor do Poligono de Shots")
+        if col.isValid():
+            self.polShotColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setPolShotWidth(self):
+        width, ok = QInputDialog.getDouble(self, "Espessura da linha - Poligono de Shots",
+            "Espessura (mm):", self.polShotOutlineWidth, 0.1, 20.0, 2)
+        if ok:
+            self.polShotOutlineWidth = width
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setHaloColor(self):
+        col = QColorDialog.getColor(self.haloColor, self, "Cor do Halo")
+        if col.isValid():
+            self.haloColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setHaloWidth(self):
+        width, ok = QInputDialog.getDouble(self, "Espessura da linha - Halo",
+            "Espessura (mm):", self.haloOutlineWidth, 0.1, 20.0, 2)
+        if ok:
+            self.haloOutlineWidth = width
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def _positionLogo(self):
+        """ Keep the GISIS logo overlay pinned to the bottom-right corner
+        of the map canvas, with a small margin. """
+        if not getattr(self, 'logoLabel', None):
+            return
+        margin = 10
+        x = max(self.map_canvas.width() - self.logoLabel.width() - margin, 0)
+        y = max(self.map_canvas.height() - self.logoLabel.height() - margin, 0)
+        self.logoLabel.move(x, y)
+
+    def resizeEvent(self, event):
+        QMainWindow.resizeEvent(self, event)
+        self._positionLogo()
+
+    def _askLineGeometry(self, friendly_name, title):
+        """ Ask, right after a nodes/shots/sail layer is loaded manually
+        (Layers menu), whether to enter the real design azimuth and X/Y
+        spacing directly, instead of letting the Survey Report try to
+        measure/estimate them from the loaded geometry -- which can be
+        thrown off by a skipped station, noisy real-world coordinates,
+        or edge effects near an irregular polygon. Since these are
+        normally known design values (whoever built the survey knows
+        them), entering them directly is more reliable than any
+        geometric measurement.
+
+        Returns (azimuth, dx, dy): each is the value entered, or None if
+        the user answered "Nao" to the initial question, or canceled
+        that specific field's dialog (in which case just that value
+        falls back to automatic measurement/estimation in
+        _layerLineStats). Layers generated by Design > Gerar Nodes/Shots
+        already know these values exactly and don't call this. """
+        reply = QMessageBox.question(self, title,
+            "Quer entrar com o azimute e o espacamento X/Y das linhas de %s?" % friendly_name,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return None, None, None
+
+        azimuth, ok1 = QInputDialog.getDouble(self, title,
+            "Direcao das linhas de %s (azimute, graus, 0 = Norte):" % friendly_name,
+            0.0, 0.0, 359.9, 1)
+        azimuth = azimuth if ok1 else None
+
+        dx, ok2 = QInputDialog.getDouble(self, title,
+            "Espacamento de %s -- eixo X, ao longo da linha (m):" % friendly_name,
+            50.0, 0.01, 100000.0, 2)
+        dx = dx if ok2 else None
+
+        dy, ok3 = QInputDialog.getDouble(self, title,
+            "Espacamento de %s -- eixo Y, entre linhas (m):" % friendly_name,
+            50.0, 0.01, 100000.0, 2)
+        dy = dy if ok3 else None
+
+        return azimuth, dx, dy
+
+    def showXY( self, p ):
+       """ SLOT. Show coordinates """
+       self.lblXY.setText( str(float(p.x())) + " | " + str(float(p.y())) )
+
+    def connect_pt(self):
+        self.map_canvas.setMapTool(self.tool_connect)
+        self.connect_action.setChecked(True)
+
+    def selectArea(self):
+        self.map_canvas.setMapTool(self.tool_area_select)
+        self.area_select_action.setChecked(True)
+
+    def countInArea(self, rect):
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+
+        node_count = 0
+        shot_count = 0
+
+        if nodes_layer and nodes_layer.isValid():
+            for f in nodes_layer.getFeatures():
+                geom = f.geometry()
+                if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
+                    node_count += 1
+
+        if shots_layer and shots_layer.isValid():
+            for f in shots_layer.getFeatures():
+                geom = f.geometry()
+                if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
+                    shot_count += 1
+
+        QMessageBox.information(self, "Contagem na Area",
+            "Area selecionada:\nX: [%.1f, %.1f]   Y: [%.1f, %.1f]\n\nNodes: %d\nShots: %d"
+            % (rect.xMinimum(), rect.xMaximum(), rect.yMinimum(), rect.yMaximum(),
+               node_count, shot_count))
+
+        self.area_select_action.setChecked(False)
+
+    def connect_complete(self, pt1, pt2):
+
+        distance_calc = QgsDistanceArea()
+        a=pt1.x()-pt2.x()
+        distance = distance_calc.measureLine([pt1,pt2]) / 1000
+        angle = math.atan2(pt2.x()-pt1.x(), pt2.y()-pt1.y())
+        angle = math.degrees(angle)
+        if angle < 0: 
+          angle=angle + 360
+        QMessageBox.information(None,
+                                "Distance and Azimuth",
+                                "Distance = %s (Km)                                            Azimuth =  %s (degrees)"
+                                % (str(distance), str(angle)))
+
+    def showDEP ( self, p ):
+        """ SLOT. SHOW Depth """
+        if (next((x for x in lay if x.name() == 'bathymetry'), None)):
+          layer=next((x for x in lay if x.name() == 'bathymetry'), None)
+          ident = layer.dataProvider().identify(p, QgsRaster.IdentifyFormatValue)
+          
+          pal = self.lblDep.palette()
+          pal.setColor(QPalette.WindowText, QColor("red"))
+          self.lblDep.setPalette(pal)
+
+          self.lblDep.setText( str(ident.results()[1]) +  "  m" )
+          self.lblDep.setFont(QFont("Arial", 22))
+
+
+    def showScale( self, scale ):
+       """ SLOT. Show scale """
+       self.lblScale.setText( "Scale 1:" + str(round(scale)) )
+
+    def getSourceReceiverPairs(self, min_offset, max_offset, progress_title="Calculando...", cache_path=None):
+        """ Generator yielding (mx, my, offset, azimuth) tuples for every
+        node-shot pair with min_offset <= offset <= max_offset.
+
+        Memory-safe for very large surveys: pairs are streamed one at a
+        time, never all held in memory at once, and the on-disk cache is
+        a compact binary format (fast to read/write, no text parsing).
+
+        - If an on-disk CMP cache (self.cmp_file) already covers
+          max_offset, pairs are streamed back from that file (filtered by
+          offset), without touching the nodes/shots layers again.
+        - Otherwise, pairs are computed fresh from the nodes/shots layers
+          (via a spatial index) and, in the same pass, streamed straight
+          to a new CMP cache file on disk (cache_path, defaulting to
+          <data_dir>/cmp_cache.cmp) -- so every Fold/Azimuth/Rose
+          calculation doubles as "Gerar arquivo CMP" automatically.
+
+        After exhausting the generator, check self.pairs_error (a message
+        string, or None), self.pairs_canceled (bool) and
+        self.pairs_from_cache (bool) to know the outcome. """
+
+        self.pairs_error = None
+        self.pairs_canceled = False
+        self.pairs_from_cache = False
+
+        if (self.cmp_file and self.cmp_max_offset is not None
+                and max_offset <= self.cmp_max_offset
+                and os.path.exists(self.cmp_file)):
+            self.pairs_from_cache = True
+            try:
+                with open(self.cmp_file, 'rb') as f:
+                    magic = f.read(len(CMP_MAGIC))
+                    if magic != CMP_MAGIC:
+                        raise ValueError("formato de arquivo CMP invalido ou incompativel")
+                    f.read(CMP_HEADER_SIZE)   # already known via self.cmp_extent/self.cmp_max_offset
+                    while True:
+                        chunk = f.read(CMP_RECORD_SIZE)
+                        if len(chunk) < CMP_RECORD_SIZE:
+                            break
+                        mx, my, offset, azimuth = struct.unpack(CMP_RECORD_FMT, chunk)
+                        if min_offset <= offset <= max_offset:
+                            yield (mx, my, offset, azimuth)
+            except Exception as e:
+                self.pairs_error = "Erro ao ler o cache CMP (%s): %s" % (self.cmp_file, str(e))
+            return
+
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+
+        if not nodes_layer or not shots_layer:
+            self.pairs_error = "Carregue as camadas de Nodes e Shots antes de calcular."
+            return
+        if not nodes_layer.isValid() or not shots_layer.isValid():
+            self.pairs_error = "As camadas de Nodes e/ou Shots nao sao validas."
+            return
+
+        node_pts = [f.geometry().asPoint() for f in nodes_layer.getFeatures()
+                   if f.geometry() and not f.geometry().isEmpty()]
+        shot_pts = [f.geometry().asPoint() for f in shots_layer.getFeatures()
+                   if f.geometry() and not f.geometry().isEmpty()]
+
+        if not node_pts or not shot_pts:
+            self.pairs_error = "As camadas de Nodes/Shots estao vazias."
+            return
+
+        index = QgsSpatialIndex()
+        node_feats = []
+        for i, p in enumerate(node_pts):
+            feat = QgsFeature(i)
+            feat.setGeometry(QgsGeometry.fromPointXY(p))
+            node_feats.append(feat)
+            index.insertFeature(feat)
+
+        all_x = [p.x() for p in node_pts] + [p.x() for p in shot_pts]
+        all_y = [p.y() for p in node_pts] + [p.y() for p in shot_pts]
+        self.cmp_extent = (min(all_x), max(all_x), min(all_y), max(all_y))
+
+        if cache_path is None:
+            cache_path = os.path.join(self.output_dir, "cmp_cache.cmp")
+
+        cache_f = None
+        try:
+            cache_f = open(cache_path, 'wb')
+            cache_f.write(CMP_MAGIC)
+            cache_f.write(struct.pack(CMP_HEADER_FMT,
+                self.cmp_extent[0], self.cmp_extent[1],
+                self.cmp_extent[2], self.cmp_extent[3], max_offset))
+        except Exception:
+            cache_f = None   # if the cache file can't be written, still compute normally
+
+        progress = QProgressDialog(progress_title, "Cancelar", 0, len(shot_pts), self)
+        progress.setWindowTitle("Calculando")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        try:
+            for i, sp in enumerate(shot_pts):
+                if i % 20 == 0:
+                    progress.setValue(i)
+                    if progress.wasCanceled():
+                        self.pairs_canceled = True
+                        break
+                rect = QgsRectangle(sp.x() - max_offset, sp.y() - max_offset,
+                                    sp.x() + max_offset, sp.y() + max_offset)
+                for nid in index.intersects(rect):
+                    np_ = node_pts[nid]
+                    dx = np_.x() - sp.x()
+                    dy = np_.y() - sp.y()
+                    offset = math.hypot(dx, dy)
+                    if offset > max_offset or offset < min_offset:
+                        continue
+                    mx = (sp.x() + np_.x()) / 2.0
+                    my = (sp.y() + np_.y()) / 2.0
+                    azimuth = math.degrees(math.atan2(dx, dy))
+                    if azimuth < 0:
+                        azimuth += 360.0
+                    if cache_f:
+                        cache_f.write(struct.pack(CMP_RECORD_FMT, mx, my, offset, azimuth))
+                    yield (mx, my, offset, azimuth)
+            progress.setValue(len(shot_pts))
+        finally:
+            if cache_f:
+                cache_f.close()
+                if not self.pairs_canceled and not self.pairs_error:
+                    self.cmp_file = cache_path
+                    self.cmp_max_offset = max_offset
+                else:
+                    try:
+                        os.remove(cache_path)
+                    except OSError:
+                        pass
+
+    def buildCMPTable(self):
+        """ Compute ALL node-shot pairs (mx, my, offset, azimuth) up to a
+        chosen max offset, streaming them straight to a CSV file on disk
+        (never holding the full set in memory). Any Fold/Azimuth/Rose
+        calculation done afterwards with max offset <= this cap reuses the
+        file instead of recomputing the full spatial search. """
+
+        max_offset, ok = QInputDialog.getDouble(self, "Arquivo CMP",
+            "Offset maximo a incluir no arquivo CMP (m):\n"
+            "Calculos feitos depois podem usar qualquer offset ate este valor\n"
+            "sem precisar recalcular tudo de novo.",
+            8000.0, 0.0, 1000000.0, 1)
+        if not ok:
+            return
+
+        default_path = os.path.join(self.output_dir, "cmp_cache.cmp")
+        path, _ = QFileDialog.getSaveFileName(self, "Salvar arquivo CMP", default_path,
+            "Arquivo CMP (*.cmp)", options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        if not path.lower().endswith('.cmp'):
+            path += '.cmp'
+
+        old_file, old_cap = self.cmp_file, self.cmp_max_offset
+        self.cmp_file, self.cmp_max_offset = None, None   # force a fresh computation
+
+        count = 0
+        for _ in self.getSourceReceiverPairs(0.0, max_offset, "Gerando arquivo CMP...", cache_path=path):
+            count += 1
+
+        if self.pairs_error:
+            self.cmp_file, self.cmp_max_offset = old_file, old_cap
+            QMessageBox.warning(self, "Arquivo CMP", self.pairs_error)
+            return
+        if self.pairs_canceled:
+            self.cmp_file, self.cmp_max_offset = old_file, old_cap
+            QMessageBox.information(self, "Arquivo CMP", "Geracao cancelada.")
+            return
+        if count == 0:
+            self.cmp_file, self.cmp_max_offset = old_file, old_cap
+            QMessageBox.information(self, "Arquivo CMP",
+                "Nenhum par fonte-receptor encontrado ate o offset informado.")
+            return
+
+        QMessageBox.information(self, "Arquivo CMP",
+            "Arquivo CMP gerado e salvo em disco:\n%s\n\n"
+            "%d pares (offset ate %.1f m).\n\n"
+            "Fold Map, Azimuth Map e Fold Rose calculados agora com offset\n"
+            "maximo ate esse valor vao reaproveitar o arquivo automaticamente."
+            % (path, count, max_offset))
+
+    def saveCMPTable(self):
+        """ Save a copy of the current on-disk CMP cache elsewhere. """
+        if not self.cmp_file or not os.path.exists(self.cmp_file):
+            QMessageBox.warning(self, "Arquivo CMP",
+                "Nenhum arquivo CMP em cache no momento. Calcule um Fold/Azimuth Map, "
+                "ou use 'Gerar arquivo CMP' primeiro.")
+            return
+
+        path, _ = QFileDialog.getSaveFileName(self, "Salvar copia do arquivo CMP",
+            self.output_dir, "Arquivo CMP (*.cmp)", options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        if not path.lower().endswith('.cmp'):
+            path += '.cmp'
+
+        try:
+            shutil.copy(self.cmp_file, path)
+        except Exception as e:
+            QMessageBox.warning(self, "Arquivo CMP", "Erro ao copiar: %s" % str(e))
+            return
+
+        QMessageBox.information(self, "Arquivo CMP", "Copia salva em:\n%s" % path)
+
+    def loadCMPTable(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Carregar arquivo CMP", self.output_dir,
+            "Arquivo CMP (*.cmp)", options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+
+        extent, max_offset_cap, count = self._readCMPHeader(path)
+
+        if count == 0:
+            QMessageBox.warning(self, "Arquivo CMP", "Arquivo vazio ou invalido.")
+            return
+
+        self.cmp_file = path
+        self.cmp_extent = extent
+        self.cmp_max_offset = max_offset_cap
+
+        if self.cmp_max_offset is None:
+            max_offset_cap, ok = QInputDialog.getDouble(self, "Arquivo CMP",
+                "O arquivo nao tem cabecalho de offset maximo.\n"
+                "Informe o offset maximo coberto por este arquivo (m):",
+                8000.0, 0.0, 1000000.0, 1)
+            if ok:
+                self.cmp_max_offset = max_offset_cap
+
+        QMessageBox.information(self, "Arquivo CMP",
+            "Arquivo CMP carregado (%s): %d pares, offset maximo = %s m"
+            % (path, count, str(self.cmp_max_offset)))
+
+    def _loadPolygonForDesign(self, poly_name, friendly_name, title):
+        """ Look up poly_name in the loaded layers and return its (single
+        feature) geometry, or None (with a warning already shown to the
+        user) if it's missing, invalid or empty. """
+        pol_layer = next((x for x in lay if x.name() == poly_name), None)
+        if not pol_layer or not pol_layer.isValid():
+            QMessageBox.warning(self, title,
+                "Carregue o poligono de %s (%s) antes de gerar o grid." % (friendly_name, poly_name))
+            return None
+
+        feats = list(pol_layer.getFeatures())
+        if not feats or not feats[0].geometry() or feats[0].geometry().isEmpty():
+            QMessageBox.warning(self, title,
+                "O poligono de %s (%s) esta vazio ou invalido." % (friendly_name, poly_name))
+            return None
+        return feats[0].geometry()
+
+    def computeNodesHalo(self):
+        """ Expand (buffer outward) the pol2 (Node Polygon) boundary by a
+        fixed distance -- the "halo" -- so every point on the new
+        boundary sits exactly that distance away from the original
+        polygon. This is a standard GEOS/QGIS round buffer: an outward
+        Minkowski sum of the polygon with a disk of the given radius,
+        which is exactly the "expanded polygon at a fixed distance"
+        operation being asked for. Saves the result as a new 'halo'
+        polygon layer, shown on the map the same way as pol2/polshot. """
+        title = 'Nodes Halo'
+        poly_geom = self._loadPolygonForDesign('pol2', 'nodes', title)
+        if poly_geom is None:
+            return
+
+        halo_dist, ok = QInputDialog.getDouble(self, title,
+            "Halo distance -- how far outward to expand the nodes polygon (m):",
+            500.0, 0.1, 1000000.0, 1)
+        if not ok:
+            return
+
+        # segments per quarter-circle for the buffer's round joins -- higher
+        # means a smoother (more circular) halo around convex corners
+        buffer_segments = 16
+
+        halo_geom = poly_geom.buffer(halo_dist, buffer_segments)
+        if halo_geom is None or halo_geom.isEmpty():
+            QMessageBox.warning(self, title,
+                "Nao foi possivel calcular o halo (poligono invalido ou distancia invalida).")
+            return
+
+        halo_layer = QgsVectorLayer("Polygon?crs=epsg:31983", 'halo', "memory")
+        prov = halo_layer.dataProvider()
+        feat = QgsFeature()
+        feat.setGeometry(halo_geom)
+        prov.addFeatures([feat])
+        halo_layer.updateExtents()
+
+        self.replaceLayerInLay('halo', halo_layer)
+        self.actShowHaloLayer.setChecked(True)
+        self.showVisibleMapLayers()
+
+        ext = halo_layer.extent()
+        QMessageBox.about(self, title,
+            "Halo calculado: poligono de nodes expandido em {:.1f} m.\n"
+            "Extensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                halo_dist, ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
+
+    def _computeGridPoints(self, poly_geom, dx, dy, azimuth, start_line, start_station,
+                            include_boundary, title, progress_label,
+                            stagger_positions=1, l_phase_offset=0.0):
+        """ Core grid math, shared by Nodes, Shots and (automatically)
+        Sail Lines: a regular point grid spaced dx along the line and dy
+        between lines, running at the given azimuth (0 = North), clipped
+        to poly_geom. Returns a list of (x, y, station, line) rows, or
+        None if the user canceled or nothing could be generated (a
+        message is already shown to the user in that case).
+
+        stagger_positions/pop model round-robin along-track offsets: line
+        i (0-indexed) is shifted along-track by (i mod stagger_positions)
+        * pop, where pop = dx / stagger_positions. stagger_positions=1
+        means no offset. l_phase_offset shifts the whole line series
+        (used to center Sail Lines between their group of source
+        lines); it's 0.0 for Nodes/Shots, which keeps lines starting
+        right at the polygon's edge. """
+
+        pop = dx / stagger_positions
+
+        theta = math.radians(azimuth)
+        u = (math.sin(theta), math.cos(theta))     # along the line (station direction, spaced by dx)
+        v = (math.cos(theta), -math.sin(theta))    # perpendicular (line direction, spaced by dy)
+
+        verts = list(poly_geom.vertices())
+        if not verts:
+            QMessageBox.warning(self, title, "Nao foi possivel ler os vertices do poligono.")
+            return None
+
+        bbox = poly_geom.boundingBox()
+        cx = (bbox.xMinimum() + bbox.xMaximum()) / 2.0
+        cy = (bbox.yMinimum() + bbox.yMaximum()) / 2.0
+
+        s_vals = []
+        l_vals = []
+        for pt in verts:
+            rx = pt.x() - cx
+            ry = pt.y() - cy
+            s_vals.append(rx * u[0] + ry * u[1])
+            l_vals.append(rx * v[0] + ry * v[1])
+
+        s_min, s_max = min(s_vals), max(s_vals)
+        l_min, l_max = min(l_vals), max(l_vals)
+
+        l0 = math.floor((l_min - l_phase_offset) / dy) * dy + l_phase_offset
+        s0 = math.floor(s_min / dx) * dx
+        n_lines = int(math.floor((l_max - l0) / dy)) + 2
+        n_stations = int(math.floor((s_max - s0) / dx)) + 2
+
+        total_candidates = n_lines * n_stations
+        if total_candidates > 500000:
+            reply = QMessageBox.question(self, title,
+                "Essa configuracao vai testar aproximadamente %d pontos candidatos, "
+                "o que pode demorar bastante. Deseja continuar?" % total_candidates,
+                QMessageBox.Yes | QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return None
+
+        progress = QProgressDialog(progress_label, "Cancelar", 0, n_lines, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        rows = []
+        line_num = start_line
+        canceled = False
+        for li in range(n_lines):
+            progress.setValue(li)
+            if progress.wasCanceled():
+                canceled = True
+                break
+            l_coord = l0 + li * dy
+            if l_coord > l_max + dy:
+                break
+            s_offset = (li % stagger_positions) * pop if stagger_positions > 1 else 0.0
+            station_num = start_station
+            any_in_line = False
+            for si in range(n_stations):
+                s_coord = s0 + s_offset + si * dx
+                if s_coord > s_max + dx:
+                    break
+                x = cx + s_coord * u[0] + l_coord * v[0]
+                y = cy + s_coord * u[1] + l_coord * v[1]
+                pt_geom = QgsGeometry.fromPointXY(QgsPointXY(x, y))
+                is_inside = poly_geom.intersects(pt_geom) if include_boundary else poly_geom.contains(pt_geom)
+                if is_inside:
+                    rows.append((x, y, station_num, line_num))
+                    station_num += 1
+                    any_in_line = True
+            if any_in_line:
+                line_num += 1
+        progress.setValue(n_lines)
+
+        if canceled:
+            QMessageBox.information(self, title, "Geracao cancelada.")
+            return None
+
+        if not rows:
+            QMessageBox.information(self, title,
+                "Nenhum ponto caiu dentro do poligono com esses parametros.")
+            return None
+
+        return rows
+
+    def _saveGridLayer(self, rows, layer_name, friendly_name, title, ask_save=True, save_path=None):
+        """ Write rows (x, y, station, line tuples) to a <layer_name>.txt
+        file and (re)load it as a QGIS layer, replacing any existing
+        layer with that name and checking its View menu entry.
+
+        If ask_save is True, opens a "Save as" dialog (default suggested
+        name "<layer_name>_design.txt", same as before). If ask_save is
+        False, writes straight to save_path with no dialog -- used for
+        Sail Lines, which are now calculated and saved automatically
+        (always as "sail.txt") right after Gerar Shots, with no extra
+        questions.
+
+        Returns the path actually saved to, or None if the user canceled
+        the save dialog or the write failed (a message is already shown
+        to the user in that case). """
+
+        if ask_save:
+            default_path = os.path.join(self.output_dir, "%s_design.txt" % layer_name)
+            path, _ = QFileDialog.getSaveFileName(self, "Salvar %s.txt gerado" % layer_name,
+                default_path, "Text Files (*.txt)", options=QFileDialog.DontUseNativeDialog)
+            if not path:
+                return None
+            if not path.lower().endswith('.txt'):
+                path += '.txt'
+        else:
+            path = save_path
+
+        # Hourglass cursor for the whole write-to-disk + reload-as-layer
+        # + redraw sequence, so it's clear something is happening and
+        # worth waiting for (this can take a moment for large shots/
+        # sail files) -- always restored in the finally, whichever way
+        # this method returns.
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            try:
+                with open(path, 'w') as f:
+                    f.write("x y s l\n")
+                    for x, y, s, l in rows:
+                        f.write("%.2f %.2f %d %d\n" % (x, y, s, l))
+            except Exception as e:
+                QMessageBox.warning(self, title, "Erro ao salvar: %s" % str(e))
+                return None
+
+            filename = "file://" + path
+            uri = filename + "?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+            new_layer = QgsVectorLayer(uri, layer_name, "delimitedtext")
+            if not new_layer.isValid():
+                QMessageBox.warning(self, title,
+                    "%s gerados e salvos em:\n%s\n\nmas nao foi possivel carregar automaticamente."
+                    % (friendly_name.capitalize(), path))
+                return path
+
+            self.replaceLayerInLay(layer_name, new_layer)
+            view_checkbox = {
+                'nodes': self.actShowNodesLayer,
+                'shots': self.actShowShotsLayer,
+                'sail': self.actShowSailLayer,
+            }.get(layer_name)
+            if view_checkbox is not None:
+                view_checkbox.setChecked(True)
+            self.showVisibleMapLayers()
+            return path
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _computeSailLinesFromShots(self, shot_rows, azimuth, n_sources, pop, title):
+        """ Derive sail line waypoints directly from the shot rows that
+        were actually generated -- NOT by independently re-clipping a
+        fresh grid against the shot polygon -- so sail lines always
+        match the real acquisition geometry exactly, including near
+        irregular polygon edges where a re-clipped grid would drift out
+        of sync with the real shots.
+
+        Real shot lines are grouped into consecutive blocks of
+        n_sources lines (one flip-flop/flip-flap-flop group). Each sail
+        line is centered on its OWN block's average cross-line position
+        (measured from the real points, not assumed from the nominal
+        grid spacing), and its way-points are sampled across that
+        block's own real along-track extent, spaced at "pop" (the real
+        shot-firing interval = intervalo de tiro / n_sources). Sail line
+        numbering (L/S) is independent of the shot line numbering and
+        always restarts at 1.
+
+        Returns a list of (x, y, station, line) rows, or None if there
+        aren't at least n_sources shot lines to group (a message is
+        shown to the user in that case). """
+        theta = math.radians(azimuth)
+        u = (math.sin(theta), math.cos(theta))     # along-line direction
+        v = (math.cos(theta), -math.sin(theta))    # perpendicular (line-to-line) direction
+
+        lines = {}
+        for x, y, s, l in shot_rows:
+            lines.setdefault(l, []).append((s, x, y))
+        line_nums = sorted(lines.keys())
+        for l in line_nums:
+            lines[l].sort(key=lambda p: p[0])
+
+        if len(line_nums) < n_sources:
+            QMessageBox.warning(self, title,
+                "So %d linha(s) de tiro gerada(s) -- sao necessarias pelo menos %d (numero de "
+                "fontes) para calcular as sail lines." % (len(line_nums), n_sources))
+            return None
+
+        block_starts = list(range(0, len(line_nums), n_sources))
+        progress = QProgressDialog("Calculando sail lines...", "Cancelar", 0, len(block_starts), self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        sail_rows = []
+        sail_line_num = 1
+        canceled = False
+        for bi, block_start in enumerate(block_starts):
+            progress.setValue(bi)
+            if progress.wasCanceled():
+                canceled = True
+                break
+            block_lines = line_nums[block_start:block_start + n_sources]
+            pts = []
+            for l in block_lines:
+                pts.extend(lines[l])
+            if not pts:
+                continue
+
+            xs = [p[1] for p in pts]
+            ys = [p[2] for p in pts]
+            cx = sum(xs) / len(xs)
+            cy = sum(ys) / len(ys)
+
+            # project every point of this block onto the along-track axis
+            # (u), relative to the block's own centroid, to get the
+            # block's real along-track extent -- and onto the
+            # perpendicular axis (v) to get the block's own average
+            # cross-line position, i.e. exactly where the sail line sits
+            # between its group of real source lines.
+            s_vals = [(p[1] - cx) * u[0] + (p[2] - cy) * u[1] for p in pts]
+            l_vals = [(p[1] - cx) * v[0] + (p[2] - cy) * v[1] for p in pts]
+            s_min, s_max = min(s_vals), max(s_vals)
+            l_avg = sum(l_vals) / len(l_vals)
+
+            n_pts = int(math.floor((s_max - s_min) / pop)) + 1 if pop > 0 else 0
+            station_num = 1
+            for i in range(n_pts + 1):
+                s_coord = s_min + i * pop
+                if s_coord > s_max + 1e-6:
+                    break
+                x = cx + s_coord * u[0] + l_avg * v[0]
+                y = cy + s_coord * u[1] + l_avg * v[1]
+                sail_rows.append((x, y, station_num, sail_line_num))
+                station_num += 1
+            sail_line_num += 1
+        progress.setValue(len(block_starts))
+
+        if canceled:
+            QMessageBox.information(self, title, "Calculo de sail lines cancelado.")
+            return None
+
+        if not sail_rows:
+            QMessageBox.warning(self, title,
+                "Nao foi possivel calcular as sail lines a partir dos shots gerados.")
+            return None
+
+        return sail_rows
+
+    def designNodesGrid(self):
+        title = 'Design Nodes'
+        poly_geom = self._loadPolygonForDesign('pol2', 'nodes', title)
+        if poly_geom is None:
+            return
+
+        # dx/dy/azimuth/start_line/start_station/stagger/include_boundary/
+        # output filename are all persisted preferences now (Design >
+        # Nodes Grid (Design)) instead of asked every run -- change them
+        # there if needed before running this.
+        dx = self.nodesDesignDx
+        dy = self.nodesDesignDy
+        azimuth = self.nodesDesignAzimuth
+        start_line = self.nodesDesignStartLine
+        start_station = self.nodesDesignStartStation
+        include_boundary = self.nodesIncludeBoundary
+        stagger_positions = 2 if self.nodesDesignStagger else 1
+
+        rows = self._computeGridPoints(poly_geom, dx, dy, azimuth, start_line, start_station,
+            include_boundary, title, "Gerando grid de nodes...", stagger_positions=stagger_positions)
+        if not rows:
+            return
+
+        path = self._saveGridLayer(rows, 'nodes', 'nodes', title, ask_save=False,
+            save_path=os.path.join(self.output_dir, self.nodesOutputFilename))
+        if not path:
+            return
+        self.nodesAzimuth = azimuth
+        self.nodesDx = dx
+        self.nodesDy = dy
+
+        n_lines_out = len(set(r[3] for r in rows))
+        QMessageBox.information(self, title,
+            "Grid de nodes gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s"
+            % (len(rows), n_lines_out, path))
+
+    def designShotsGrid(self):
+        title = 'Design Shots'
+
+        # boundary polygon (loaded polshot vs expanded halo), dx/dy/
+        # azimuth/start_line/start_station/n_sources/include_boundary/
+        # output filename are all persisted preferences now (Design >
+        # Shots Grid (Design)) instead of asked every run -- change them
+        # there if needed before running this.
+        if self.shotsDesignUseHalo:
+            poly_geom = self._loadPolygonForDesign('halo', 'Halo', title)
+        else:
+            poly_geom = self._loadPolygonForDesign('polshot', 'shots', title)
+        if poly_geom is None:
+            return
+
+        dx = self.shotsDesignDx
+        dy = self.shotsDesignDy
+        azimuth = self.shotsDesignAzimuth
+        start_line = self.shotsDesignStartLine
+        start_station = self.shotsDesignStartStation
+        include_boundary = self.shotsIncludeBoundary
+        n_sources = self.shotsDesignNSources
+
+        pop = dx / n_sources
+
+        rows = self._computeGridPoints(poly_geom, dx, dy, azimuth, start_line, start_station,
+            include_boundary, title, "Gerando grid de shots...", stagger_positions=n_sources)
+        if not rows:
+            return
+
+        path = self._saveGridLayer(rows, 'shots', 'shots', title, ask_save=False,
+            save_path=os.path.join(self.output_dir, self.shotsOutputFilename))
+        if not path:
+            return
+        self.shotsAzimuth = azimuth
+        self.shotsDx = dx
+        self.shotsDy = dy
+
+        n_lines_out = len(set(r[3] for r in rows))
+        extra_note = ""
+        if n_sources > 1:
+            extra_note = ("\n\n%d fontes (flip-flop/flap): pop (intervalo real de disparo) = %.2f m, "
+                         "intervalo de tiro por fonte = %.2f m, linhas espacadas de %.2f m."
+                         % (n_sources, pop, dx, dy))
+
+        # Sail Lines are calculated automatically from this same shots
+        # configuration -- no extra questions, no save dialog -- and
+        # saved under the standard "sail.txt" name. Crucially, they are
+        # derived DIRECTLY from the real shots just generated (grouped
+        # into blocks of n_sources source lines, each sail line centered
+        # on its own block's real geometry), NOT by independently
+        # re-clipping a fresh grid against the shot polygon -- that
+        # would drift out of sync with the real shots near irregular
+        # polygon edges. Physically: the sail-line spacing works out to
+        # n_sources x the lateral spacing between source lines (dy), and
+        # the spacing of way-points along the sail line is the real
+        # shot-firing interval "pop".
+        dy_sail = n_sources * dy
+        dx_sail = pop
+
+        sail_note = ""
+        sail_rows = self._computeSailLinesFromShots(rows, azimuth, n_sources, pop, title)
+        if sail_rows:
+            sail_path = self._saveGridLayer(sail_rows, 'sail', 'linhas de navegacao', title,
+                ask_save=False, save_path=os.path.join(self.output_dir, "sail.txt"))
+            if sail_path:
+                self.sailAzimuth = azimuth
+                self.sailDx = dx_sail
+                self.sailDy = dy_sail
+                n_sail_lines = len(set(r[3] for r in sail_rows))
+                sail_note = ("\n\nSail Lines calculadas automaticamente a partir dos "
+                            "shots reais (sem perguntas proprias, sem re-clipar/"
+                            "reajustar ao poligono): espacamento entre sail lines = "
+                            "%d fontes x %.2f m = %.2f m (cada uma centrada no seu "
+                            "grupo real de %d linhas de fonte); espacamento entre "
+                            "pontos na linha (pop) = %.2f m. %d pontos em %d "
+                            "linhas.\nSalvo em:\n%s"
+                            % (n_sources, dy, dy_sail, n_sources, dx_sail,
+                               len(sail_rows), n_sail_lines, sail_path))
+
+        QMessageBox.information(self, title,
+            "Grid de shots gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s%s"
+            % (len(rows), n_lines_out, path, extra_note, sail_note))
+
+    def showShootingDiagram(self):
+        """ Design > Diagrama de Disposicao de Tiro: a small, fast,
+        PARAMETRIC diagram of the shooting pattern (source lines, the
+        vessel/navigation line, and the pops), built purely from the
+        values entered here -- it does not read the real nodes/shots/
+        sail layers at all, so it stays instant regardless of how big
+        the actual survey is.
+
+        Model: n_sources lines per vessel pass, spaced dy apart
+        laterally; passes spaced n_sources * dy apart (matching the
+        real dy_sail relationship used when Sail Lines are derived
+        from real shots). Within a line, shots repeat every dx (the
+        per-source interval); across sources they're staggered so the
+        real, interleaved firing interval is pop = dx / n_sources
+        (source i starts at i * pop). The navigation line for a pass
+        runs down its center, with waypoints every pop -- and a single
+        blue triangle at the top only (the vessel icon), no legend. """
+        title = 'Shooting Diagram'
+
+        try:
+            import matplotlib
+            matplotlib.use('Qt5Agg')
+            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+            from matplotlib.figure import Figure
+        except ImportError:
+            QMessageBox.warning(self, title,
+                "The matplotlib library is not available in this QGIS Python environment.\n"
+                "Install it with: pip install matplotlib (in the same Python used by QGIS).")
+            return
+
+        n_sources, okN = QInputDialog.getInt(self, title,
+            "Number of vessel sources:\n"
+            "1 = no flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop -- up to 6",
+            2, 1, 6, 1)
+        if not okN:
+            return
+
+        dx, ok1 = QInputDialog.getDouble(self, title,
+            "Shot interval - spacing between shots of the same source, along the line (m):",
+            50.0, 0.1, 100000.0, 1)
+        if not ok1:
+            return
+
+        dy, ok2 = QInputDialog.getDouble(self, title,
+            "Spacing between shot lines (m):", 50.0, 0.1, 100000.0, 1)
+        if not ok2:
+            return
+
+        n_passes, ok3 = QInputDialog.getInt(self, title,
+            "Number of vessel passes to show in the diagram:", 6, 1, 50, 1)
+        if not ok3:
+            return
+
+        along_extent, ok4 = QInputDialog.getDouble(self, title,
+            "Along-line extent to show (m):", 250.0, 1.0, 1000000.0, 1)
+        if not ok4:
+            return
+
+        speed_kn, ok5 = QInputDialog.getDouble(self, title,
+            "Average vessel speed (knots) -- used to compute Blending:",
+            4.5, 0.1, 30.0, 2)
+        if not ok5:
+            return
+
+        pop = dx / n_sources
+        n_pts = max(1, int(round(along_extent / dx)) + 1)
+        sailline_interval = n_sources * dy
+        speed_ms = speed_kn * 1.852 * 1000.0 / 3600.0
+        blend_s = pop / speed_ms if speed_ms > 0 else None
+
+        info_text = (
+            "SI (shot interval): %.2f m\n"
+            "PI (pop interval): %.2f m\n"
+            "Lateral source separation: %.2f m\n"
+            "Sail line interval: %.2f m\n"
+            "Blending: %s"
+            % (dx, pop, dy, sailline_interval,
+               ("%.2f s" % blend_s) if blend_s is not None else "N/A")
+        )
+
+        palette = ['#d62728', '#2ca02c', '#1f77b4', '#ff7f0e', '#9467bd', '#8c564b']
+
+        fig = Figure(figsize=(9, 7))
+        ax = fig.add_subplot(111)
+
+        # the navigation line (and its vessel triangle) reaches a bit
+        # further than the shot lines -- the vessel keeps going past
+        # the last shot -- instead of stopping exactly at the same top.
+        nav_extent = along_extent + max(along_extent * 0.35, pop * 5)
+
+        for p in range(n_passes):
+            base_x = p * (n_sources * dy)
+            for s in range(n_sources):
+                line_x = base_x + s * dy
+                color = palette[s % len(palette)]
+                s_offset = s * pop
+                ys = [s_offset + k * dx for k in range(n_pts)]
+                xs = [line_x] * len(ys)
+                ax.plot(xs, ys, linestyle='--', linewidth=1, color=color, zorder=1)
+                ax.scatter(xs, ys, s=18, color=color, zorder=2)
+
+            # navigation line: centered on this pass's source lines,
+            # waypoints every pop -- blue triangle at the top only,
+            # extending above the shot lines (see nav_extent above)
+            center_x = base_x + (n_sources - 1) * dy / 2.0
+            n_wp = max(1, int(round(nav_extent / pop)) + 1)
+            ys = [k * pop for k in range(n_wp)]
+            xs = [center_x] * len(ys)
+            ax.plot(xs, ys, linestyle='-', linewidth=1.2, color='#1f4e8c', zorder=1)
+            ax.scatter([center_x], [ys[-1]], marker='^', s=100, color='#1f4e8c', zorder=3)
+
+        ax.set_aspect('equal', adjustable='box')
+        ax.set_xlabel('X (m)')
+        ax.set_ylabel('Y (m)')
+        ax.set_title('Shooting Diagram')
+        ax.grid(True, linestyle=':', linewidth=0.5, alpha=0.5)
+
+        # Parameter legend (SI/PI/separation/sailline/blending) -- inside
+        # the plot area, bottom-right corner. This is a different thing
+        # from the old upper-left line/color legend that was removed
+        # before.
+        ax.text(0.98, 0.02, info_text, transform=ax.transAxes,
+                 va='bottom', ha='right', fontsize=9,
+                 bbox=dict(boxstyle='round', facecolor='white', edgecolor='#888888', alpha=0.9))
+
+        # GISIS logo -- top-right corner, outside the axes box (reuses
+        # the same logo file as the rest of the app; silently skipped
+        # if it's missing so the diagram still works without it).
+        try:
+            if os.path.exists(getattr(self, 'logo_path', '')):
+                import matplotlib.image as mpimg
+                logo_img = mpimg.imread(self.logo_path)
+                logo_ax = fig.add_axes([0.80, 0.88, 0.15, 0.10])
+                logo_ax.imshow(logo_img)
+                logo_ax.axis('off')
+        except Exception:
+            pass
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(900, 750)
+        layout = QVBoxLayout(dialog)
+        canvas = FigureCanvas(fig)
+        # Navigation toolbar so the diagram window can be zoomed/panned,
+        # not just viewed static.
+        try:
+            from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+            toolbar = NavigationToolbar(canvas, dialog)
+            layout.addWidget(toolbar)
+        except Exception:
+            pass
+        layout.addWidget(canvas)
+        dialog.setLayout(layout)
+        dialog.exec_()
+
+    def _findFieldIndex(self, layer, name):
+        """ Case-insensitive field lookup on a layer; returns the field
+        index, or -1 if not found. """
+        idx = layer.fields().indexFromName(name)
+        if idx >= 0:
+            return idx
+        for i, f in enumerate(layer.fields()):
+            if f.name().lower() == name.lower():
+                return i
+        return -1
+
+    def _tryReadDesignTextFast(self, layer):
+        """ Fast path for _layerLineStats: when `layer` is backed by one
+        of this app's own "x y s l" delimited-text files (exactly as
+        written by _saveGridLayer for nodes/shots/sail), read it
+        directly off disk instead of going through QGIS's per-feature
+        Python API. For large files (tens/hundreds of thousands of
+        points) that per-feature API crossing (geometry()/attribute()
+        calls, one round-trip each, for every single point) is the
+        real cost of computing stats -- this skips it entirely.
+
+        Returns a list of (l_val, s_val, x, y) tuples, matching what
+        the normal QGIS-based read builds -- or None if `layer` isn't
+        a delimited-text layer, its file can't be found/read, or its
+        content doesn't look exactly like this app's own format (any
+        doubt at all falls back to the always-correct QGIS read, so
+        this can only make things faster, never wrong). """
+        # DEBUG (temporary): records why the fast path was skipped, if
+        # it was, so generateSurveyReport can show it -- remove once
+        # the real cause of the slowness is confirmed.
+        self._lastFastPathReason = None
+        try:
+            if layer is None or layer.dataProvider() is None:
+                self._lastFastPathReason = "layer/provider is None"
+                return None
+            provider_name = layer.dataProvider().name()
+            if provider_name != 'delimitedtext':
+                self._lastFastPathReason = "provider is '%s', not 'delimitedtext'" % provider_name
+                return None
+
+            uri = layer.dataProvider().dataSourceUri()
+            path = uri.split('?', 1)[0]
+            if path.startswith('file://'):
+                path = path[len('file://'):]
+            path = urllib.parse.unquote(path)
+            if not os.path.isfile(path):
+                self._lastFastPathReason = "resolved path not found on disk: %r (from uri %r)" % (path, uri)
+                return None
+
+            raw_pts = []
+            with open(path, 'r') as f:
+                header = f.readline()
+                header_fields = header.strip().lower().split()
+                if header_fields != ['x', 'y', 's', 'l']:
+                    self._lastFastPathReason = "header is %r, not ['x','y','s','l']" % header_fields
+                    return None
+                n = 0
+                for line_num, line in enumerate(f, start=2):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    if len(parts) != 4:
+                        self._lastFastPathReason = "line %d has %d fields, not 4: %r" % (line_num, len(parts), line)
+                        return None
+                    x = float(parts[0])
+                    y = float(parts[1])
+                    s_val = int(float(parts[2]))
+                    l_val = int(float(parts[3]))
+                    raw_pts.append((l_val, s_val, x, y))
+                    n += 1
+                    if n % 3000 == 0:
+                        qApp.processEvents()
+            return raw_pts
+        except Exception as e:
+            self._lastFastPathReason = "exception: %s" % str(e)
+            return None
+
+    def _lineClusterGap(self, sorted_v_proj):
+        """ Pick a clustering threshold, in the same units as
+        sorted_v_proj, that separates "same physical line" gaps (small:
+        coordinate noise, or exactly zero for a perfectly straight line)
+        from "different line" gaps (large: the real line-to-line
+        spacing) -- WITHOUT knowing the real spacing up front. Works by
+        finding the single biggest RELATIVE jump between consecutive
+        sorted gap sizes (a 1-D natural-break / Jenks-style split): real
+        survey data is normally bimodal here (many small within-line
+        gaps, few large between-line gaps), so the biggest ratio jump
+        reliably falls between the two populations, whatever their
+        absolute scale. Returns the midpoint of that jump, or a small
+        positive fallback if there's no usable gap. """
+        gaps = sorted(max(sorted_v_proj[i + 1] - sorted_v_proj[i], 0.0)
+                      for i in range(len(sorted_v_proj) - 1))
+        if not gaps:
+            return 1.0
+        best_ratio = -1.0
+        best_idx = 0
+        for i in range(1, len(gaps)):
+            lo, hi = gaps[i - 1], gaps[i]
+            if hi <= 1e-9:
+                continue
+            ratio = hi / max(lo, 1e-6)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_idx = i
+        lo, hi = gaps[best_idx - 1], gaps[best_idx]
+        return (lo + hi) / 2.0 if hi > 0 else 1.0
+
+    def _layerLineStats(self, layer, azimuth=None, dx_override=None, dy_override=None):
+        """ Derive, for a point layer: point count, line count, total
+        line length (km), average line length (km), and the along-line
+        ("dx", eixo X) / line-to-line ("dy", eixo Y) spacing, in meters.
+
+        Physical LINES are found GEOMETRICALLY -- by clustering points
+        on their projected position along the perpendicular of the line
+        direction (azimuth) -- rather than trusting the file's own 'l'
+        attribute. Real files can have an 'l' that doesn't actually
+        match the real, azimuth-aligned lines (repeated/out-of-order
+        values, or one physical line split across several 'l' values),
+        which silently produces a wrong line count and wrong per-line
+        stats; clustering by real position is immune to that. The 's'
+        (station) attribute is similarly not trusted for ordering
+        points along a line -- points are ordered by their own
+        projection onto the along-line direction instead.
+
+        dx/dy PRIORITIZE the values the user (or Design) already knows:
+        if dx_override/dy_override are given (not None), they're used
+        directly -- entering the real design spacing is more reliable
+        than any geometric measurement. dy_override (when given) is
+        also used as the line-clustering distance (half of it), since
+        it's the most reliable hint available; otherwise the threshold
+        is picked automatically (see _lineClusterGap). Whichever of
+        dx/dy has no override is measured as a PROJECTION onto the line
+        direction (azimuth) and its perpendicular -- not a raw point-
+        to-point/centroid-to-centroid distance, which overstates
+        spacing when a station is missing or coordinates are noisy --
+        aggregated with the MEDIAN across all the individual gaps.
+
+        'azimuth' (degrees, 0=Norte, sentido horario), if given (not
+        None), is the along-line direction used both for line
+        clustering and for whichever of dx/dy needs measuring. If None,
+        the direction is auto-detected from the file's own 'l'-grouped
+        longest line's endpoint vector, used ONLY to bootstrap this
+        estimate (the final line count/stats still come from the
+        geometric clustering above, not from that grouping).
+
+        Returns None if the layer is missing/invalid/empty. dx/dy/
+        max_pts_line/min_pts_line in the result can individually be
+        None when there's not enough data and no override was given. """
+        if layer is None or not layer.isValid():
+            return None
+
+        l_idx = self._findFieldIndex(layer, 'l')
+        s_idx = self._findFieldIndex(layer, 's')
+
+        # Fast path: read this app's own "x y s l" file straight off
+        # disk (see _tryReadDesignTextFast) instead of iterating the
+        # layer through QGIS's per-feature Python API -- the per-
+        # feature geometry()/attribute() calls are the real cost for
+        # big nodes/shots/sail layers. Falls back to the normal QGIS
+        # read below whenever anything about the layer doesn't match
+        # exactly this app's own format.
+        # DEBUG (temporary): times both paths and records which one ran,
+        # so generateSurveyReport can show it -- remove once the real
+        # cause of the slowness is confirmed.
+        _t_read_start = time.perf_counter()
+        raw_pts = self._tryReadDesignTextFast(layer)
+        if raw_pts is not None:
+            n_points = len(raw_pts)
+            _read_path_used = 'fast (direct file read)'
+        else:
+            fallback_reason = getattr(self, '_lastFastPathReason', None)
+            raw_pts = []   # (l_val, s_val, x, y) -- l/s kept only for the azimuth bootstrap below
+            n_points = 0
+            for feat in layer.getFeatures():
+                geom = feat.geometry()
+                if not geom or geom.isEmpty():
+                    continue
+                pt = geom.asPoint()
+                l_val = feat.attribute(l_idx) if l_idx >= 0 else 0
+                s_val = feat.attribute(s_idx) if s_idx >= 0 else n_points
+                raw_pts.append((l_val, s_val, pt.x(), pt.y()))
+                n_points += 1
+                if n_points % 3000 == 0:
+                    # keep the UI (and any progress dialog showing over this
+                    # call) repainting/responsive during a big layer scan,
+                    # instead of it looking frozen/black until this returns
+                    qApp.processEvents()
+            _read_path_used = 'QGIS getFeatures() fallback (%s)' % fallback_reason
+        _read_seconds = time.perf_counter() - _t_read_start
+
+        if n_points == 0:
+            return None
+
+        # --- along-line direction (u) and its perpendicular (v) ---
+        if azimuth is not None:
+            theta = math.radians(azimuth)
+            u = (math.sin(theta), math.cos(theta))
+            azimuth_source = 'informado'
+        else:
+            # bootstrap only: estimate direction from the file's own 'l'
+            # grouping's longest line. Final line count/stats below are
+            # geometric and don't depend on this grouping being correct.
+            bootstrap_lines = {}
+            for l_val, s_val, x, y in raw_pts:
+                bootstrap_lines.setdefault(l_val, []).append((s_val, x, y))
+            best_len = -1.0
+            u = (1.0, 0.0)
+            for pts in bootstrap_lines.values():
+                if len(pts) < 2:
+                    continue
+                pts_sorted = sorted(pts, key=lambda p: p[0])
+                dx_e = pts_sorted[-1][1] - pts_sorted[0][1]
+                dy_e = pts_sorted[-1][2] - pts_sorted[0][2]
+                length = math.hypot(dx_e, dy_e)
+                if length > best_len:
+                    best_len = length
+                    u = (dx_e / length, dy_e / length) if length > 0 else (1.0, 0.0)
+            azimuth_source = 'estimado'
+        v = (u[1], -u[0])   # perpendicular to u
+
+        # --- group points into physical lines GEOMETRICALLY: project
+        # onto v (perpendicular to the line direction) and cluster by
+        # proximity, instead of trusting the file's 'l' attribute. ---
+        ref_x = sum(p[2] for p in raw_pts) / n_points
+        ref_y = sum(p[3] for p in raw_pts) / n_points
+        proj = []
+        for l_val, s_val, x, y in raw_pts:
+            pu = (x - ref_x) * u[0] + (y - ref_y) * u[1]
+            pv = (x - ref_x) * v[0] + (y - ref_y) * v[1]
+            proj.append((pv, pu, x, y))
+        proj.sort(key=lambda p: p[0])
+
+        if dy_override is not None and dy_override > 0:
+            cluster_gap = dy_override * 0.5
+        else:
+            cluster_gap = self._lineClusterGap([p[0] for p in proj])
+
+        clusters = []
+        current = [proj[0]]
+        for i in range(1, len(proj)):
+            if proj[i][0] - proj[i - 1][0] > cluster_gap:
+                clusters.append(current)
+                current = []
+            current.append(proj[i])
+        clusters.append(current)
+        # order points within each physical line along u (the along-line
+        # direction) -- not by the file's 's' attribute, for the same
+        # reason 'l' isn't trusted for cross-line grouping.
+        for i in range(len(clusters)):
+            clusters[i] = sorted(clusters[i], key=lambda p: p[1])
+
+        line_lengths_km = []
+        dx_gaps = []
+        centroids = []
+        pts_per_line = []
+        for pts in clusters:
+            xs = [p[2] for p in pts]
+            ys = [p[3] for p in pts]
+            centroids.append((sum(xs) / len(xs), sum(ys) / len(ys)))
+            pts_per_line.append(len(pts))
+            if len(pts) >= 2:
+                length_m = math.hypot(xs[-1] - xs[0], ys[-1] - ys[0])
+                line_lengths_km.append(length_m / 1000.0)
+                for i in range(1, len(pts)):
+                    gx = xs[i] - xs[i - 1]
+                    gy = ys[i] - ys[i - 1]
+                    proj_g = abs(gx * u[0] + gy * u[1])
+                    if proj_g > 1e-6:
+                        dx_gaps.append(proj_g)
+            else:
+                line_lengths_km.append(0.0)
+
+        n_lines = len(clusters)
+        total_km = sum(line_lengths_km)
+        avg_length_km = total_km / n_lines if n_lines else 0.0
+
+        if dx_override is not None:
+            avg_dx = dx_override
+            dx_source = 'informado'
+        else:
+            avg_dx = statistics.median(dx_gaps) if dx_gaps else None
+            dx_source = 'medido'
+        max_pts_line = max(pts_per_line) if pts_per_line else None
+        min_pts_line = min(pts_per_line) if pts_per_line else None
+
+        # centroids are already in spatial (v-projection) order, since
+        # clusters were built by walking the v-sorted points in order.
+        if dy_override is not None:
+            avg_dy = dy_override
+            dy_source = 'informado'
+        else:
+            dy_gaps = []
+            for i in range(1, len(centroids)):
+                gx = centroids[i][0] - centroids[i - 1][0]
+                gy = centroids[i][1] - centroids[i - 1][1]
+                proj_g = abs(gx * v[0] + gy * v[1])
+                if proj_g > 1e-6:
+                    dy_gaps.append(proj_g)
+            avg_dy = statistics.median(dy_gaps) if dy_gaps else None
+            dy_source = 'medido'
+
+        return {
+            'n_points': n_points, 'n_lines': n_lines, 'total_km': total_km,
+            'avg_length_km': avg_length_km, 'avg_dx': avg_dx, 'avg_dy': avg_dy,
+            'max_pts_line': max_pts_line, 'min_pts_line': min_pts_line,
+            'azimuth_source': azimuth_source, 'dx_source': dx_source, 'dy_source': dy_source,
+            # kept for troubleshooting (not shown in the report itself
+            # anymore): which read path was used and how long it took
+            'debug_read_path': _read_path_used, 'debug_read_seconds': _read_seconds,
+        }
+
+    def _polygonAreaKm2(self, poly_name):
+        pol_layer = next((x for x in lay if x.name() == poly_name), None)
+        if not pol_layer or not pol_layer.isValid():
+            return None
+        feats = list(pol_layer.getFeatures())
+        if not feats or not feats[0].geometry() or feats[0].geometry().isEmpty():
+            return None
+        return feats[0].geometry().area() / 1.0e6   # m^2 -> km^2
+
+    def _showReportWindow(self, title, html_content):
+        """ Show a report's HTML in its own non-modal window, in
+        addition to whatever the caller also saves to disk (e.g. Survey
+        Report's PDF) -- lets the user check the numbers right away
+        without needing a PDF viewer. Keeps a reference on self so the
+        window isn't garbage-collected right after this method returns
+        (Qt doesn't keep Python objects alive on its own). """
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(700, 800)
+        layout = QVBoxLayout(dlg)
+        text = QTextEdit(dlg)
+        text.setReadOnly(True)
+        text.setHtml(html_content)
+        layout.addWidget(text)
+        close_btn = QPushButton("Close", dlg)
+        close_btn.clicked.connect(dlg.close)
+        layout.addWidget(close_btn)
+        dlg.setLayout(layout)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        self._reportWindow = dlg
+
+    def generateSurveyReport(self):
+        """ Computations > Survey Report: summarizes the currently
+        loaded nodes/shots/sail layers (area, point count, spacing,
+        line count/length) and, for sail lines, the estimated
+        acquisition/turn time -- everything is read back from the
+        loaded layers' geometry/attributes, not from whatever
+        parameters were used when they were generated (so it also works
+        for layers loaded from disk, not just ones just designed in
+        this session). Opens in its own window right away, and is also
+        saved as a PDF (the window doesn't depend on the PDF save
+        actually happening). """
+        title = 'Survey Report'
+
+        speed_kn, ok1 = QInputDialog.getDouble(self, title,
+            "Average vessel speed (knots) -- used for sail line timing:",
+            4.5, 0.1, 30.0, 2)
+        if not ok1:
+            return
+
+        turn_min, ok2 = QInputDialog.getDouble(self, title,
+            "Average line-change / turn time between sail lines (minutes):",
+            60.0, 0.0, 600.0, 1)
+        if not ok2:
+            return
+
+        speed_kmh = speed_kn * 1.852
+        speed_ms = speed_kmh * 1000.0 / 3600.0
+
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+        sail_layer = next((x for x in lay if x.name() == 'sail'), None)
+
+        progress = QProgressDialog("Calculating nodes statistics...", "Cancel", 0, 4, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        progress.setValue(0)
+        qApp.processEvents()
+        if progress.wasCanceled():
+            return
+        nodes_stats = self._layerLineStats(nodes_layer, self.nodesAzimuth, self.nodesDx, self.nodesDy)
+
+        progress.setLabelText("Calculating shots statistics...")
+        progress.setValue(1)
+        qApp.processEvents()
+        if progress.wasCanceled():
+            return
+        shots_stats = self._layerLineStats(shots_layer, self.shotsAzimuth, self.shotsDx, self.shotsDy)
+
+        progress.setLabelText("Calculating sail lines statistics...")
+        progress.setValue(2)
+        qApp.processEvents()
+        if progress.wasCanceled():
+            return
+        sail_stats = self._layerLineStats(sail_layer, self.sailAzimuth, self.sailDx, self.sailDy)
+
+        progress.setLabelText("Building report...")
+        progress.setValue(3)
+        qApp.processEvents()
+        if progress.wasCanceled():
+            return
+
+        nodes_area = self._polygonAreaKm2('pol2')
+        shots_area = self._polygonAreaKm2('polshot')
+
+        def fmt(v, nd=2):
+            return ("%.*f" % (nd, v)) if v is not None else "N/A"
+
+        def fmt_int(v):
+            return ("%d" % v) if v is not None else "N/A"
+
+        def fmt_density(n, area):
+            return ("%.2f" % (n / area)) if (area is not None and area > 0) else "N/A"
+
+        def fmt_hours(h):
+            # hours, with days in parentheses (1 day = 24 h)
+            return ("%.2f h (%.2f days)" % (h, h / 24.0)) if h is not None else "N/A"
+
+        def source_note(stats):
+            if stats is None:
+                return ""
+            az = "azimuth given" if stats.get('azimuth_source') == 'informado' else "azimuth estimated"
+            dxs = "X given" if stats.get('dx_source') == 'informado' else "X measured"
+            dys = "Y given" if stats.get('dy_source') == 'informado' else "Y measured"
+            return " (%s; %s; %s)" % (az, dxs, dys)
+
+        html = []
+        if os.path.exists(self.logo_path):
+            html.append(
+                '<table width="100%%" cellspacing="0" cellpadding="0"><tr>'
+                '<td valign="middle"><h1>Survey Report</h1></td>'
+                '<td align="right" valign="middle"><img src="%s" height="60"/></td>'
+                '</tr></table>' % self.logo_path)
+        else:
+            html.append("<h1>Survey Report</h1>")
+        html.append("<p>Project: %s -- OBN Design v%s<br/>Generated on: %s</p>"
+                     % (APP_PROJECT, APP_VERSION,
+                        QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm")))
+
+        html.append("<h2>Nodes</h2>")
+        if nodes_stats is None:
+            html.append("<p><i>'nodes' layer not loaded -- section not calculated.</i></p>")
+        else:
+            html.append("<ul>"
+                "<li>Nodes polygon area: %s km&sup2;</li>"
+                "<li>Number of nodes: %d</li>"
+                "<li>Node density: %s nodes/km&sup2;</li>"
+                "<li>Node spacing -- X axis (along line): %s m</li>"
+                "<li>Node spacing -- Y axis (between lines): %s m%s</li>"
+                "<li>Number of node lines: %d</li>"
+                "<li>Nodes per line -- max: %s, min: %s</li>"
+                "<li>Total node line length: %s km</li>"
+                "<li>Average line length: %s km</li>"
+                "</ul>" % (fmt(nodes_area), nodes_stats['n_points'],
+                           fmt_density(nodes_stats['n_points'], nodes_area),
+                           fmt(nodes_stats['avg_dx']), fmt(nodes_stats['avg_dy']), source_note(nodes_stats),
+                           nodes_stats['n_lines'],
+                           fmt_int(nodes_stats['max_pts_line']), fmt_int(nodes_stats['min_pts_line']),
+                           fmt(nodes_stats['total_km']),
+                           fmt(nodes_stats['avg_length_km'])))
+
+        html.append("<h2>Sources (Shots)</h2>")
+        if shots_stats is None:
+            html.append("<p><i>'shots' layer not loaded -- section not calculated.</i></p>")
+        else:
+            contam_s = (shots_stats['avg_dx'] / speed_ms
+                        if (shots_stats['avg_dx'] is not None and speed_ms) else None)
+            html.append("<ul>"
+                "<li>Shots polygon area: %s km&sup2;</li>"
+                "<li>Number of shots: %d</li>"
+                "<li>Shot density: %s shots/km&sup2;</li>"
+                "<li>Shot spacing -- X axis (shot interval, pop): %s m</li>"
+                "<li>Shot spacing -- Y axis (between shot lines): %s m%s</li>"
+                "<li>Number of shot lines: %d</li>"
+                "<li>Shots per line -- max: %s, min: %s</li>"
+                "<li>Total shot line length: %s km</li>"
+                "<li>Average line length: %s km</li>"
+                "<li>Contamination time (pop / vessel speed): %s s</li>"
+                "</ul>" % (fmt(shots_area), shots_stats['n_points'],
+                           fmt_density(shots_stats['n_points'], shots_area),
+                           fmt(shots_stats['avg_dx']), fmt(shots_stats['avg_dy']), source_note(shots_stats),
+                           shots_stats['n_lines'],
+                           fmt_int(shots_stats['max_pts_line']), fmt_int(shots_stats['min_pts_line']),
+                           fmt(shots_stats['total_km']),
+                           fmt(shots_stats['avg_length_km']), fmt(contam_s)))
+
+        html.append("<h2>Sail Lines</h2>")
+        if sail_stats is None:
+            html.append("<p><i>'sail' layer not loaded -- section not calculated.</i></p>")
+        else:
+            sail_hours = sail_stats['total_km'] / speed_kmh if speed_kmh else None
+            n_turns = max(sail_stats['n_lines'] - 1, 0)
+            turn_hours = n_turns * turn_min / 60.0
+            total_hours = (sail_hours or 0.0) + turn_hours
+            html.append("<ul>"
+                "<li>Number of sail line points: %d</li>"
+                "<li>Spacing -- X axis (pop, between points on the line): %s m</li>"
+                "<li>Spacing -- Y axis (between sail lines): %s m%s</li>"
+                "<li>Number of sail lines: %d</li>"
+                "<li>Total sail line length: %s km</li>"
+                "<li>Average sail line length: %s km</li>"
+                "<li>Total sail line transit time, at %.1f kn: %s</li>"
+                "<li>Number of line changes: %d</li>"
+                "<li>Total line-change time, at %.1f min/change: %s</li>"
+                "<li><b>Total estimated time (transit + line changes): %s</b></li>"
+                "</ul>" % (sail_stats['n_points'],
+                           fmt(sail_stats['avg_dx']), fmt(sail_stats['avg_dy']), source_note(sail_stats),
+                           sail_stats['n_lines'], fmt(sail_stats['total_km']),
+                           fmt(sail_stats['avg_length_km']), speed_kn, fmt_hours(sail_hours),
+                           n_turns, turn_min, fmt_hours(turn_hours), fmt_hours(total_hours)))
+
+        progress.setValue(4)
+
+        if nodes_stats is None and shots_stats is None and sail_stats is None:
+            QMessageBox.warning(self, title,
+                "No nodes, shots, or sail layer is loaded -- nothing to put in the report.")
+            return
+
+        report_html = "\n".join(html)
+
+        # Show the report in its own window right away -- doesn't depend
+        # on whether the user goes on to save (or cancels) the PDF below.
+        self._showReportWindow(title, report_html)
+
+        default_path = os.path.join(self.output_dir, "survey_report.pdf")
+        path, _ = QFileDialog.getSaveFileName(self, "Save Survey Report", default_path,
+            "PDF Files (*.pdf)", options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        if not path.lower().endswith('.pdf'):
+            path += '.pdf'
+
+        try:
+            doc = QTextDocument()
+            doc.setHtml(report_html)
+            printer = QPrinter(QPrinter.HighResolution)
+            printer.setOutputFormat(QPrinter.PdfFormat)
+            printer.setOutputFileName(path)
+            doc.print_(printer)
+        except Exception as e:
+            QMessageBox.warning(self, title, "Error generating PDF: %s" % str(e))
+            return
+
+        QMessageBox.information(self, title, "Survey Report saved to:\n%s" % path)
+
+    def computeFoldMap(self):
+        """ Compute a fold map (CMP bin coverage) from the 'nodes' (receivers)
+        and 'shots' (sources) layers, and display it as a colored grid. """
+
+        bin_size, ok1 = QInputDialog.getDouble(self, "Fold Map",
+            "Tamanho do bin (m):", 100.0, 1.0, 100000.0, 1)
+        if not ok1:
+            return
+
+        min_offset, ok2 = QInputDialog.getDouble(self, "Fold Map",
+            "Offset minimo (m):", 0.0, 0.0, 1000000.0, 1)
+        if not ok2:
+            return
+
+        max_offset, ok3 = QInputDialog.getDouble(self, "Fold Map",
+            "Offset maximo (m):", 6000.0, 0.0, 1000000.0, 1)
+        if not ok3:
+            return
+
+        if min_offset >= max_offset:
+            QMessageBox.warning(self, "Fold Map",
+                "Offset minimo deve ser menor que o offset maximo.")
+            return
+
+        xmin = ymin = None
+        fold_grid = {}   # (col, row) -> fold count
+        for mx, my, offset, azimuth in self.getSourceReceiverPairs(
+                min_offset, max_offset, "Calculando fold map..."):
+            if xmin is None:
+                if self.cmp_extent is None:
+                    QMessageBox.warning(self, "Fold Map",
+                        "Extensao da area (nodes/shots) desconhecida -- nao foi possivel binar os resultados.")
+                    return
+                xmin, xmax, ymin, ymax = self.cmp_extent
+            col = int((mx - xmin) / bin_size)
+            row = int((my - ymin) / bin_size)
+            key = (col, row)
+            fold_grid[key] = fold_grid.get(key, 0) + 1
+
+        if self.pairs_error:
+            QMessageBox.warning(self, "Fold Map", self.pairs_error)
+            return
+        if self.pairs_canceled:
+            QMessageBox.information(self, "Fold Map", "Calculo cancelado.")
+            return
+        if not fold_grid:
+            QMessageBox.information(self, "Fold Map",
+                "Nenhum par fonte-receptor encontrado na faixa de offset [%s, %s] m."
+                % (min_offset, max_offset))
+            return
+
+        fold_layer = QgsVectorLayer(
+            "Polygon?crs=epsg:31983&field=fold:integer", "fold_map", "memory")
+        prov = fold_layer.dataProvider()
+        feats = []
+        for (col, row), count in fold_grid.items():
+            x0 = xmin + col * bin_size
+            y0 = ymin + row * bin_size
+            x1 = x0 + bin_size
+            y1 = y0 + bin_size
+            ring = [QgsPointXY(x0, y0), QgsPointXY(x1, y0),
+                    QgsPointXY(x1, y1), QgsPointXY(x0, y1), QgsPointXY(x0, y0)]
+            geom = QgsGeometry.fromPolygonXY([ring])
+            feat = QgsFeature()
+            feat.setGeometry(geom)
+            feat.setAttributes([count])
+            feats.append(feat)
+        prov.addFeatures(feats)
+        fold_layer.updateExtents()
+
+        self.applyFoldRenderer(fold_layer)
+
+        self.replaceLayerInLay('fold_map', fold_layer)
+        self.actShowFoldLayer.setChecked(True)
+        self.showVisibleMapLayers()
+
+        fold_values = list(fold_grid.values())
+        cache_note = ("" if self.pairs_from_cache else
+                     "\n\nCache CMP salvo em: %s" % self.cmp_file)
+        QMessageBox.information(self, "Fold Map",
+            "Fold calculado (offset %s - %s m): %d bins, fold minimo = %d, fold maximo = %d%s"
+            % (min_offset, max_offset, len(fold_grid), min(fold_values), max(fold_values), cache_note))
+
+    def computeAzimuthMap(self):
+        """ Compute an azimuth map (mean source-receiver azimuth per CMP bin)
+        from the 'nodes' (receivers) and 'shots' (sources) layers. """
+
+        bin_size, ok1 = QInputDialog.getDouble(self, "Azimuth Map",
+            "Tamanho do bin (m):", 100.0, 1.0, 100000.0, 1)
+        if not ok1:
+            return
+
+        min_offset, ok2 = QInputDialog.getDouble(self, "Azimuth Map",
+            "Offset minimo (m):", 0.0, 0.0, 1000000.0, 1)
+        if not ok2:
+            return
+
+        max_offset, ok3 = QInputDialog.getDouble(self, "Azimuth Map",
+            "Offset maximo (m):", 6000.0, 0.0, 1000000.0, 1)
+        if not ok3:
+            return
+
+        if min_offset >= max_offset:
+            QMessageBox.warning(self, "Azimuth Map",
+                "Offset minimo deve ser menor que o offset maximo.")
+            return
+
+        xmin = ymin = None
+        # (col, row) -> [sum_sin, sum_cos, count]  (circular accumulation)
+        azimuth_grid = {}
+        for mx, my, offset, azimuth in self.getSourceReceiverPairs(
+                min_offset, max_offset, "Calculando mapa de azimute..."):
+            if xmin is None:
+                if self.cmp_extent is None:
+                    QMessageBox.warning(self, "Azimuth Map",
+                        "Extensao da area (nodes/shots) desconhecida -- nao foi possivel binar os resultados.")
+                    return
+                xmin, xmax, ymin, ymax = self.cmp_extent
+            col = int((mx - xmin) / bin_size)
+            row = int((my - ymin) / bin_size)
+            key = (col, row)
+            rad = math.radians(azimuth)
+            if key not in azimuth_grid:
+                azimuth_grid[key] = [0.0, 0.0, 0]
+            acc = azimuth_grid[key]
+            acc[0] += math.sin(rad)
+            acc[1] += math.cos(rad)
+            acc[2] += 1
+
+        if self.pairs_error:
+            QMessageBox.warning(self, "Azimuth Map", self.pairs_error)
+            return
+        if self.pairs_canceled:
+            QMessageBox.information(self, "Azimuth Map", "Calculo cancelado.")
+            return
+        if not azimuth_grid:
+            QMessageBox.information(self, "Azimuth Map",
+                "Nenhum par fonte-receptor encontrado na faixa de offset [%s, %s] m."
+                % (min_offset, max_offset))
+            return
+
+        azimuth_layer = QgsVectorLayer(
+            "Polygon?crs=epsg:31983&field=azimuth:double", "azimuth_map", "memory")
+        prov = azimuth_layer.dataProvider()
+        feats = []
+        mean_azimuths = []
+        for (col, row), (sum_sin, sum_cos, count) in azimuth_grid.items():
+            mean_az = math.degrees(math.atan2(sum_sin / count, sum_cos / count))
+            if mean_az < 0:
+                mean_az += 360.0
+            mean_azimuths.append(mean_az)
+
+            x0 = xmin + col * bin_size
+            y0 = ymin + row * bin_size
+            x1 = x0 + bin_size
+            y1 = y0 + bin_size
+            ring = [QgsPointXY(x0, y0), QgsPointXY(x1, y0),
+                    QgsPointXY(x1, y1), QgsPointXY(x0, y1), QgsPointXY(x0, y0)]
+            geom = QgsGeometry.fromPolygonXY([ring])
+            feat = QgsFeature()
+            feat.setGeometry(geom)
+            feat.setAttributes([mean_az])
+            feats.append(feat)
+        prov.addFeatures(feats)
+        azimuth_layer.updateExtents()
+
+        self.applyAzimuthRenderer(azimuth_layer)
+
+        self.replaceLayerInLay('azimuth_map', azimuth_layer)
+        self.actShowAzimuthLayer.setChecked(True)
+        self.showVisibleMapLayers()
+
+        cache_note = ("" if self.pairs_from_cache else
+                     "\n\nCache CMP salvo em: %s" % self.cmp_file)
+        QMessageBox.information(self, "Azimuth Map",
+            "Azimute calculado (offset %s - %s m): %d bins, azimute medio min = %d, max = %d graus%s"
+            % (min_offset, max_offset, len(azimuth_grid), round(min(mean_azimuths)), round(max(mean_azimuths)), cache_note))
+
+    def computeFoldRose(self):
+        """ Compute the fold (trace count) distribution binned by azimuth
+        sector and offset ring, from the 'nodes' (receivers) and 'shots'
+        (sources) layers, and show it as an offset-azimuth polar diagram
+        (rings = offset, color = fold count). """
+
+        n_sectors, ok0 = QInputDialog.getInt(self, "Fold Rose",
+            "Numero de setores de azimute:", 16, 4, 72, 4)
+        if not ok0:
+            return
+
+        n_rings, ok1 = QInputDialog.getInt(self, "Fold Rose",
+            "Numero de faixas (aneis) de offset:", 6, 1, 50, 1)
+        if not ok1:
+            return
+
+        min_offset, ok2 = QInputDialog.getDouble(self, "Fold Rose",
+            "Offset minimo (m):", 0.0, 0.0, 1000000.0, 1)
+        if not ok2:
+            return
+
+        max_offset, ok3 = QInputDialog.getDouble(self, "Fold Rose",
+            "Offset maximo (m):", 6000.0, 0.0, 1000000.0, 1)
+        if not ok3:
+            return
+
+        if min_offset >= max_offset:
+            QMessageBox.warning(self, "Fold Rose",
+                "Offset minimo deve ser menor que o offset maximo.")
+            return
+
+        sector_width = 360.0 / n_sectors
+        ring_width = (max_offset - min_offset) / n_rings
+
+        counts = [[0] * n_sectors for _ in range(n_rings)]   # counts[ring][sector]
+        for mx, my, offset, azimuth in self.getSourceReceiverPairs(
+                min_offset, max_offset, "Calculando fold rose..."):
+            sector = int(azimuth / sector_width) % n_sectors
+            ring = int((offset - min_offset) / ring_width)
+            if ring >= n_rings:
+                ring = n_rings - 1
+            counts[ring][sector] += 1
+
+        if self.pairs_error:
+            QMessageBox.warning(self, "Fold Rose", self.pairs_error)
+            return
+        if self.pairs_canceled:
+            QMessageBox.information(self, "Fold Rose", "Calculo cancelado.")
+            return
+        if sum(sum(r) for r in counts) == 0:
+            QMessageBox.information(self, "Fold Rose",
+                "Nenhum par fonte-receptor encontrado na faixa de offset [%s, %s] m."
+                % (min_offset, max_offset))
+            return
+
+        self.showFoldRoseDialog(counts, n_sectors, n_rings, min_offset, max_offset)
+
+    def showFoldRoseDialog(self, counts, n_sectors, n_rings, min_offset, max_offset):
+        """ Display the fold-by-azimuth/offset counts as a polar heatmap:
+        angle = azimuth, radius = offset ring, color = fold count. """
+
+        try:
+            import matplotlib
+            matplotlib.use('Qt5Agg')
+            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+            from matplotlib.figure import Figure
+            import numpy as np
+        except ImportError:
+            QMessageBox.warning(self, "Fold Rose",
+                "A biblioteca matplotlib nao esta disponivel neste ambiente Python do QGIS.\n"
+                "Instale com: pip install matplotlib (no mesmo Python usado pelo QGIS).")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Fold Rose - offset %s - %s m" % (min_offset, max_offset))
+        dialog.resize(700, 700)
+        layout = QVBoxLayout(dialog)
+
+        fig = Figure(figsize=(6.5, 6.5))
+        canvas = FigureCanvas(fig)
+        layout.addWidget(canvas)
+
+        ax = fig.add_subplot(111, projection='polar')
+        ax.set_theta_zero_location('N')
+        ax.set_theta_direction(-1)
+
+        theta_edges = np.radians(np.linspace(0.0, 360.0, n_sectors + 1))
+        r_edges = np.linspace(min_offset, max_offset, n_rings + 1)
+        Theta, R = np.meshgrid(theta_edges, r_edges)
+        C = np.array(counts)   # shape (n_rings, n_sectors)
+
+        mesh = ax.pcolormesh(Theta, R, C, cmap='jet', shading='flat')
+        fig.colorbar(mesh, ax=ax, pad=0.1, label='Fold')
+
+        ax.set_title("Fold por azimute x offset (%d setores, %d aneis)"
+                     % (n_sectors, n_rings), va='bottom')
+
+        dialog.setLayout(layout)
+        dialog.exec_()
+
+    def applyFoldRenderer(self, layer):
+        """ Apply a graduated color renderer (blue -> red) on the 'fold' field. """
+
+        values = [f['fold'] for f in layer.getFeatures()]
+        vmin, vmax = min(values), max(values)
+
+        n_classes = 5
+        ramp_colors = [QColor(0, 0, 255), QColor(0, 255, 255), QColor(0, 255, 0),
+                       QColor(255, 255, 0), QColor(255, 0, 0)]
+
+        step = (vmax - vmin) / float(n_classes) if vmax > vmin else 1.0
+        ranges = []
+        self.foldRanges = []
+        for i in range(n_classes):
+            lower = vmin + i * step
+            upper = vmax if i == n_classes - 1 else vmin + (i + 1) * step
+            symbol = QgsFillSymbol.createSimple({
+                'color': ramp_colors[i].name(),
+                'outline_color': 'black',
+                'outline_width': '0.1'})
+            label = "%d - %d" % (round(lower), round(upper))
+            ranges.append(QgsRendererRange(lower, upper, symbol, label))
+            self.foldRanges.append((lower, upper, ramp_colors[i], label))
+
+        renderer = QgsGraduatedSymbolRenderer('fold', ranges)
+        layer.setRenderer(renderer)
+        layer.setOpacity(self.foldOpacity)
+        layer.triggerRepaint()
+
+        if hasattr(self, 'actShowFoldLegend') and self.actShowFoldLegend.isChecked():
+            self.updateFoldLegend()
+
+    def setFoldTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparência do Fold Map",
+            "Opacidade (%):", int(self.foldOpacity * 100), 0, 100, 5)
+        if not ok:
+            return
+        self.foldOpacity = opacity_pct / 100.0
+        self._saveParams()
+        fold_layer = next((x for x in lay if x.name() == 'fold_map'), None)
+        if fold_layer:
+            fold_layer.setOpacity(self.foldOpacity)
+            fold_layer.triggerRepaint()
+            self.map_canvas.refresh()
+        else:
+            QMessageBox.information(self, "Fold Map", "Calcule o Fold Map primeiro.")
+
+    def toggleFoldLegend(self, checked):
+        self.foldLegendVisible = checked
+        self._saveParams()
+        if checked:
+            self.updateFoldLegend()
+            self.foldLegendDock.show()
+        else:
+            self.foldLegendDock.hide()
+
+    def updateFoldLegend(self):
+        # clear previous legend rows
+        while self.foldLegendLayout.count():
+            item = self.foldLegendLayout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        if not self.foldRanges:
+            self.foldLegendLayout.addWidget(QLabel("Fold map ainda nao foi calculado."))
+            return
+
+        for lower, upper, color, label in self.foldRanges:
+            row_widget = QWidget()
+            row_layout = QHBoxLayout()
+            row_layout.setContentsMargins(2, 2, 2, 2)
+            swatch = QLabel()
+            swatch.setFixedSize(20, 14)
+            swatch.setStyleSheet("background-color: %s; border: 1px solid black;" % color.name())
+            row_layout.addWidget(swatch)
+            row_layout.addWidget(QLabel(label))
+            row_widget.setLayout(row_layout)
+            self.foldLegendLayout.addWidget(row_widget)
+        self.foldLegendLayout.addStretch()
+
+    def applyAzimuthRenderer(self, layer):
+        """ Apply a graduated color-wheel renderer on the 'azimuth' field
+        (values in degrees, 0-360), using 8 compass sectors. """
+
+        n_classes = 8
+        step = 360.0 / n_classes
+
+        ranges = []
+        self.azimuthRanges = []
+        for i in range(n_classes):
+            lower = i * step
+            upper = 360.0 if i == n_classes - 1 else (i + 1) * step
+            hue = int(round((lower + upper) / 2.0)) % 360
+            color = QColor.fromHsv(hue, 200, 230)
+            symbol = QgsFillSymbol.createSimple({
+                'color': color.name(),
+                'outline_color': 'black',
+                'outline_width': '0.1'})
+            label = "%d - %d graus" % (round(lower), round(upper))
+            ranges.append(QgsRendererRange(lower, upper, symbol, label))
+            self.azimuthRanges.append((lower, upper, color, label))
+
+        renderer = QgsGraduatedSymbolRenderer('azimuth', ranges)
+        layer.setRenderer(renderer)
+        layer.setOpacity(self.azimuthOpacity)
+        layer.triggerRepaint()
+
+        if hasattr(self, 'actShowAzimuthLegend') and self.actShowAzimuthLegend.isChecked():
+            self.updateAzimuthLegend()
+
+    def setAzimuthTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparência do Azimuth Map",
+            "Opacidade (%):", int(self.azimuthOpacity * 100), 0, 100, 5)
+        if not ok:
+            return
+        self.azimuthOpacity = opacity_pct / 100.0
+        self._saveParams()
+        azimuth_layer = next((x for x in lay if x.name() == 'azimuth_map'), None)
+        if azimuth_layer:
+            azimuth_layer.setOpacity(self.azimuthOpacity)
+            azimuth_layer.triggerRepaint()
+            self.map_canvas.refresh()
+        else:
+            QMessageBox.information(self, "Azimuth Map", "Calcule o Azimuth Map primeiro.")
+
+    def toggleAzimuthLegend(self, checked):
+        self.azimuthLegendVisible = checked
+        self._saveParams()
+        if checked:
+            self.updateAzimuthLegend()
+            self.azimuthLegendDock.show()
+        else:
+            self.azimuthLegendDock.hide()
+
+    def updateAzimuthLegend(self):
+        # clear previous legend rows
+        while self.azimuthLegendLayout.count():
+            item = self.azimuthLegendLayout.takeAt(0)
+            w = item.widget()
+            if w:
+                w.deleteLater()
+
+        if not self.azimuthRanges:
+            self.azimuthLegendLayout.addWidget(QLabel("Azimuth map ainda nao foi calculado."))
+            return
+
+        for lower, upper, color, label in self.azimuthRanges:
+            row_widget = QWidget()
+            row_layout = QHBoxLayout()
+            row_layout.setContentsMargins(2, 2, 2, 2)
+            swatch = QLabel()
+            swatch.setFixedSize(20, 14)
+            swatch.setStyleSheet("background-color: %s; border: 1px solid black;" % color.name())
+            row_layout.addWidget(swatch)
+            row_layout.addWidget(QLabel(label))
+            row_widget.setLayout(row_layout)
+            self.azimuthLegendLayout.addWidget(row_widget)
+        self.azimuthLegendLayout.addStretch()
