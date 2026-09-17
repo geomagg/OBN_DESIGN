@@ -1,14 +1,15 @@
 import sys,os,shutil,struct,statistics
 from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayout,
-                             qApp, QApplication, QLabel, QPushButton,QLCDNumber, QSlider, 
+                             qApp, QApplication, QLabel, QPushButton,QLCDNumber, QSlider,
                              QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
                              QMessageBox, QColorDialog, QStatusBar, QInputDialog,
-                             QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy)
+                             QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy,
+                             QTableWidget, QTableWidgetItem)
 from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
 from PyQt5.QtCore import Qt, QDateTime
 from PyQt5.QtPrintSupport import QPrinter
-from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify, 
-                      QgisInterface,QgsMapToolIdentify)
+from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
+                      QgisInterface,QgsMapToolIdentify, QgsRubberBand)
 from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRasterLayer, QgsRaster,
                        QgsDistanceArea,QgsColorRampShader,QgsRasterShader,
                        QgsMarkerSymbol,QgsSingleSymbolRenderer,QgsSingleBandPseudoColorRenderer,
@@ -19,6 +20,9 @@ from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRast
 from map_tool import ConnectTool
 from map_tool import infoTool
 from map_tool import RectSelectTool
+from map_tool import PointPickTool
+from map_tool import MoveSelectionTool
+from map_tool import CircleSelectTool
 import math
 import time
 import urllib.parse
@@ -65,6 +69,13 @@ azimute (graus) entre eles.</li>
 <i>nodes</i> e <i>shots</i> caem dentro dele.</li>
 <li><b>Info tool</b> -- clique numa feicao pra ver seus atributos
 (linha/estacao, X/Y).</li>
+<li><b>Select</b> -- ferramenta interativa de selecao (tambem no menu
+<b>Select</b>; ver secao do menu Edit abaixo): pergunta se e por Point,
+Rectangle ou Circle, e ativa a ferramenta correspondente. Mover a selecao
+arrastando no mapa (<i>Move Selected</i>) fica no menu de botao direito,
+depois de ja ter alguma coisa selecionada.</li>
+<li><b>Deselect</b> -- limpa a selecao atual do Edit (mesma coisa que
+Edit > Clear Selection).</li>
 <li><b>Calculate Nodes</b> / <b>Calculate Shots</b> / <b>Shooting
 Diagram</b> / <b>Fold Map</b> / <b>Survey Report</b> -- no canto direito
 da barra, sao atalhos de um clique pros mesmos <i>Design > Generate
@@ -106,6 +117,61 @@ valor a partir da geometria; respondendo <i>Nao</i> à pergunta inicial,
 tudo e medido/estimado automaticamente, como antes. Camadas geradas pelo
 <b>Design > Generate Nodes/Shots</b> ja guardam azimute e espacamento
 usados automaticamente, sem perguntar de novo.</p>
+
+<h3>Menu Edit</h3>
+<p>Selecionar, deletar, mover e listar pontos das camadas <i>nodes</i>,
+<i>shots</i> ou <i>sail</i> -- diretamente no mapa. Fluxo de uso:</p>
+<ol>
+<li><b>Active Layer</b> (Edit > Active Layer): escolha primeiro em qual
+camada (Nodes, Shots ou Sail) as ferramentas de selecao/Delete/Move/List
+vao atuar. So uma de cada vez -- trocar de camada limpa a selecao
+atual.</li>
+<li><b>Select</b> (barra de ferramentas <b>e</b> menu <b>Select</b>):
+pergunta se a selecao vai ser por <b>Point</b> (clique perto de um ponto,
+alternando ele dentro/fora da selecao), <b>Rectangle</b> (arraste um
+retangulo -- todo ponto da camada ativa dentro dele entra na selecao) ou
+<b>Circle</b> (arraste do centro pro raio desejado -- todo ponto dentro
+do circulo entra na selecao), e ativa a ferramenta escolhida. <b>Uma
+selecao (um clique, um retangulo ou um circulo) ja desativa a
+ferramenta</b> (volta pro Pan) -- pra continuar selecionando mais em
+seguida sem precisar clicar em Select de novo (e escolher o formato outra
+vez), <b>segure Ctrl</b> durante o clique/arrasto.</li>
+<li>Os pontos selecionados ficam destacados no mapa com um marcador
+amarelo, e a barra de status mostra quantos estao selecionados.</li>
+<li><b>Move Selected</b> (menu de <b>botao direito do mouse</b>, ver
+abaixo -- nao tem botao proprio na barra/menu Select, so faz sentido
+depois de ja ter uma selecao): arraste em qualquer lugar do mapa (nao
+precisa comecar exatamente em cima de um ponto selecionado) -- o
+deslocamento do arrasto e aplicado a <b>todos</b> os pontos selecionados
+ao soltar o botao. Uma previa (marcadores laranja) e mostrada durante o
+arrasto.</li>
+<li><b>Delete Selected</b> (menu Edit): apaga os pontos selecionados,
+depois de confirmar. <b>Nao pode ser desfeito.</b></li>
+<li><b>List Selected...</b> (menu Edit): abre uma janela com uma tabela
+(Linha, Estacao, X, Y) dos pontos selecionados, ordenada por
+Linha/Estacao.</li>
+<li><b>Clear Selection</b> (menu Edit, menu Select <b>e</b> barra de
+ferramentas -- botao <b>Deselect</b>): limpa a selecao atual sem alterar
+nada nos dados.</li>
+<li>Enquanto houver pontos selecionados, <b>clique com o botao direito do
+mouse</b> em <b>qualquer lugar do mapa</b> (nao so nas barras/menus --
+funciona em cima do mapa mesmo, onde a selecao realmente esta) pra abrir
+um menu rapido com <b>Move Selected</b>, <b>Delete Selected</b>,
+<b>Info</b> (numero de pontos selecionados) e <b>Deselect All</b> --
+atalho pras mesmas acoes, sem precisar ir ate o menu/barra de
+ferramentas. Sem nenhuma selecao ativa, o botao direito mostra o menu
+padrao da janela (New/Open/Quit).</li>
+</ol>
+<p>Delete e Move <b>reescrevem o arquivo .txt</b> que esta por tras da
+camada (o mesmo formato "x y s l" usado por <i>Design > Generate
+Nodes/Shots</i>) e recarregam a camada automaticamente -- sem pedir
+confirmacao de "Salvar como", exceto quando esse arquivo de origem nao
+pode ser identificado com seguranca (por exemplo, uma camada carregada de
+um shapefile), caso em que um dialogo normal de "Salvar como" e aberto
+pra nao sobrescrever um arquivo em formato diferente. Depois de qualquer
+Delete/Move bem sucedido a selecao e limpa automaticamente (a camada
+recarregada tem pontos "novos" pro QGIS) -- selecione de novo se precisar
+continuar editando.</p>
 
 <h3>Menu View</h3>
 <p>Checkboxes pra mostrar/esconder cada camada carregada: nodes, shots,
@@ -528,6 +594,16 @@ class MainWindow(QMainWindow):
         self.viewFoldLayer = False
         self.viewAzimuthLayer = False
 
+        # Edit tab state -- NOT persisted (session-only): which layer
+        # Select/Delete/Move/List act on, and the running selection
+        # (feature ids of the active layer). editSelectionRubberband is
+        # created lazily on first use (needs self.map_canvas, which
+        # doesn't exist yet at this point in __init__).
+        self.editActiveLayer = 'nodes'
+        self.editSelectedFids = set()
+        self.editSelectionRubberband = None
+        self._editListWindow = None
+
         self._loadParams()
 
         self.initUI()
@@ -615,6 +691,19 @@ class MainWindow(QMainWindow):
         # -- helps a lot with layers that have many points (like shots)
         self.map_canvas.setCachingEnabled(True)
         self.map_canvas.setParallelRenderingEnabled(True)
+
+        # Right-click context menu: QgsMapCanvas handles right-clicks
+        # itself and doesn't let them bubble up to the main window's own
+        # contextMenuEvent (below) the way a plain QWidget would -- so
+        # right-clicking directly on the map never reached it. Wiring
+        # the canvas's own CustomContextMenu policy fixes that: this is
+        # what actually fires on a right-click anywhere on the map,
+        # while contextMenuEvent (still there, unchanged) keeps handling
+        # right-clicks elsewhere in the window. Both call the same
+        # _execEditSelectionMenu/_execDefaultContextMenu helpers so the
+        # menu is identical either way.
+        self.map_canvas.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.map_canvas.customContextMenuRequested.connect(self.showMapContextMenu)
 #
 #
         # GISIS logo overlay -- bottom-right corner of the map canvas,
@@ -781,6 +870,56 @@ class MainWindow(QMainWindow):
 
         layerMenu.addMenu(typeMenu2)
         readAct10.triggered.connect(self.rasterBathymetry)
+
+
+        # Edit -- select/delete/move points in the nodes/shots/sail
+        # layers. The actual interactive Select (Rect)/Select (Point)/
+        # Move Selected tools live on the toolbar (same convention as
+        # Connect/Select Area below); this menu just holds "Active
+        # Layer" (which layer they act on) and the one-shot actions
+        # that don't need a canvas tool of their own.
+        editMenu = menubar.addMenu('&Edit')
+
+        editActiveLayerMenu = QMenu('Active Layer', self)
+        editLayerGroup = QActionGroup(self)
+        self.editActiveLayerActs = {}
+        for layer_key, layer_label in (('nodes', 'Nodes'), ('shots', 'Shots'), ('sail', 'Sail')):
+            act = QAction(layer_label, self, checkable=True)
+            act.setStatusTip('Select/Delete/Move/List in Edit act on the %s layer' % layer_label)
+            act.setChecked(layer_key == self.editActiveLayer)
+            act.triggered.connect(lambda checked, k=layer_key: self.setEditActiveLayer(k))
+            editLayerGroup.addAction(act)
+            editActiveLayerMenu.addAction(act)
+            self.editActiveLayerActs[layer_key] = act
+        editMenu.addMenu(editActiveLayerMenu)
+
+        editMenu.addSeparator()
+
+        self.actEditClearSelection = QAction('Clear Selection', self)
+        self.actEditClearSelection.setStatusTip('Deselect all points in the active Edit layer')
+        self.actEditClearSelection.triggered.connect(self.clearEditSelection)
+        editMenu.addAction(self.actEditClearSelection)
+
+        self.actEditDelete = QAction('Delete Selected', self)
+        self.actEditDelete.setStatusTip('Delete the selected points from the active Edit layer '
+            '(rewrites its file on disk)')
+        self.actEditDelete.triggered.connect(self.deleteEditSelection)
+        editMenu.addAction(self.actEditDelete)
+
+        self.actEditList = QAction('List Selected...', self)
+        self.actEditList.setStatusTip('List the selected points (Line, Station, X, Y) in a window')
+        self.actEditList.triggered.connect(self.listEditSelection)
+        editMenu.addAction(self.actEditList)
+
+        # Select -- the same "Select" interactive tool action as the
+        # toolbar shortcut, also reachable from a menu. Created here as
+        # an EMPTY menu (in this position in the menu bar, right after
+        # Edit); populated further down, once that QAction object
+        # actually exists (built alongside the toolbar, later in
+        # initUI) -- adding the very same QAction instance to both the
+        # toolbar and this menu, not a copy, so checked/enabled state
+        # always stays in sync automatically.
+        self.selectMenu = menubar.addMenu('&Select')
 
 
         # View
@@ -1312,6 +1451,48 @@ class MainWindow(QMainWindow):
         self.tool_area_select = RectSelectTool(self.map_canvas)
         self.tool_area_select.area_selected.connect(self.countInArea)
 
+        # Edit: a single "Select" tool acts on whichever layer is chosen
+        # in Edit > Active Layer. Clicking it asks whether to select by
+        # Point, Rectangle or Circle, then activates that map tool --
+        # Move Selected isn't on the toolbar/menu at all anymore, only
+        # via right-click once something is selected (see
+        # contextMenuEvent), since it only ever makes sense right after
+        # a selection already exists. select.png is loaded as a plain
+        # file (like fold.png/report.png/diagram.png above), not through
+        # the compiled :/icons/ resource -- drop it next to mapMenu.py.
+        self.editSelectAction = QAction(QIcon('select.png'), "Select", self)
+        self.editSelectAction.setCheckable(True)
+        self.editSelectAction.setStatusTip('Selecionar pontos da camada ativa (Edit > Active Layer) '
+            'por ponto, retangulo ou circulo, para depois Deletar/Mover/Listar')
+        self.toolbar.addAction(self.editSelectAction)
+        self.editSelectAction.triggered.connect(self.editSelectMode)
+
+        self.tool_edit_rect_select = RectSelectTool(self.map_canvas)
+        self.tool_edit_rect_select.area_selected.connect(self.onEditRectSelected)
+        self.tool_edit_click_select = PointPickTool(self.map_canvas)
+        self.tool_edit_click_select.point_picked.connect(self.onEditPointPicked)
+        self.tool_edit_circle_select = CircleSelectTool(self.map_canvas)
+        self.tool_edit_circle_select.circle_selected.connect(self.onEditCircleSelected)
+        self.tool_edit_move = MoveSelectionTool(self.map_canvas)
+        self.tool_edit_move.move_complete.connect(self.applyMoveSelection)
+
+        # Deselect -- clears the current Edit selection (same as Edit >
+        # Clear Selection). deselect.png is loaded as a plain file, same
+        # deal as select.png above -- drop it next to mapMenu.py.
+        self.actionDeselect = QAction(QIcon('deselect.png'), "Deselect", self)
+        self.actionDeselect.setStatusTip('Clear the current Edit selection '
+            '(same as Edit > Clear Selection)')
+        self.toolbar.addAction(self.actionDeselect)
+        self.actionDeselect.triggered.connect(self.clearEditSelection)
+
+        # Populate the "Select" menu (created earlier, right after Edit,
+        # so its position in the menu bar comes before View/Preferences/
+        # etc.) with these same QAction instances -- same objects as the
+        # toolbar buttons above, so activating from either place keeps
+        # both in sync.
+        self.selectMenu.addAction(self.editSelectAction)
+        self.selectMenu.addAction(self.actionDeselect)
+
         # Right-aligned shortcuts: one-click Design > Generate Nodes/Shots/
         # Shooting Diagram and Computations > Fold Map/Survey Report,
         # pushed to the right edge of the toolbar with an expanding
@@ -1374,6 +1555,7 @@ class MainWindow(QMainWindow):
         tool_group.addAction(self.actionZoomout)
         tool_group.addAction(self.actionInfo)
         tool_group.addAction(self.connect_action)
+        tool_group.addAction(self.editSelectAction)
 
         # Event
 
@@ -1866,14 +2048,64 @@ class MainWindow(QMainWindow):
     def setInfoMode(self):
         self.map_canvas.setMapTool(self.tool_info)
 
+    def _execEditSelectionMenu(self, global_pos):
+        """ Shows the Move/Delete/Info/Deselect quick menu for the
+        current Edit selection at global_pos (a QPoint in screen/global
+        coordinates). Returns True if it was shown (there was a
+        selection to act on) -- callers fall back to their own default
+        menu when this returns False. Shared by contextMenuEvent (right-
+        click on the window in general) and showMapContextMenu
+        (right-click on the map canvas specifically) so both show
+        exactly the same menu. """
+        if not self.editSelectedFids:
+            return False
+        n = len(self.editSelectedFids)
+        cmenu = QMenu(self)
+        moveAct = cmenu.addAction("Move Selected (%d point(s))" % n)
+        deleteAct = cmenu.addAction("Delete Selected (%d point(s))" % n)
+        cmenu.addSeparator()
+        infoAct = cmenu.addAction("Info: %d point(s) selected" % n)
+        deselectAct = cmenu.addAction("Deselect All")
+        action = cmenu.exec_(global_pos)
+        if action == moveAct:
+            self.editMoveMode()
+        elif action == deleteAct:
+            self.deleteEditSelection()
+        elif action == infoAct:
+            QMessageBox.information(self, "Edit",
+                "%d point(s) selected in '%s'." % (n, self.editActiveLayer))
+        elif action == deselectAct:
+            self.clearEditSelection()
+        return True
+
+    def _execDefaultContextMenu(self, global_pos):
+        """ The generic (New/Open/Quit) context menu, shown wherever
+        _execEditSelectionMenu didn't apply (no active Edit selection). """
+        cmenu = QMenu(self)
+        newAct = cmenu.addAction("New")
+        opnAct = cmenu.addAction("Open")
+        quitAct = cmenu.addAction("Quit")
+        action = cmenu.exec_(global_pos)
+        if action == quitAct:
+            qApp.quit()
+
+    def showMapContextMenu(self, pos):
+        """ SLOT for map_canvas.customContextMenuRequested -- right-click
+        anywhere ON THE MAP CANVAS itself (pos is in canvas-local
+        coordinates). See the note where this is connected, in initUI,
+        for why this is needed in addition to contextMenuEvent below. """
+        global_pos = self.map_canvas.mapToGlobal(pos)
+        if not self._execEditSelectionMenu(global_pos):
+            self._execDefaultContextMenu(global_pos)
+
     def contextMenuEvent(self, event):
-           cmenu = QMenu(self)
-           newAct = cmenu.addAction("New")
-           opnAct = cmenu.addAction("Open")
-           quitAct = cmenu.addAction("Quit")
-           action = cmenu.exec_(self.mapToGlobal(event.pos()))
-           if action == quitAct:
-              qApp.quit()
+        """ Right-click anywhere else in the main window (menu bar/
+        toolbar chrome, empty areas -- NOT the map canvas, which has its
+        own handler above since Qt doesn't bubble the event up to here
+        from it). """
+        global_pos = self.mapToGlobal(event.pos())
+        if not self._execEditSelectionMenu(global_pos):
+            self._execDefaultContextMenu(global_pos)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
@@ -2657,6 +2889,322 @@ class MainWindow(QMainWindow):
                node_count, shot_count))
 
         self.area_select_action.setChecked(False)
+
+    # ------------------------------------------------------------------
+    # Edit tab: select (rectangle/click), delete, move (drag) and list
+    # points of whichever layer is set as "Active Layer" (nodes/shots/
+    # sail). Selection is kept as a set of feature ids (editSelectedFids)
+    # of the CURRENTLY loaded active layer -- cleared whenever the active
+    # layer changes, or right after a Delete/Move actually rewrites that
+    # layer's file and reloads it (a fresh QgsVectorLayer gets fresh
+    # feature ids, so the old ones can't be trusted to still mean the
+    # same points afterwards; the user just re-selects if they need to
+    # keep editing).
+    # ------------------------------------------------------------------
+
+    def setEditActiveLayer(self, layer_key):
+        """ SLOT. Edit > Active Layer > Nodes/Shots/Sail. """
+        if layer_key == self.editActiveLayer:
+            return
+        self.editActiveLayer = layer_key
+        self.editSelectedFids = set()
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        self.tool_edit_click_select.setLayer(layer)
+        self._refreshEditSelectionHighlight()
+
+    def editSelectMode(self):
+        """ SLOT for the "Select" toolbar/menu action -- asks whether to
+        select by Point, Rectangle or Circle, then activates the
+        matching map tool. Canceling the chooser just un-checks the
+        button again (no tool change). """
+        choice, ok = QInputDialog.getItem(self, "Select",
+            "Selecionar pontos de '%s' por:" % self.editActiveLayer,
+            ["Point", "Rectangle", "Circle"], 1, False)
+        if not ok:
+            self.editSelectAction.setChecked(False)
+            return
+
+        if choice == "Point":
+            layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+            self.tool_edit_click_select.setLayer(layer)
+            self.map_canvas.setMapTool(self.tool_edit_click_select)
+        elif choice == "Circle":
+            self.map_canvas.setMapTool(self.tool_edit_circle_select)
+        else:
+            self.map_canvas.setMapTool(self.tool_edit_rect_select)
+        self.editSelectAction.setChecked(True)
+
+    def editMoveMode(self):
+        """ Activates the drag-to-move tool for the current selection --
+        called from the right-click context menu (Move Selected), not
+        from a toolbar/menu button of its own (moving only makes sense
+        once something is already selected). """
+        if not self.editSelectedFids:
+            QMessageBox.information(self, "Edit",
+                "No points selected to move -- select some first with Select.")
+            return
+        self.editSelectAction.setChecked(False)
+        self._updateMoveToolPoints()
+        self.map_canvas.setMapTool(self.tool_edit_move)
+
+    def onEditRectSelected(self, rect, ctrl_held=False):
+        """ SLOT for tool_edit_rect_select.area_selected -- adds every
+        point of the active layer inside `rect` to the running
+        selection. By default the tool then turns itself off (one
+        rectangle = one selection, same idea as Select Area) -- hold
+        Ctrl while dragging to keep it active and accumulate more. """
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is None or not layer.isValid():
+            QMessageBox.information(self, "Edit", "'%s' layer is not loaded." % self.editActiveLayer)
+            return
+        for f in layer.getFeatures():
+            geom = f.geometry()
+            if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
+                self.editSelectedFids.add(f.id())
+        self._refreshEditSelectionHighlight()
+        if not ctrl_held:
+            self._disableEditSelectTools()
+
+    def onEditPointPicked(self, fid, ctrl_held=False):
+        """ SLOT for tool_edit_click_select.point_picked -- toggles one
+        point in/out of the running selection. By default the tool then
+        turns itself off (one click = one point) -- hold Ctrl while
+        clicking to keep it active and pick more points in a row. """
+        if fid is None:
+            return
+        if fid in self.editSelectedFids:
+            self.editSelectedFids.discard(fid)
+        else:
+            self.editSelectedFids.add(fid)
+        self._refreshEditSelectionHighlight()
+        if not ctrl_held:
+            self._disableEditSelectTools()
+
+    def onEditCircleSelected(self, center, radius, ctrl_held=False):
+        """ SLOT for tool_edit_circle_select.circle_selected -- adds
+        every point of the active layer within `radius` of `center` to
+        the running selection. Same one-shot-unless-Ctrl behavior as
+        onEditRectSelected/onEditPointPicked. """
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is None or not layer.isValid():
+            QMessageBox.information(self, "Edit", "'%s' layer is not loaded." % self.editActiveLayer)
+            return
+        r2 = radius * radius
+        for f in layer.getFeatures():
+            geom = f.geometry()
+            if not geom or geom.isEmpty():
+                continue
+            pt = geom.asPoint()
+            dx = pt.x() - center.x()
+            dy = pt.y() - center.y()
+            if dx * dx + dy * dy <= r2:
+                self.editSelectedFids.add(f.id())
+        self._refreshEditSelectionHighlight()
+        if not ctrl_held:
+            self._disableEditSelectTools()
+
+    def _disableEditSelectTools(self):
+        """ Turn off Select after one selection action (unless Ctrl was
+        held -- see onEditRectSelected/onEditPointPicked/
+        onEditCircleSelected) and return the canvas to Pan, so a plain
+        click/drag afterwards navigates the map instead of silently
+        still selecting. """
+        self.editSelectAction.setChecked(False)
+        self.map_canvas.setMapTool(self.tool_pan)
+        self.actionPan.setChecked(True)
+
+    def _refreshEditSelectionHighlight(self):
+        """ Redraw the yellow selection-marker rubber band from
+        editSelectedFids, update the status bar count, and refresh the
+        Move tool's point list (it needs the selection's current
+        positions to preview the drag). Created lazily on first call --
+        self.map_canvas doesn't exist yet when __init__ sets
+        editSelectionRubberband = None. """
+        if self.editSelectionRubberband is None:
+            self.editSelectionRubberband = QgsRubberBand(self.map_canvas, QgsWkbTypes.PointGeometry)
+            self.editSelectionRubberband.setColor(QColor(255, 255, 0))
+            self.editSelectionRubberband.setIconSize(14)
+            self.editSelectionRubberband.setIcon(QgsRubberBand.ICON_BOX)
+        self.editSelectionRubberband.reset(QgsWkbTypes.PointGeometry)
+
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is not None and self.editSelectedFids:
+            for f in layer.getFeatures():
+                if f.id() in self.editSelectedFids:
+                    geom = f.geometry()
+                    if geom and not geom.isEmpty():
+                        self.editSelectionRubberband.addPoint(geom.asPoint(), True)
+
+        self.statusbar.showMessage(
+            "Edit (%s): %d point(s) selected" % (self.editActiveLayer, len(self.editSelectedFids)))
+        self._updateMoveToolPoints()
+
+    def _updateMoveToolPoints(self):
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        points = []
+        if layer is not None and self.editSelectedFids:
+            for f in layer.getFeatures():
+                if f.id() in self.editSelectedFids:
+                    geom = f.geometry()
+                    if geom and not geom.isEmpty():
+                        points.append(geom.asPoint())
+        self.tool_edit_move.setPoints(points)
+
+    def clearEditSelection(self):
+        self.editSelectedFids = set()
+        self._refreshEditSelectionHighlight()
+
+    def _layerBackingPath(self, layer):
+        """ Best-effort resolve the plain .txt file path backing
+        `layer`, so Delete/Move can rewrite it in place (in this app's
+        own "x y s l" format, same as _saveGridLayer always writes)
+        instead of asking a fresh "Save as" every time. Only trusts
+        delimitedtext/ogr layers whose resolved path is an existing
+        .txt file -- anything else (e.g. a real .shp) returns None, so
+        the caller falls back to a normal Save As dialog: this can only
+        make Edit faster/quieter, never silently reformat a file this
+        app didn't itself create. """
+        try:
+            if layer is None or layer.dataProvider() is None:
+                return None
+            provider_name = layer.dataProvider().name()
+            uri = layer.dataProvider().dataSourceUri()
+            if provider_name == 'delimitedtext':
+                path = uri.split('?', 1)[0]
+            elif provider_name == 'ogr':
+                path = uri.split('|', 1)[0]
+            else:
+                return None
+            if path.startswith('file://'):
+                path = path[len('file://'):]
+            path = urllib.parse.unquote(path)
+            if os.path.isfile(path) and path.lower().endswith('.txt'):
+                return path
+        except Exception:
+            pass
+        return None
+
+    def deleteEditSelection(self):
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is None or not layer.isValid():
+            QMessageBox.information(self, "Edit", "'%s' layer is not loaded." % self.editActiveLayer)
+            return
+        if not self.editSelectedFids:
+            QMessageBox.information(self, "Edit", "No points selected.")
+            return
+
+        n = len(self.editSelectedFids)
+        reply = QMessageBox.question(self, "Delete Selected",
+            "Delete %d selected point(s) from '%s'?\n\n"
+            "This rewrites the layer's file and cannot be undone." % (n, self.editActiveLayer),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+
+        l_idx = self._findFieldIndex(layer, 'l')
+        s_idx = self._findFieldIndex(layer, 's')
+        rows = []
+        for f in layer.getFeatures():
+            if f.id() in self.editSelectedFids:
+                continue
+            geom = f.geometry()
+            if not geom or geom.isEmpty():
+                continue
+            pt = geom.asPoint()
+            l_val = f.attribute(l_idx) if l_idx >= 0 else 0
+            s_val = f.attribute(s_idx) if s_idx >= 0 else 0
+            rows.append((pt.x(), pt.y(), int(s_val), int(l_val)))
+
+        path = self._layerBackingPath(layer)
+        saved = self._saveGridLayer(rows, self.editActiveLayer, self.editActiveLayer, "Edit",
+            ask_save=(path is None), save_path=path)
+        if saved:
+            self.editSelectedFids = set()
+            self._refreshEditSelectionHighlight()
+            QMessageBox.information(self, "Edit", "%d point(s) deleted from '%s'." % (n, self.editActiveLayer))
+
+    def applyMoveSelection(self, dx, dy):
+        """ SLOT for tool_edit_move.move_complete(dx, dy) -- applies the
+        drag offset to every currently selected point and rewrites the
+        active layer's file. """
+        self.map_canvas.setMapTool(self.tool_pan)
+        self.actionPan.setChecked(True)
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is None or not layer.isValid() or not self.editSelectedFids:
+            return
+
+        n = len(self.editSelectedFids)
+        l_idx = self._findFieldIndex(layer, 'l')
+        s_idx = self._findFieldIndex(layer, 's')
+        rows = []
+        for f in layer.getFeatures():
+            geom = f.geometry()
+            if not geom or geom.isEmpty():
+                continue
+            pt = geom.asPoint()
+            x, y = pt.x(), pt.y()
+            if f.id() in self.editSelectedFids:
+                x += dx
+                y += dy
+            l_val = f.attribute(l_idx) if l_idx >= 0 else 0
+            s_val = f.attribute(s_idx) if s_idx >= 0 else 0
+            rows.append((x, y, int(s_val), int(l_val)))
+
+        path = self._layerBackingPath(layer)
+        saved = self._saveGridLayer(rows, self.editActiveLayer, self.editActiveLayer, "Edit",
+            ask_save=(path is None), save_path=path)
+        if saved:
+            self.editSelectedFids = set()
+            self._refreshEditSelectionHighlight()
+            QMessageBox.information(self, "Edit",
+                "%d point(s) moved by (%.2f, %.2f) m in '%s'." % (n, dx, dy, self.editActiveLayer))
+
+    def listEditSelection(self):
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is None or not layer.isValid():
+            QMessageBox.information(self, "Edit", "'%s' layer is not loaded." % self.editActiveLayer)
+            return
+        if not self.editSelectedFids:
+            QMessageBox.information(self, "Edit", "No points selected.")
+            return
+
+        l_idx = self._findFieldIndex(layer, 'l')
+        s_idx = self._findFieldIndex(layer, 's')
+        rows = []
+        for f in layer.getFeatures():
+            if f.id() not in self.editSelectedFids:
+                continue
+            geom = f.geometry()
+            if not geom or geom.isEmpty():
+                continue
+            pt = geom.asPoint()
+            l_val = f.attribute(l_idx) if l_idx >= 0 else ''
+            s_val = f.attribute(s_idx) if s_idx >= 0 else ''
+            rows.append((l_val, s_val, pt.x(), pt.y()))
+        rows.sort(key=lambda r: (r[0], r[1]))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Selected Points -- %s (%d)" % (self.editActiveLayer, len(rows)))
+        dlg.resize(420, 520)
+        layout = QVBoxLayout(dlg)
+        table = QTableWidget(len(rows), 4, dlg)
+        table.setHorizontalHeaderLabels(["L", "S", "X", "Y"])
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for i, (l_val, s_val, x, y) in enumerate(rows):
+            table.setItem(i, 0, QTableWidgetItem(str(l_val)))
+            table.setItem(i, 1, QTableWidgetItem(str(s_val)))
+            table.setItem(i, 2, QTableWidgetItem("%.2f" % x))
+            table.setItem(i, 3, QTableWidgetItem("%.2f" % y))
+        table.resizeColumnsToContents()
+        layout.addWidget(table)
+        close_btn = QPushButton("Close", dlg)
+        close_btn.clicked.connect(dlg.close)
+        layout.addWidget(close_btn)
+        dlg.show()
+        # keep a reference so it isn't garbage-collected right after
+        # this method returns (Qt doesn't keep Python objects alive on
+        # its own -- same reason _showReportWindow does this)
+        self._editListWindow = dlg
 
     def connect_complete(self, pt1, pt2):
 

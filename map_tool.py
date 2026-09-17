@@ -7,6 +7,7 @@ from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QColor
 from qgis.core import QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
+import math
 
 
 class ConnectTool(QgsMapToolEmitPoint):
@@ -83,10 +84,14 @@ class infoTool(QgsMapToolIdentify):
 
 class RectSelectTool(QgsMapToolEmitPoint):
     """ Map tool to select a rectangular area by click-and-drag. Emits
-    area_selected(QgsRectangle) with the map-coordinates extent when the
-    mouse button is released. """
+    area_selected(QgsRectangle, ctrl_held) with the map-coordinates
+    extent when the mouse button is released -- ctrl_held is whether
+    the Ctrl key was held at that moment (used by Edit's Select Rect to
+    know whether to keep the tool active for chaining more selections;
+    ignored by callers -- like countInArea -- that only take the
+    rect). """
 
-    area_selected = pyqtSignal(QgsRectangle)
+    area_selected = pyqtSignal(QgsRectangle, bool)
 
     def __init__(self, canvas):
         self.canvas = canvas
@@ -117,7 +122,8 @@ class RectSelectTool(QgsMapToolEmitPoint):
         if self.rubberband:
             self.rubberband.reset(QgsWkbTypes.PolygonGeometry)
         self.start_point = None
-        self.area_selected.emit(rect)
+        ctrl_held = bool(e.modifiers() & Qt.ControlModifier)
+        self.area_selected.emit(rect, ctrl_held)
 
     def _updateRubberband(self, p1, p2):
         points = [
@@ -128,3 +134,166 @@ class RectSelectTool(QgsMapToolEmitPoint):
             QgsPointXY(p1.x(), p1.y()),
         ]
         self.rubberband.setToGeometry(QgsGeometry.fromPolygonXY([points]), None)
+
+
+class CircleSelectTool(QgsMapToolEmitPoint):
+    """ Map tool to select a circular area by click-and-drag: press at
+    the center, drag out to set the radius, release. Emits
+    circle_selected(center, radius, ctrl_held) with the center
+    (QgsPointXY) and radius (map units, float) -- the caller filters
+    points by plain distance-from-center, same idea as RectSelectTool's
+    rect.contains() but circular. ctrl_held mirrors RectSelectTool/
+    PointPickTool (used by Edit's Select to know whether to keep the
+    tool active for chaining more selections). """
+
+    circle_selected = pyqtSignal(QgsPointXY, float, bool)
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        QgsMapToolEmitPoint.__init__(self, canvas)
+        self.center = None
+        self.rubberband = None
+
+    def canvasPressEvent(self, e):
+        self.center = self.toMapCoordinates(e.pos())
+        if self.rubberband:
+            self.rubberband.reset(QgsWkbTypes.PolygonGeometry)
+        else:
+            self.rubberband = QgsRubberBand(self.canvas, QgsWkbTypes.PolygonGeometry)
+            self.rubberband.setColor(QColor(255, 0, 0, 60))
+            self.rubberband.setWidth(1)
+
+    def canvasMoveEvent(self, e):
+        if self.center is None or self.rubberband is None:
+            return
+        current = self.toMapCoordinates(e.pos())
+        radius = math.hypot(current.x() - self.center.x(), current.y() - self.center.y())
+        self._updateRubberband(radius)
+
+    def canvasReleaseEvent(self, e):
+        if self.center is None:
+            return
+        current = self.toMapCoordinates(e.pos())
+        radius = math.hypot(current.x() - self.center.x(), current.y() - self.center.y())
+        if self.rubberband:
+            self.rubberband.reset(QgsWkbTypes.PolygonGeometry)
+        center = self.center
+        self.center = None
+        ctrl_held = bool(e.modifiers() & Qt.ControlModifier)
+        self.circle_selected.emit(center, radius, ctrl_held)
+
+    def _updateRubberband(self, radius):
+        n = 48
+        points = [
+            QgsPointXY(self.center.x() + radius * math.cos(2 * math.pi * i / n),
+                       self.center.y() + radius * math.sin(2 * math.pi * i / n))
+            for i in range(n + 1)
+        ]
+        self.rubberband.setToGeometry(QgsGeometry.fromPolygonXY([points]), None)
+
+
+class PointPickTool(QgsMapToolEmitPoint):
+    """ Map tool to pick the single closest point feature to a click, on
+    a given layer (set via setLayer() before use) -- used by Edit's
+    "Select Point" mode to toggle points in/out of a running selection
+    one at a time (the toggling itself happens in the slot connected to
+    point_picked; this tool just reports which feature, if any, was
+    close enough to the click).
+
+    Picking is a simple nearest-feature search over the whole layer
+    (same style as this app's other map tools, e.g. RectSelectTool/
+    infoTool above), with a pixel-tolerance cutoff -- converted to map
+    units from the canvas's current scale -- so a click far from any
+    point picks nothing instead of always grabbing the nearest one. """
+
+    # emits (picked feature's fid, or None; whether Ctrl was held) --
+    # ctrl_held is used by Edit's Select Pt to know whether to keep the
+    # tool active for picking more points in a row
+    point_picked = pyqtSignal(object, bool)
+
+    PICK_TOLERANCE_PX = 10
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        QgsMapToolEmitPoint.__init__(self, canvas)
+        self.layer = None
+
+    def setLayer(self, layer):
+        self.layer = layer
+
+    def canvasReleaseEvent(self, e):
+        ctrl_held = bool(e.modifiers() & Qt.ControlModifier)
+        if self.layer is None or not self.layer.isValid():
+            self.point_picked.emit(None, ctrl_held)
+            return
+        click_pt = self.toMapCoordinates(e.pos())
+        tol = self.PICK_TOLERANCE_PX * self.canvas.mapUnitsPerPixel()
+
+        best_fid = None
+        best_dist = None
+        for feat in self.layer.getFeatures():
+            geom = feat.geometry()
+            if not geom or geom.isEmpty():
+                continue
+            pt = geom.asPoint()
+            d = math.hypot(pt.x() - click_pt.x(), pt.y() - click_pt.y())
+            if d <= tol and (best_dist is None or d < best_dist):
+                best_dist = d
+                best_fid = feat.id()
+        self.point_picked.emit(best_fid, ctrl_held)
+
+
+class MoveSelectionTool(QgsMapToolEmitPoint):
+    """ Map tool to move a set of points by click-and-drag, used by
+    Edit's "Move Selected" mode. The drag does NOT need to start
+    exactly on one of the points -- press anywhere on the canvas, drag,
+    release: the drag's map-coordinate delta (dx, dy) is what gets
+    applied (by the caller, via move_complete) to every point that was
+    given to setPoints() beforehand. A live rubber-band preview (the
+    given points, offset by the drag so far) is shown while dragging,
+    so the user sees the move before committing it on release. """
+
+    move_complete = pyqtSignal(float, float)
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        QgsMapToolEmitPoint.__init__(self, canvas)
+        self.start_point = None
+        self.points = []          # QgsPointXY, the selection's positions when the drag started
+        self.rubberband = None
+
+    def setPoints(self, points):
+        self.points = points
+
+    def canvasPressEvent(self, e):
+        if not self.points:
+            return
+        self.start_point = self.toMapCoordinates(e.pos())
+        if self.rubberband:
+            self.rubberband.reset(QgsWkbTypes.PointGeometry)
+        else:
+            self.rubberband = QgsRubberBand(self.canvas, QgsWkbTypes.PointGeometry)
+            self.rubberband.setColor(QColor(255, 140, 0))
+            self.rubberband.setIconSize(12)
+
+    def canvasMoveEvent(self, e):
+        if self.start_point is None or not self.points:
+            return
+        current = self.toMapCoordinates(e.pos())
+        dx = current.x() - self.start_point.x()
+        dy = current.y() - self.start_point.y()
+        self.rubberband.reset(QgsWkbTypes.PointGeometry)
+        for p in self.points:
+            self.rubberband.addPoint(QgsPointXY(p.x() + dx, p.y() + dy), True)
+
+    def canvasReleaseEvent(self, e):
+        if self.start_point is None:
+            return
+        current = self.toMapCoordinates(e.pos())
+        dx = current.x() - self.start_point.x()
+        dy = current.y() - self.start_point.y()
+        if self.rubberband:
+            self.rubberband.reset(QgsWkbTypes.PointGeometry)
+        self.start_point = None
+        if abs(dx) > 1e-9 or abs(dy) > 1e-9:
+            self.move_complete.emit(dx, dy)
