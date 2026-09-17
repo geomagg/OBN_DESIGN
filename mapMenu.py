@@ -3,7 +3,7 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              qApp, QApplication, QLabel, QPushButton,QLCDNumber, QSlider, 
                              QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
                              QMessageBox, QColorDialog, QStatusBar, QInputDialog,
-                             QDockWidget, QWidget, QProgressDialog, QDialog)
+                             QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy)
 from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
 from PyQt5.QtCore import Qt, QDateTime
 from PyQt5.QtPrintSupport import QPrinter
@@ -65,7 +65,20 @@ azimute (graus) entre eles.</li>
 <i>nodes</i> e <i>shots</i> caem dentro dele.</li>
 <li><b>Info tool</b> -- clique numa feicao pra ver seus atributos
 (linha/estacao, X/Y).</li>
+<li><b>Calculate Nodes</b> / <b>Calculate Shots</b> / <b>Shooting
+Diagram</b> / <b>Fold Map</b> / <b>Survey Report</b> -- no canto direito
+da barra, sao atalhos de um clique pros mesmos <i>Design > Generate
+Nodes</i>, <i>Design > Generate Shots</i>, <i>Design > Shooting
+Diagram</i>, <i>Computations > Fold Map</i> e <i>Computations > Survey
+Report (PDF)</i> (usam os parametros ja configurados em <i>Nodes Grid
+(Design)</i> / <i>Shots Grid (Design)</i> / <i>Survey Report
+(Parameters)</i>, sem abrir dialogo nenhum -- exceto o Shooting Diagram,
+que continua pedindo os parametros do diagrama a cada vez, ja que nao sao
+persistidos).</li>
 </ul>
+<p>As coordenadas X/Y do cursor no mapa aparecem continuamente na
+<b>barra de status</b> (embaixo da janela), arredondadas pra uma casa
+decimal.</p>
 
 <h3>Menu Layers</h3>
 <p>Carregar camadas manualmente, por shapefile (<i>Shape_files</i>) ou por
@@ -91,49 +104,98 @@ borda perto de um poligono irregular podem distorcer a medida). Cancelar
 qualquer um dos campos individualmente volta a medir/estimar so aquele
 valor a partir da geometria; respondendo <i>Nao</i> à pergunta inicial,
 tudo e medido/estimado automaticamente, como antes. Camadas geradas pelo
-<b>Design > Gerar Nodes/Shots</b> ja guardam azimute e espacamento
+<b>Design > Generate Nodes/Shots</b> ja guardam azimute e espacamento
 usados automaticamente, sem perguntar de novo.</p>
 
 <h3>Menu View</h3>
-<p>Checkboxes pra mostrar/esconder cada camada carregada (nodes, shots,
-sail, grid, poligonos, raster de batimetria, fold map, azimuth map).</p>
+<p>Checkboxes pra mostrar/esconder cada camada carregada: nodes, shots,
+sail, grid, Node Polygon (pol2), Shot Polygon (polshot), <b>Halo (poligono
+expandido)</b>, raster de batimetria, fold map e azimuth map -- alem do
+checkbox <i>Statusbar</i>. <b>O estado de todos esses checkboxes fica
+gravado no arquivo de parametros</b> (veja "Arquivo de parametros" mais
+abaixo) e e restaurado automaticamente na proxima vez que o programa
+abrir -- nao precisa reconfigurar toda vez quais camadas ficam visiveis.</p>
 
 <h3>Menu Layer Preferences</h3>
-<p>Cor e tamanho de nodes/shots/sail; cor e espessura de linha dos poligonos;
-transparencia e legenda de cores do fold map e do azimuth map.</p>
+<p>Cor e tamanho de nodes/shots/sail; cor e espessura de linha dos
+poligonos de Node (pol2), Shot (polshot) e <b>Halo</b>; transparencia e
+visibilidade da legenda de cores do fold map e do azimuth map. <b>Todos
+esses ajustes tambem sao gravados no arquivo de parametros</b> e
+recarregados automaticamente na proxima abertura do programa.</p>
 
 <h3>Menu Preferences</h3>
 <ul>
 <li><b>Background color</b> -- cor de fundo do canvas.</li>
-<li><b>Diretorio de dados</b> -- pasta padrao aberta pelos dialogos de
-"Open file" do menu Layers. Configure aqui a pasta onde estao seus arquivos
-de nodes/shots/etc, pra nao precisar navegar toda vez.</li>
+<li><b>Data directory (input)</b> -- pasta padrao aberta pelos
+dialogos de "Open file" do menu Layers. Configure aqui a pasta onde estao
+seus arquivos de nodes/shots/etc, pra nao precisar navegar toda vez.</li>
+<li><b>Output directory (calculated files)</b> -- pasta onde vao os arquivos
+gerados pelo programa: os grids de <i>Design > Generate Nodes/Shots</i>
+(incluindo o sail.txt automatico), o cache <i>CMP File</i> e o PDF do
+<i>Survey Report</i>. Pode ser igual ou diferente da pasta de entrada.</li>
 </ul>
 
 <h3>Menu Design</h3>
+<p><b>Generate Nodes</b> e <b>Generate Shots</b> sao acoes de <b>um clique</b>:
+nao abrem mais dialogos perguntando parametro por parametro a cada
+execucao. Todos os parametros de cada um ficam fixados nos submenus
+<i>Nodes Grid (Design)</i> / <i>Shots Grid (Design)</i>, logo abaixo de
+cada acao no proprio menu Design -- ajuste-os uma vez (cada item abre uma
+caixa pequena, ou funciona como um checkbox) e eles ficam valendo, ja
+gravados automaticamente no arquivo de parametros, para todas as proximas
+vezes que voce clicar em Generate Nodes/Generate Shots.</p>
 <ul>
-<li><b>Gerar Nodes (grid no Poligono)</b> -- cria um grid regular de nodes
-dentro do poligono <i>pol2</i> (Node Polygon), a partir do espacamento entre
-nodes na linha (X, padrao 50 m), espacamento entre linhas (Y, padrao 50 m),
-e a direcao das linhas (azimute, 0 = Norte). Opcao de <i>incluir na
-borda</i> e de <i>alternar (escalonar) entre linhas</i> (linhas pares
-deslocadas em dx/2, padrao "tijolo"). Pede onde salvar (sugestao:
-<i>nodes_design.txt</i>) e ja carrega a camada.</li>
-<li><b>Gerar Shots (grid no Poligono)</b> -- mesma logica, dentro do
-poligono <i>polshot</i> (Shot Polygon), gerando a camada de shots (mesmos
-defaults de 50 m). Em vez do escalonamento simples, pergunta o
-<i>numero de fontes do navio</i> (1 a 6) pra simular o padrao de disparo
-flip-flop/flip-flap-flop: cada fonte dispara em rodizio a um intervalo
-fixo -- o "pop" (intervalo real entre disparos de uma mesma fonte) =
-intervalo de tiro / numero de fontes -- deslocando cada linha ao longo do
-rumo por `(indice da linha mod numero de fontes) x pop`. Com 1 fonte nao
-ha escalonamento. Tambem pede onde salvar o shots.txt.
+<li><b>Generate Nodes (grid in Polygon)</b> -- cria um grid regular de nodes
+dentro do poligono <i>pol2</i> (Node Polygon), usando os parametros
+configurados em <i>Nodes Grid (Design)</i>, e salva direto no arquivo de
+saida configurado (sem pedir confirmacao), ja carregando a camada.
+<p><b>Nodes Grid (Design)</b> (submenu):</p>
+  <ul>
+  <li><i>Line spacing X (dx)</i> -- espacamento entre nodes ao longo da
+  linha (padrao 50 m).</li>
+  <li><i>Line spacing Y (dy)</i> -- espacamento entre linhas (padrao
+  50 m).</li>
+  <li><i>Line direction (azimuth)</i> -- 0 = Norte, sentido horario.</li>
+  <li><i>Starting line number (L)</i> e <i>Starting node number
+  (S)</i> -- numeracao inicial dos pontos gerados.</li>
+  <li><i>Stagger nodes between lines</i> (checkbox) -- linhas
+  pares deslocadas em dx/2, padrao "tijolo".</li>
+  <li><i>Include polygon boundary</i> (checkbox) -- inclui pontos exatamente
+  na borda do poligono.</li>
+  <li><i>Output filename</i> -- nome do arquivo gerado dentro da
+  pasta de saida (padrao <i>nodes_design.txt</i>).</li>
+  </ul>
+</li>
+<li><b>Generate Shots (grid in Polygon)</b> -- mesma logica, dentro do
+poligono <i>polshot</i> (Shot Polygon) ou do <b>Halo</b> (veja abaixo),
+usando os parametros configurados em <i>Shots Grid (Design)</i>, e salva
+direto no arquivo de saida configurado, ja carregando a camada.
+<p><b>Shots Grid (Design)</b> (submenu):</p>
+  <ul>
+  <li><i>Shot spacing (dx)</i>, <i>Line spacing
+  (dy)</i>, <i>Line direction (azimuth)</i>, <i>Starting line number
+  (L)</i>, <i>Starting shot number (S)</i> -- mesmo sentido que em
+  Nodes.</li>
+  <li><i>Number of sources (flip-flop)</i> -- de 1 a 6, simula o padrao de
+  disparo flip-flop/flip-flap-flop: cada fonte dispara em rodizio a um
+  intervalo fixo -- o "pop" (intervalo real entre disparos de uma mesma
+  fonte) = intervalo de tiro / numero de fontes -- deslocando cada linha
+  ao longo do rumo por `(indice da linha mod numero de fontes) x pop`.
+  Com 1 fonte nao ha escalonamento.</li>
+  <li><i>Include polygon boundary</i> (checkbox) -- mesmo sentido que em
+  Nodes.</li>
+  <li><i>Use expanded polygon (halo)</i> (checkbox) -- quando marcado,
+  o grid de shots e gerado dentro do poligono <b>Halo</b> (veja
+  "Computations > Nodes Halo" abaixo) em vez do <i>polshot</i> original;
+  util pra cobrir a area de fold completo alem da borda dos nodes.</li>
+  <li><i>Output filename</i> -- nome do arquivo gerado dentro da
+  pasta de saida (padrao <i>shots_design.txt</i>).</li>
+  </ul>
 <p><b>Alem disso, ao gerar Shots, as Sail Lines (linhas de navegacao) sao
 calculadas e salvas automaticamente</b> -- nao existe um item de menu
 separado pra isso, e nenhuma pergunta extra e feita. A logica: uma sail
 line nao e independente das linhas de tiro, ela e definida por elas.
-Reaproveitando os mesmos parametros que voce acabou de informar pro
-Shots:
+Reaproveitando os mesmos parametros configurados pra Shots:
   <ul>
   <li><b>espacamento entre sail lines</b> = numero de fontes x espacamento
   entre linhas de tiro (ex.: 2 fontes com linhas de tiro a cada 50 m ->
@@ -146,15 +208,43 @@ Shots:
   </ul>
 A numeracao das sail lines (L/S) e independente da numeracao das linhas
 de tiro -- sempre comeca em 1. O resultado e salvo <b>sem pedir
-confirmacao</b>, sempre como <i>sail.txt</i> na pasta de dados
+confirmacao</b>, sempre como <i>sail.txt</i> na pasta de saida
 (sobrescrevendo a versao anterior), e ja carregado como a camada
 <i>sail</i>.</p></li>
+<li><b>Shooting Diagram</b> -- diagrama parametrico e rapido do padrao de
+disparo (linhas de fonte, linha de navegacao/vessel e os pops), desenhado
+so a partir de valores digitados na hora (numero de fontes, espacamento
+de tiro, espacamento entre linhas, numero de passadas do navio a mostrar,
+extensao ao longo da linha, velocidade do navio) -- <b>nao le as camadas
+reais</b> de nodes/shots/sail, entao fica instantaneo independente do
+tamanho do levantamento real. Mostra tambem SI (shot interval), PI (pop
+interval), separacao lateral entre fontes, intervalo entre sail lines e o
+Blending (tempo entre disparos consecutivos, calculado a partir da
+velocidade do navio). Requer a biblioteca <i>matplotlib</i> instalada no
+Python do QGIS.</li>
 </ul>
-<p>Nodes e Shots tem em comum ainda: <i>Numero da primeira linha/estacao</i>
-(numeracao inicial L/S dos pontos gerados).</p>
+
+<h3>Arquivo de parametros</h3>
+<p>Todas as preferencias acima -- diretorios de entrada/saida, os
+parametros e nomes de arquivo de saida de <i>Nodes Grid (Design)</i> e
+<i>Shots Grid (Design)</i>, os parametros de <b>Survey Report
+(Parameters)</b> (velocidade do navio, tempo de mudanca de linha, offset
+maximo do levantamento, tempo de registro, amostragem e nome do arquivo
+de saida), todos os itens
+de <b>Layer Preferences</b> e todos os checkboxes do <b>menu View</b>
+(incluindo Statusbar) -- ficam gravados automaticamente, a cada alteracao,
+num arquivo
+<code>obn_design_params.json</code> guardado na mesma pasta do programa
+(<i>mapMenu.py</i>). Voce nao precisa mexer nesse arquivo diretamente: ele
+e lido sozinho quando o programa abre e reescrito sozinho sempre que voce
+muda algo pelos menus. Se preferir, pode editar o arquivo a mao (e um JSON
+simples, com um valor por linha) com o programa fechado -- por exemplo pra
+copiar as mesmas preferencias pra outra instalacao; se o arquivo estiver
+ausente ou corrompido, o programa simplesmente usa os valores padrao,
+sem travar.</p>
 
 <h3>Menu Help</h3>
-<p>Este manual (<b>Manual / Ajuda</b>) e a caixa <b>Sobre</b> (versao do app
+<p>Este manual (<b>Manual / Help</b>) e a caixa <b>About</b> (versao do app
 e projeto associado).</p>
 
 <h3>Menu Computations</h3>
@@ -163,10 +253,10 @@ e projeto associado).</p>
 offset escolhida (minimo e maximo).</li>
 <li><b>Azimuth Map</b> -- azimute medio (circular) por bin, na mesma logica
 de bins do Fold Map.</li>
-<li><b>Fold Rose (Azimute)</b> -- diagrama polar offset x azimute: angulo =
+<li><b>Fold Rose (Azimuth)</b> -- diagrama polar offset x azimute: angulo =
 azimute (0 = Norte, sentido horario), raio = offset (aneis), cor = fold.
 Requer a biblioteca <i>matplotlib</i> instalada no Python do QGIS.</li>
-<li><b>Arquivo CMP</b> -- cache em disco (formato binario .cmp, compacto e
+<li><b>CMP File</b> -- cache em disco (formato binario .cmp, compacto e
 rapido de ler/escrever) dos pares fonte-receptor (midpoint, offset,
 azimute). Gerado e atualizado automaticamente na primeira vez que voce
 calcula Fold/Azimuth/Rose; calculos seguintes com offset menor ou igual ao
@@ -178,12 +268,65 @@ reabrindo o programa) e e invalidado sozinho se voce recarregar
 nodes/shots com dados diferentes. Normalmente voce nao precisa mexer
 neste submenu -- ele existe pra quem quiser gerar/salvar/carregar o cache
 manualmente.</li>
-<li><b>Survey Report (PDF)</b> -- gera um relatorio resumindo as camadas
-<i>nodes</i>, <i>shots</i> e <i>sail</i> que estiverem carregadas no
-momento (cada secao e pulada, com um aviso, se a camada correspondente
-nao estiver carregada). Abre numa <b>janela</b> assim que e calculado,
-alem de ser salvo em <b>PDF</b> (a janela aparece mesmo que voce cancele
-a caixa de salvar o PDF).
+<li><b>Nodes Halo (Expand Polygon)</b> -- expande (buffer pra fora) o
+poligono <i>pol2</i> (Node Polygon) por uma distancia fixa que voce
+informa (em metros), de modo que todo ponto da nova borda fique exatamente
+aquela distancia do poligono original. Salva o resultado como uma nova
+camada de poligono <b>halo</b> (com seu proprio checkbox no menu View e
+submenu de cor/espessura em Layer Preferences), util como area de
+cobertura extra pra gerar shots alem da borda dos nodes -- veja o checkbox
+<i>Use expanded polygon (halo)</i> em <i>Design > Shots Grid
+(Design)</i>.</li>
+<li><b>Survey Report (PDF)</b> -- gera um relatorio (com o logo do GISIS
+no topo) resumindo as camadas <i>nodes</i>, <i>shots</i> e <i>sail</i> que
+estiverem carregadas no momento (cada secao e pulada, com um aviso, se a
+camada correspondente nao estiver carregada). E uma acao de <b>um
+clique</b> -- os parametros usados (velocidade do navio, tempo de mudanca
+de linha, offset maximo do levantamento, tempo de registro e amostragem)
+vem direto do submenu <b>Survey Report (Parameters)</b>, logo abaixo, sem
+nenhum dialogo perguntado na hora de gerar -- inclusive o PDF e salvo
+direto no arquivo configurado, sem pedir onde salvar. Abre numa
+<b>janela</b> assim que e calculado, alem de ser salvo em <b>PDF</b> (a
+janela aparece mesmo que o PDF nao seja salvo por algum erro).
+<p><b>Survey Report (Parameters)</b> (submenu):</p>
+  <ul>
+  <li><i>Vessel speed (knots)</i> -- usada no calculo de tempo das
+  sail lines e no tempo de contaminacao dos shots.</li>
+  <li><i>Line-change time (min)</i> -- tempo medio de virada
+  entre sail lines, usado no tempo total estimado.</li>
+  <li><i>Survey maximum offset (m)</i>, <i>Record length
+  (s)</i> e <i>Sample rate (ms)</i> -- parametros de projeto do
+  levantamento, mostrados na nova secao <b>Survey Design</b> no topo do
+  relatorio (nao entram em nenhum calculo de fold/azimute -- sao so
+  informativos no relatorio; pra calcular Fold Map/Azimuth Map/Fold Rose
+  com um offset especifico, use os campos proprios desses itens).</li>
+  <li><i>Output filename (PDF)</i> -- nome do arquivo salvo em
+  output_dir ao gerar o relatorio (padrao <i>survey_report.pdf</i>).</li>
+  </ul>
+<p>A secao <b>Survey Design</b> tambem mostra o <b>Blending time</b> ("pop"
+-- intervalo de tiro dividido pelo numero de fontes, configurado em
+<i>Shots Grid (Design)</i> -- dividido pela velocidade do navio). E um
+valor de projeto, calculado a partir dos parametros configurados (nao
+depende de ter uma camada de shots carregada); a secao Sources (Shots)
+mais abaixo mostra o equivalente "Contamination time" medido na camada
+de shots real, quando ela estiver carregada.</p>
+<p>Logo apos a secao <b>Sources (Shots)</b>, uma nova secao <b>Fold</b>
+lista o fold nominal estimado em faixas de offset de 1000 em 1000 m
+(0-1000, 0-2000, ... ate 0-<i>offset maximo do levantamento</i>
+configurado em Survey Report (Parameters) -- a ultima linha da tabela
+sempre bate exatamente com esse valor, mesmo que nao seja multiplo de
+1000). Formula: <b>Fold = PI &times; Foldx &times; Foldy</b>, onde
+<b>Foldx = offset / (2 &times; espacamento X dos nodes)</b> e <b>Foldy =
+offset / (2 &times; espacamento Y dos nodes)</b> -- o espacamento X/Y
+usado e o mesmo da secao Nodes (informado ou medido). So calculado se a
+camada
+<i>nodes</i> estiver carregada e o espacamento X/Y for conhecido.</p>
+<p>A secao <b>Sail Lines</b> tambem lista, numa tabela, o <b>comprimento
+de cada linha individual (Km)</b> -- e ha uma secao separada <b>OBN
+Lines</b> (apos Sail Lines) com a mesma tabela pras linhas de nodes/OBN,
+usando a camada <i>nodes</i>. Em ambas, o <b>numero da linha</b> mostrado
+e apenas a posicao sequencial (1, 2, 3...) na ordem geometrica de
+clusterizacao (ver abaixo) -- nao o atributo "l" do arquivo.</p>
 <p>O <b>numero de linhas</b> (nodes/shots/sail) NAO e contado pelo
 atributo "l" do arquivo -- e determinado <b>geometricamente</b>,
 agrupando os pontos pela posicao deles na direcao perpendicular ao
@@ -214,24 +357,32 @@ pontos, espacamento X/Y, numero de linhas, km total e comprimento medio
 tempo total navegando as sail lines, o numero de mudancas de linha, o
 tempo total de mudanca de linha/virada (numero de mudancas x tempo medio
 por mudanca) e o tempo total estimado (soma dos dois) -- todos os tempos
-em horas, com os dias equivalentes entre parenteses (1 dia = 24 h). Pede
-a velocidade do navio (nos) e o tempo medio de mudanca de linha (minutos)
-antes de calcular, e depois onde salvar o PDF.</li>
+em horas, com os dias equivalentes entre parenteses (1 dia = 24 h).</li>
 </ul>
 
 <h3>Dica de fluxo de trabalho</h3>
 <ol>
-<li>Configure o <b>Diretorio de dados</b> (Preferences) apontando pra pasta
-dos seus arquivos.</li>
+<li>Configure o <b>Data directory (input)</b> e o <b>Output
+directory (calculated files)</b> (Preferences) apontando pras pastas certas.</li>
 <li>Carregue Nodes, Shots e Sail (ou Grid, se precisar) pelo menu Layers --
-ou use <b>Design > Gerar Nodes/Shots</b> pra criar um grid novo dentro do
-poligono (Gerar Shots ja gera as Sail Lines junto, automaticamente).</li>
-<li>Ajuste cores/tamanhos em Layer Preferences, se quiser.</li>
+ou ajuste os parametros em <b>Design > Nodes Grid (Design)</b> / <b>Shots
+Grid (Design)</b> uma vez e clique em <b>Generate Nodes</b> / <b>Generate
+Shots</b> pra criar um grid novo dentro do poligono, sem nenhum dialogo
+extra (Generate Shots ja gera as Sail Lines junto, automaticamente). Se
+quiser cobrir alem da borda dos nodes, calcule antes o <b>Nodes Halo</b>
+(Computations) e marque <i>Use expanded polygon (halo)</i> em Shots
+Grid (Design).</li>
+<li>Ajuste cores/tamanhos em Layer Preferences e visibilidade das camadas
+em View, se quiser -- essas escolhas ficam salvas pra proxima vez.</li>
+<li>Confira o padrao de disparo com o <b>Shooting Diagram</b> (Design),
+se quiser visualizar rapido antes de gerar os dados reais.</li>
 <li>Calcule Fold Map, Azimuth Map ou Fold Rose em Computations -- o cache
 
 CMP cuida de deixar os calculos seguintes rapidos.</li>
-<li>Gere o <b>Survey Report (PDF)</b> em Computations pra um resumo final
-(area, contagens, espacamento, km e tempo estimado das sail lines).</li>
+<li>Ajuste, se precisar, a <b>Survey Report (Parameters)</b> em
+Computations (velocidade do navio, tempo de mudanca de linha, offset
+maximo, tempo de registro, amostragem) e gere o <b>Survey Report
+(PDF)</b> pra um resumo final -- tambem um clique so, sem dialogos.</li>
 </ol>
 """
 
@@ -283,7 +434,7 @@ class MainWindow(QMainWindow):
         # asked on every run.
         # nodesDesign*/shotsDesign*: the dx/dy/azimuth/start_line/
         # start_station/stagger (nodes) or n_sources/use_halo (shots)
-        # parameters used by Design > Gerar Nodes/Gerar Shots --
+        # parameters used by Design > Generate Nodes/Generate Shots --
         # previously asked every run via a series of dialogs; now
         # persisted defaults, used directly with no dialogs at all
         # (change them via Design > Nodes Grid (Design) / Shots Grid
@@ -312,6 +463,19 @@ class MainWindow(QMainWindow):
         self.shotsDesignNSources = 2
         self.shotsDesignUseHalo = False
         self.shotsOutputFilename = "shots_design.txt"
+
+        # Survey Report parameters -- vessel speed and line-change time
+        # (previously asked every single run via dialogs when generating
+        # the report), plus max offset/record length/sample rate (design
+        # specs shown in the report, not asked anywhere before). All
+        # persisted defaults now, changeable via Computations > Survey
+        # Report (Parameters), no dialogs asked when generating the report.
+        self.surveyVesselSpeed = 4.5        # nos
+        self.surveyTurnTime = 60.0          # minutos, mudanca de linha
+        self.surveyMaxOffset = 6000.0       # m, offset maximo do levantamento
+        self.surveyRecordLength = 6.0       # s, tempo de registro
+        self.surveySampleRate = 2.0         # ms, intervalo de amostragem
+        self.surveyReportFilename = "survey_report.pdf"
 
         # default layer styling (color/size/transparency/legend
         # visibility), can be changed via Layer Preferences menu -- also
@@ -706,12 +870,12 @@ class MainWindow(QMainWindow):
         polNodesTypeMenu = QMenu('Nodes Polygon Layer', self)
 
         # Nodes: color + size
-        actPreferencesNodesColor = QAction('Cor', self)
+        actPreferencesNodesColor = QAction('Color', self)
         actPreferencesNodesColor.setStatusTip('Nodes color')
         nodesTypeMenu.addAction(actPreferencesNodesColor)
         actPreferencesNodesColor.triggered.connect(self.setNodesColor)
 
-        actPreferencesNodesSize = QAction('Tamanho', self)
+        actPreferencesNodesSize = QAction('Size', self)
         actPreferencesNodesSize.setStatusTip('Nodes size')
         nodesTypeMenu.addAction(actPreferencesNodesSize)
         actPreferencesNodesSize.triggered.connect(self.setNodesSize)
@@ -719,12 +883,12 @@ class MainWindow(QMainWindow):
         layerPreferencesMenu.addMenu(nodesTypeMenu)
 
         # Shots: color + size
-        actPreferencesShotsColor = QAction('Cor', self)
+        actPreferencesShotsColor = QAction('Color', self)
         actPreferencesShotsColor.setStatusTip('Shots color')
         shotsTypeMenu.addAction(actPreferencesShotsColor)
         actPreferencesShotsColor.triggered.connect(self.setShotsColor)
 
-        actPreferencesShotsSize = QAction('Tamanho', self)
+        actPreferencesShotsSize = QAction('Size', self)
         actPreferencesShotsSize.setStatusTip('Shots size')
         shotsTypeMenu.addAction(actPreferencesShotsSize)
         actPreferencesShotsSize.triggered.connect(self.setShotsSize)
@@ -732,12 +896,12 @@ class MainWindow(QMainWindow):
         layerPreferencesMenu.addMenu(shotsTypeMenu)
 
         # Sail line: color + size
-        actPreferencesSailColor = QAction('Cor', self)
+        actPreferencesSailColor = QAction('Color', self)
         actPreferencesSailColor.setStatusTip('Sail line color')
         sailTypeMenu.addAction(actPreferencesSailColor)
         actPreferencesSailColor.triggered.connect(self.setSailColor)
 
-        actPreferencesSailSize = QAction('Tamanho', self)
+        actPreferencesSailSize = QAction('Size', self)
         actPreferencesSailSize.setStatusTip('Sail line size')
         sailTypeMenu.addAction(actPreferencesSailSize)
         actPreferencesSailSize.triggered.connect(self.setSailSize)
@@ -745,12 +909,12 @@ class MainWindow(QMainWindow):
         layerPreferencesMenu.addMenu(sailTypeMenu)
 
         # Nodes polygon (pol2): color + line width
-        actPreferencesPolNodeColor = QAction('Cor', self)
+        actPreferencesPolNodeColor = QAction('Color', self)
         actPreferencesPolNodeColor.setStatusTip('Nodes polygon outline color')
         polNodesTypeMenu.addAction(actPreferencesPolNodeColor)
         actPreferencesPolNodeColor.triggered.connect(self.setPolNodeColor)
 
-        actPreferencesPolNodeWidth = QAction('Espessura da linha', self)
+        actPreferencesPolNodeWidth = QAction('Line width', self)
         actPreferencesPolNodeWidth.setStatusTip('Nodes polygon outline width')
         polNodesTypeMenu.addAction(actPreferencesPolNodeWidth)
         actPreferencesPolNodeWidth.triggered.connect(self.setPolNodeWidth)
@@ -760,12 +924,12 @@ class MainWindow(QMainWindow):
         # Shots polygon (polshot): color + line width
         polShotsTypeMenu = QMenu('Shots Polygon Layer', self)
 
-        actPreferencesPolShotColor = QAction('Cor', self)
+        actPreferencesPolShotColor = QAction('Color', self)
         actPreferencesPolShotColor.setStatusTip('Shots polygon outline color')
         polShotsTypeMenu.addAction(actPreferencesPolShotColor)
         actPreferencesPolShotColor.triggered.connect(self.setPolShotColor)
 
-        actPreferencesPolShotWidth = QAction('Espessura da linha', self)
+        actPreferencesPolShotWidth = QAction('Line width', self)
         actPreferencesPolShotWidth.setStatusTip('Shots polygon outline width')
         polShotsTypeMenu.addAction(actPreferencesPolShotWidth)
         actPreferencesPolShotWidth.triggered.connect(self.setPolShotWidth)
@@ -775,12 +939,12 @@ class MainWindow(QMainWindow):
         # Halo polygon (expanded nodes polygon): color + line width
         haloTypeMenu = QMenu('Halo Polygon Layer', self)
 
-        actPreferencesHaloColor = QAction('Cor', self)
+        actPreferencesHaloColor = QAction('Color', self)
         actPreferencesHaloColor.setStatusTip('Halo polygon outline color')
         haloTypeMenu.addAction(actPreferencesHaloColor)
         actPreferencesHaloColor.triggered.connect(self.setHaloColor)
 
-        actPreferencesHaloWidth = QAction('Espessura da linha', self)
+        actPreferencesHaloWidth = QAction('Line width', self)
         actPreferencesHaloWidth.setStatusTip('Halo polygon outline width')
         haloTypeMenu.addAction(actPreferencesHaloWidth)
         actPreferencesHaloWidth.triggered.connect(self.setHaloWidth)
@@ -790,12 +954,12 @@ class MainWindow(QMainWindow):
         # Fold map: transparency + color scale legend
         foldTypeMenu = QMenu('Fold Map Layer', self)
 
-        actFoldTransparency = QAction('Transparência', self)
+        actFoldTransparency = QAction('Transparency', self)
         actFoldTransparency.setStatusTip('Fold map transparency')
         foldTypeMenu.addAction(actFoldTransparency)
         actFoldTransparency.triggered.connect(self.setFoldTransparency)
 
-        self.actShowFoldLegend = QAction('Mostrar escala de cores', self, checkable=True)
+        self.actShowFoldLegend = QAction('Show color legend', self, checkable=True)
         self.actShowFoldLegend.setStatusTip('Show/hide fold map color legend')
         self.actShowFoldLegend.setChecked(self.foldLegendVisible)
         foldTypeMenu.addAction(self.actShowFoldLegend)
@@ -807,12 +971,12 @@ class MainWindow(QMainWindow):
         # Azimuth map: transparency + color scale legend
         azimuthTypeMenu = QMenu('Azimuth Map Layer', self)
 
-        actAzimuthTransparency = QAction('Transparência', self)
+        actAzimuthTransparency = QAction('Transparency', self)
         actAzimuthTransparency.setStatusTip('Azimuth map transparency')
         azimuthTypeMenu.addAction(actAzimuthTransparency)
         actAzimuthTransparency.triggered.connect(self.setAzimuthTransparency)
 
-        self.actShowAzimuthLegend = QAction('Mostrar escala de cores', self, checkable=True)
+        self.actShowAzimuthLegend = QAction('Show color legend', self, checkable=True)
         self.actShowAzimuthLegend.setStatusTip('Show/hide azimuth map color legend')
         self.actShowAzimuthLegend.setChecked(self.azimuthLegendVisible)
         azimuthTypeMenu.addAction(self.actShowAzimuthLegend)
@@ -829,21 +993,21 @@ class MainWindow(QMainWindow):
         preferencesMenu.addAction(colorAct)
         colorAct.triggered.connect(self.colorDialog)
 
-        dataDirAct = QAction('Diretorio de dados (entrada)', self)
-        dataDirAct.setStatusTip('Pasta padrao aberta pelos dialogos de "Open file" (Layers) e usada '
-            'para carregar pol2/polshot automaticamente ao abrir o programa')
+        dataDirAct = QAction('Data directory (input)', self)
+        dataDirAct.setStatusTip('Default folder opened by the "Open file" dialogs (Layers), and used '
+            'to auto-load pol2/polshot when the program starts')
         preferencesMenu.addAction(dataDirAct)
         dataDirAct.triggered.connect(self.setInputDir)
 
-        outputDirAct = QAction('Diretorio dos calculados (saida)', self)
-        outputDirAct.setStatusTip('Pasta padrao onde sao salvos os arquivos gerados (grids, sail, '
-            'CMP, relatorio)')
+        outputDirAct = QAction('Output directory (calculated files)', self)
+        outputDirAct.setStatusTip('Default folder where generated files are saved (grids, sail, '
+            'CMP, report)')
         preferencesMenu.addAction(outputDirAct)
         outputDirAct.triggered.connect(self.setOutputDir)
 
         # Nodes/Shots Grid (Design) parameters (dx/dy/azimuth/start line-
         # station/staggered/etc, output filenames) live under the Design
-        # menu itself, next to Gerar Nodes/Gerar Shots -- see below.
+        # menu itself, next to Generate Nodes/Generate Shots -- see below.
 
         # Computations
         computationsMenu = menubar.addMenu('&Computations')
@@ -859,24 +1023,24 @@ class MainWindow(QMainWindow):
         computationsMenu.addAction(azimuthAct)
         azimuthAct.triggered.connect(self.computeAzimuthMap)
 
-        foldRoseAct = QAction(QIcon(":/icons/polygon.png"), 'Fold Rose (Azimute)', self)
+        foldRoseAct = QAction(QIcon(":/icons/polygon.png"), 'Fold Rose (Azimuth)', self)
         foldRoseAct.setStatusTip('Compute fold distribution by azimuth sector (polar diagram)')
         computationsMenu.addAction(foldRoseAct)
         foldRoseAct.triggered.connect(self.computeFoldRose)
 
-        cmpMenu = QMenu('Arquivo CMP', self)
+        cmpMenu = QMenu('CMP File', self)
 
-        buildCmpAct = QAction('Gerar arquivo CMP', self)
+        buildCmpAct = QAction('Build CMP File', self)
         buildCmpAct.setStatusTip('Compute and cache all node-shot pairs (midpoint, offset, azimuth) up to a max offset')
         cmpMenu.addAction(buildCmpAct)
         buildCmpAct.triggered.connect(self.buildCMPTable)
 
-        saveCmpAct = QAction('Salvar arquivo CMP', self)
+        saveCmpAct = QAction('Save CMP File', self)
         saveCmpAct.setStatusTip('Save the cached CMP table to a CSV file')
         cmpMenu.addAction(saveCmpAct)
         saveCmpAct.triggered.connect(self.saveCMPTable)
 
-        loadCmpAct = QAction('Carregar arquivo CMP', self)
+        loadCmpAct = QAction('Load CMP File', self)
         loadCmpAct.setStatusTip('Load a previously saved CMP table from a CSV file')
         cmpMenu.addAction(loadCmpAct)
         loadCmpAct.triggered.connect(self.loadCMPTable)
@@ -885,9 +1049,49 @@ class MainWindow(QMainWindow):
 
         surveyReportAct = QAction(QIcon(":/icons/info.png"), 'Survey Report (PDF)', self)
         surveyReportAct.setStatusTip('Generate a PDF report summarizing nodes, shots and sail lines '
-            '(area, count, spacing, line count/length, and acquisition time)')
+            '(area, count, spacing, line count/length, and acquisition time) -- uses the settings '
+            'from Survey Report (Parameters) below, no dialogs asked')
         computationsMenu.addAction(surveyReportAct)
         surveyReportAct.triggered.connect(self.generateSurveyReport)
+
+        # Survey Report (Parameters) -- vessel speed/turn time (used in
+        # the time calculations) and max offset/record length/sample
+        # rate (design specs shown in the report); previously the first
+        # two were asked every run via dialogs, now persisted defaults
+        # used directly with no dialogs at all (see generateSurveyReport)
+        surveyParamsMenu = QMenu('Survey Report (Parameters)', self)
+
+        actSurveyVesselSpeed = QAction('Vessel speed (knots)', self)
+        actSurveyVesselSpeed.setStatusTip('Vessel speed, used to compute sail line timing')
+        surveyParamsMenu.addAction(actSurveyVesselSpeed)
+        actSurveyVesselSpeed.triggered.connect(self.setSurveyVesselSpeed)
+
+        actSurveyTurnTime = QAction('Line-change time (min)', self)
+        actSurveyTurnTime.setStatusTip('Average line-change / turn time between sail lines')
+        surveyParamsMenu.addAction(actSurveyTurnTime)
+        actSurveyTurnTime.triggered.connect(self.setSurveyTurnTime)
+
+        actSurveyMaxOffset = QAction('Survey maximum offset (m)', self)
+        actSurveyMaxOffset.setStatusTip('Planned/target maximum offset of the survey (informational in the report)')
+        surveyParamsMenu.addAction(actSurveyMaxOffset)
+        actSurveyMaxOffset.triggered.connect(self.setSurveyMaxOffset)
+
+        actSurveyRecordLength = QAction('Record length (s)', self)
+        actSurveyRecordLength.setStatusTip('Recording time per shot (informational in the report)')
+        surveyParamsMenu.addAction(actSurveyRecordLength)
+        actSurveyRecordLength.triggered.connect(self.setSurveyRecordLength)
+
+        actSurveySampleRate = QAction('Sample rate (ms)', self)
+        actSurveySampleRate.setStatusTip('Sampling interval (informational in the report)')
+        surveyParamsMenu.addAction(actSurveySampleRate)
+        actSurveySampleRate.triggered.connect(self.setSurveySampleRate)
+
+        actSurveyReportFilename = QAction('Output filename (PDF)', self)
+        actSurveyReportFilename.setStatusTip('Name of the PDF file saved to output_dir when generating the Survey Report')
+        surveyParamsMenu.addAction(actSurveyReportFilename)
+        actSurveyReportFilename.triggered.connect(self.setSurveyReportFilename)
+
+        computationsMenu.addMenu(surveyParamsMenu)
 
         haloAct = QAction(QIcon(":/icons/polygon.png"), 'Nodes Halo (Expand Polygon)', self)
         haloAct.setStatusTip('Expand the pol2 (Node Polygon) boundary outward by a fixed '
@@ -899,7 +1103,7 @@ class MainWindow(QMainWindow):
         designMenu = menubar.addMenu('&Design')
         self.designMenu = designMenu
 
-        designNodesAct = QAction(QIcon(":/icons/polygon.png"), 'Gerar Nodes (grid no Poligono)', self)
+        designNodesAct = QAction(QIcon(":/icons/polygon.png"), 'Generate Nodes (grid in Polygon)', self)
         designNodesAct.setStatusTip('Generate a regular nodes grid inside the pol2 (Node Polygon) boundary '
             '-- uses the dx/dy/azimuth/start line-station/staggered/output filename settings from '
             'Nodes Grid (Design) below, no dialogs asked')
@@ -912,53 +1116,53 @@ class MainWindow(QMainWindow):
         # designNodesGrid)
         nodesDesignMenu = QMenu('Nodes Grid (Design)', self)
 
-        actNodesDesignDx = QAction('Espacamento X (dx)', self)
-        actNodesDesignDx.setStatusTip('Espacamento entre nodes na linha - eixo X (m)')
+        actNodesDesignDx = QAction('Line spacing X (dx)', self)
+        actNodesDesignDx.setStatusTip('Spacing between nodes along the line - X axis (m)')
         nodesDesignMenu.addAction(actNodesDesignDx)
         actNodesDesignDx.triggered.connect(self.setNodesDesignDx)
 
-        actNodesDesignDy = QAction('Espacamento Y (dy)', self)
-        actNodesDesignDy.setStatusTip('Espacamento entre linhas de nodes - eixo Y (m)')
+        actNodesDesignDy = QAction('Line spacing Y (dy)', self)
+        actNodesDesignDy.setStatusTip('Spacing between node lines - Y axis (m)')
         nodesDesignMenu.addAction(actNodesDesignDy)
         actNodesDesignDy.triggered.connect(self.setNodesDesignDy)
 
-        actNodesDesignAzimuth = QAction('Direcao da linha (azimute)', self)
-        actNodesDesignAzimuth.setStatusTip('Direcao das linhas de nodes (azimute, graus, 0 = Norte)')
+        actNodesDesignAzimuth = QAction('Line direction (azimuth)', self)
+        actNodesDesignAzimuth.setStatusTip('Direction of node lines (azimuth, degrees, 0 = North)')
         nodesDesignMenu.addAction(actNodesDesignAzimuth)
         actNodesDesignAzimuth.triggered.connect(self.setNodesDesignAzimuth)
 
-        actNodesDesignStartLine = QAction('Numero inicial de linha (L)', self)
-        actNodesDesignStartLine.setStatusTip('Numero da primeira linha (L) gerada')
+        actNodesDesignStartLine = QAction('Starting line number (L)', self)
+        actNodesDesignStartLine.setStatusTip('Number of the first line (L) generated')
         nodesDesignMenu.addAction(actNodesDesignStartLine)
         actNodesDesignStartLine.triggered.connect(self.setNodesDesignStartLine)
 
-        actNodesDesignStartStation = QAction('Numero inicial de node (S)', self)
-        actNodesDesignStartStation.setStatusTip('Numero da primeira estacao/node (S) gerado')
+        actNodesDesignStartStation = QAction('Starting node number (S)', self)
+        actNodesDesignStartStation.setStatusTip('Number of the first node/station (S) generated')
         nodesDesignMenu.addAction(actNodesDesignStartStation)
         actNodesDesignStartStation.triggered.connect(self.setNodesDesignStartStation)
 
-        self.actNodesDesignStagger = QAction('Alternar (staggered) nodes entre linhas', self, checkable=True)
-        self.actNodesDesignStagger.setStatusTip('Linhas pares deslocadas em metade do espacamento '
-            '(dx/2) -- padrao "tijolo"')
+        self.actNodesDesignStagger = QAction('Stagger nodes between lines', self, checkable=True)
+        self.actNodesDesignStagger.setStatusTip('Even lines shifted by half the spacing '
+            '(dx/2) -- "brick" pattern')
         self.actNodesDesignStagger.setChecked(self.nodesDesignStagger)
         nodesDesignMenu.addAction(self.actNodesDesignStagger)
         self.actNodesDesignStagger.triggered.connect(self.toggleNodesDesignStagger)
 
-        self.actNodesIncludeBoundary = QAction('Ate a linha do poligono', self, checkable=True)
-        self.actNodesIncludeBoundary.setStatusTip('Incluir os pontos que caem exatamente em cima da '
-            'linha do poligono (em vez de so os estritamente internos)')
+        self.actNodesIncludeBoundary = QAction('Include polygon boundary', self, checkable=True)
+        self.actNodesIncludeBoundary.setStatusTip('Include points that fall exactly on the '
+            'polygon boundary (instead of only strictly interior ones)')
         self.actNodesIncludeBoundary.setChecked(self.nodesIncludeBoundary)
         nodesDesignMenu.addAction(self.actNodesIncludeBoundary)
         self.actNodesIncludeBoundary.triggered.connect(self.toggleNodesIncludeBoundary)
 
-        actNodesOutputFilename = QAction('Nome do arquivo de saida', self)
-        actNodesOutputFilename.setStatusTip('Nome do arquivo salvo em output_dir ao gerar o grid de nodes')
+        actNodesOutputFilename = QAction('Output filename', self)
+        actNodesOutputFilename.setStatusTip('Name of the file saved to output_dir when generating the nodes grid')
         nodesDesignMenu.addAction(actNodesOutputFilename)
         actNodesOutputFilename.triggered.connect(self.setNodesOutputFilename)
 
         designMenu.addMenu(nodesDesignMenu)
 
-        designShotsAct = QAction(QIcon(":/icons/polygon.png"), 'Gerar Shots (grid no Poligono)', self)
+        designShotsAct = QAction(QIcon(":/icons/polygon.png"), 'Generate Shots (grid in Polygon)', self)
         designShotsAct.setStatusTip('Generate a regular shots grid (and the matching Sail Lines) -- uses '
             'the dx/dy/azimuth/start line-station/n sources/polygon/output filename settings from '
             'Shots Grid (Design) below, no dialogs asked')
@@ -970,53 +1174,53 @@ class MainWindow(QMainWindow):
         # to clip against (loaded polshot, or the expanded halo)
         shotsDesignMenu = QMenu('Shots Grid (Design)', self)
 
-        actShotsDesignDx = QAction('Espacamento de tiro (dx)', self)
-        actShotsDesignDx.setStatusTip('Intervalo entre tiros de uma mesma fonte, na linha (m)')
+        actShotsDesignDx = QAction('Shot spacing (dx)', self)
+        actShotsDesignDx.setStatusTip('Interval between shots of the same source, along the line (m)')
         shotsDesignMenu.addAction(actShotsDesignDx)
         actShotsDesignDx.triggered.connect(self.setShotsDesignDx)
 
-        actShotsDesignDy = QAction('Espacamento entre linhas (dy)', self)
-        actShotsDesignDy.setStatusTip('Espacamento entre linhas de tiro (m)')
+        actShotsDesignDy = QAction('Line spacing (dy)', self)
+        actShotsDesignDy.setStatusTip('Spacing between shot lines (m)')
         shotsDesignMenu.addAction(actShotsDesignDy)
         actShotsDesignDy.triggered.connect(self.setShotsDesignDy)
 
-        actShotsDesignAzimuth = QAction('Direcao da linha (azimute)', self)
-        actShotsDesignAzimuth.setStatusTip('Direcao das linhas de shots (azimute, graus, 0 = Norte)')
+        actShotsDesignAzimuth = QAction('Line direction (azimuth)', self)
+        actShotsDesignAzimuth.setStatusTip('Direction of shot lines (azimuth, degrees, 0 = North)')
         shotsDesignMenu.addAction(actShotsDesignAzimuth)
         actShotsDesignAzimuth.triggered.connect(self.setShotsDesignAzimuth)
 
-        actShotsDesignStartLine = QAction('Numero inicial de linha (L)', self)
-        actShotsDesignStartLine.setStatusTip('Numero da primeira linha (L) gerada')
+        actShotsDesignStartLine = QAction('Starting line number (L)', self)
+        actShotsDesignStartLine.setStatusTip('Number of the first line (L) generated')
         shotsDesignMenu.addAction(actShotsDesignStartLine)
         actShotsDesignStartLine.triggered.connect(self.setShotsDesignStartLine)
 
-        actShotsDesignStartStation = QAction('Numero inicial de shot (S)', self)
-        actShotsDesignStartStation.setStatusTip('Numero da primeira estacao/shot (S) gerado')
+        actShotsDesignStartStation = QAction('Starting shot number (S)', self)
+        actShotsDesignStartStation.setStatusTip('Number of the first shot/station (S) generated')
         shotsDesignMenu.addAction(actShotsDesignStartStation)
         actShotsDesignStartStation.triggered.connect(self.setShotsDesignStartStation)
 
-        actShotsDesignNSources = QAction('Numero de fontes (flip-flop)', self)
-        actShotsDesignNSources.setStatusTip('1 = sem flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop '
-            '-- ate 6')
+        actShotsDesignNSources = QAction('Number of sources (flip-flop)', self)
+        actShotsDesignNSources.setStatusTip('1 = no flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop '
+            '-- up to 6')
         shotsDesignMenu.addAction(actShotsDesignNSources)
         actShotsDesignNSources.triggered.connect(self.setShotsDesignNSources)
 
-        self.actShotsIncludeBoundary = QAction('Ate a linha do poligono', self, checkable=True)
-        self.actShotsIncludeBoundary.setStatusTip('Incluir os pontos que caem exatamente em cima da '
-            'linha do poligono (em vez de so os estritamente internos)')
+        self.actShotsIncludeBoundary = QAction('Include polygon boundary', self, checkable=True)
+        self.actShotsIncludeBoundary.setStatusTip('Include points that fall exactly on the '
+            'polygon boundary (instead of only strictly interior ones)')
         self.actShotsIncludeBoundary.setChecked(self.shotsIncludeBoundary)
         shotsDesignMenu.addAction(self.actShotsIncludeBoundary)
         self.actShotsIncludeBoundary.triggered.connect(self.toggleShotsIncludeBoundary)
 
-        self.actShotsDesignUseHalo = QAction('Usar poligono expandido (halo)', self, checkable=True)
-        self.actShotsDesignUseHalo.setStatusTip('Marcado: calcula em cima da camada "halo" (poligono '
-            'expandido). Desmarcado: usa o poligono de shots carregado (polshot)')
+        self.actShotsDesignUseHalo = QAction('Use expanded polygon (halo)', self, checkable=True)
+        self.actShotsDesignUseHalo.setStatusTip('Checked: computes on top of the "halo" (expanded '
+            'polygon) layer. Unchecked: uses the loaded shots polygon (polshot)')
         self.actShotsDesignUseHalo.setChecked(self.shotsDesignUseHalo)
         shotsDesignMenu.addAction(self.actShotsDesignUseHalo)
         self.actShotsDesignUseHalo.triggered.connect(self.toggleShotsDesignUseHalo)
 
-        actShotsOutputFilename = QAction('Nome do arquivo de saida', self)
-        actShotsOutputFilename.setStatusTip('Nome do arquivo salvo em output_dir ao gerar o grid de shots')
+        actShotsOutputFilename = QAction('Output filename', self)
+        actShotsOutputFilename.setStatusTip('Name of the file saved to output_dir when generating the shots grid')
         shotsDesignMenu.addAction(actShotsOutputFilename)
         actShotsOutputFilename.triggered.connect(self.setShotsOutputFilename)
 
@@ -1031,13 +1235,13 @@ class MainWindow(QMainWindow):
 
         # Help
         helpMenu = menubar.addMenu('&Help')
-        helpAct = QAction(QIcon(":/icons/info.png"), 'Manual / Ajuda', self)
-        helpAct.setStatusTip('Ver o manual de uso do programa')
+        helpAct = QAction(QIcon(":/icons/info.png"), 'Manual / Help', self)
+        helpAct.setStatusTip('View the program manual')
         helpMenu.addAction(helpAct)
         helpAct.triggered.connect(self.showHelp)
 
-        aboutAct = QAction(QIcon(":/icons/info.png"), 'Sobre', self)
-        aboutAct.setStatusTip('Sobre este programa')
+        aboutAct = QAction(QIcon(":/icons/info.png"), 'About', self)
+        aboutAct.setStatusTip('About this program')
         helpMenu.addAction(aboutAct)
         aboutAct.triggered.connect(self.showAbout)
 
@@ -1108,13 +1312,57 @@ class MainWindow(QMainWindow):
         self.tool_area_select = RectSelectTool(self.map_canvas)
         self.tool_area_select.area_selected.connect(self.countInArea)
 
-        # Exit 
+        # Right-aligned shortcuts: one-click Design > Generate Nodes/Shots/
+        # Shooting Diagram and Computations > Fold Map/Survey Report,
+        # pushed to the right edge of the toolbar with an expanding
+        # spacer so they stay visually separate from the navigation
+        # tools on the left. fold.png/report.png/diagram.png are loaded
+        # as plain files (like backgroundcolor.png elsewhere in this
+        # file), not through the compiled :/icons/ resource -- just drop
+        # them next to mapMenu.py for the icons to show up.
+        toolbarSpacer = QWidget()
+        toolbarSpacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.toolbar.addWidget(toolbarSpacer)
+
+        self.actionCalcNodes = QAction(QIcon(":/icons/nodes.png"), 'Calculate Nodes', self)
+        self.actionCalcNodes.setStatusTip('Generate the Nodes grid in the polygon (same as Design > Generate Nodes)')
+        self.toolbar.addAction(self.actionCalcNodes)
+        self.actionCalcNodes.triggered.connect(self.designNodesGrid)
+
+        self.actionCalcShots = QAction(QIcon(":/icons/shot.png"), 'Calculate Shots', self)
+        self.actionCalcShots.setStatusTip('Generate the Shots grid (and Sail Lines) in the polygon '
+            '(same as Design > Generate Shots)')
+        self.toolbar.addAction(self.actionCalcShots)
+        self.actionCalcShots.triggered.connect(self.designShotsGrid)
+
+        self.actionCalcDiagram = QAction(QIcon('diagram.png'), 'Shooting Diagram', self)
+        self.actionCalcDiagram.setStatusTip('Show the Shooting Diagram '
+            '(same as Design > Shooting Diagram)')
+        self.toolbar.addAction(self.actionCalcDiagram)
+        self.actionCalcDiagram.triggered.connect(self.showShootingDiagram)
+
+        self.actionCalcFold = QAction(QIcon('fold.png'), 'Fold Map', self)
+        self.actionCalcFold.setStatusTip('Compute the fold map from nodes and shots positions '
+            '(same as Computations > Fold Map)')
+        self.toolbar.addAction(self.actionCalcFold)
+        self.actionCalcFold.triggered.connect(self.computeFoldMap)
+
+        self.actionCalcSurveyReport = QAction(QIcon('report.png'), 'Survey Report', self)
+        self.actionCalcSurveyReport.setStatusTip('Generate the Survey Report PDF '
+            '(same as Computations > Survey Report (PDF))')
+        self.toolbar.addAction(self.actionCalcSurveyReport)
+        self.actionCalcSurveyReport.triggered.connect(self.generateSurveyReport)
+
+        # Exit -- a separator sets it visually apart from the Calculate
+        # Nodes/Shots/Shooting Diagram/Fold Map/Survey Report shortcuts,
+        # but it stays in the same toolbar (past the expanding spacer
+        # above), so it's still the very last, right-most button.
+        self.toolbar.addSeparator()
         exitAct1 = QAction(QIcon(":/icons/quit.png"), 'Exit', self)
         exitAct1.setShortcut('Ctrl+Q')
         exitAct1.triggered.connect(qApp.quit)
         exitAct1.setStatusTip('Quit')
         self.toolbar.addAction(exitAct1)
-        self.toolbar = self.addToolBar('Exit')
 
         # make tools checkable
 
@@ -1709,8 +1957,9 @@ class MainWindow(QMainWindow):
 
     def _loadParams(self):
         """ Load persisted settings (input_dir/output_dir, the nodes/
-        shots include-boundary defaults, and the Nodes Grid (Design)
-        defaults) from the JSON params file next to mapMenu.py, if it
+        shots include-boundary defaults, the Nodes/Shots Grid (Design)
+        defaults, and the Survey Report parameters) from the JSON params
+        file next to mapMenu.py, if it
         exists. Any missing/invalid key, or a folder that no longer
         exists on disk, is silently left at its default -- this is
         best-effort, never fatal: a missing or corrupt params file just
@@ -1796,6 +2045,33 @@ class MainWindow(QMainWindow):
         if name:
             self.shotsOutputFilename = name
 
+        # Survey Report: vessel speed/turn time (used in the time
+        # calculations) and max offset/record length/sample rate (design
+        # specs shown in the report)
+        val = self._paramNumber(params, 'survey_vessel_speed')
+        if val is not None and val > 0:
+            self.surveyVesselSpeed = val
+
+        val = self._paramNumber(params, 'survey_turn_time')
+        if val is not None and val >= 0:
+            self.surveyTurnTime = val
+
+        val = self._paramNumber(params, 'survey_max_offset')
+        if val is not None and val > 0:
+            self.surveyMaxOffset = val
+
+        val = self._paramNumber(params, 'survey_record_length')
+        if val is not None and val > 0:
+            self.surveyRecordLength = val
+
+        val = self._paramNumber(params, 'survey_sample_rate')
+        if val is not None and val > 0:
+            self.surveySampleRate = val
+
+        name = self._paramFilename(params, 'survey_report_filename')
+        if name:
+            self.surveyReportFilename = name
+
         # Layer Preferences: nodes/shots/sail color+size, pol2/polshot/
         # halo polygon outline color+width, fold/azimuth map opacity and
         # color-legend visibility
@@ -1875,9 +2151,10 @@ class MainWindow(QMainWindow):
 
     def _saveParams(self):
         """ Persist input_dir/output_dir, the nodes/shots include-boundary
-        defaults, the Nodes/Shots Grid (Design) defaults, and all Layer
-        Preferences (colors/sizes/widths/opacities/legend visibility) to
-        the JSON params file so they survive across app restarts.
+        defaults, the Nodes/Shots Grid (Design) defaults, the Survey
+        Report parameters, and all Layer Preferences (colors/sizes/
+        widths/opacities/legend visibility) to the JSON params file so
+        they survive across app restarts.
         Best-effort: a write failure (e.g. read-only folder) is reported
         but never blocks the setting change itself -- the new value is
         still used for the rest of this session. """
@@ -1902,6 +2179,12 @@ class MainWindow(QMainWindow):
             'shots_design_n_sources': self.shotsDesignNSources,
             'shots_design_use_halo': self.shotsDesignUseHalo,
             'shots_output_filename': self.shotsOutputFilename,
+            'survey_vessel_speed': self.surveyVesselSpeed,
+            'survey_turn_time': self.surveyTurnTime,
+            'survey_max_offset': self.surveyMaxOffset,
+            'survey_record_length': self.surveyRecordLength,
+            'survey_sample_rate': self.surveySampleRate,
+            'survey_report_filename': self.surveyReportFilename,
             'nodes_color': self.nodesColor.name(),
             'nodes_size': self.nodesSize,
             'shots_color': self.shotsColor.name(),
@@ -1938,7 +2221,7 @@ class MainWindow(QMainWindow):
             with open(path, 'w') as f:
                 json.dump(params, f, indent=2)
         except Exception as e:
-            QMessageBox.warning(self, "Parametros",
+            QMessageBox.warning(self, "Parameters",
                 "A opcao foi alterada para esta sessao, mas nao foi possivel "
                 "salvar em disco (%s): %s" % (path, str(e)))
 
@@ -1961,7 +2244,7 @@ class MainWindow(QMainWindow):
         self.cmp_max_offset = max_offset_cap
 
         if notify:
-            QMessageBox.information(self, "Arquivo CMP",
+            QMessageBox.information(self, "CMP File",
                 "Cache CMP encontrado e carregado automaticamente:\n%s\n\n"
                 "%d pares, offset maximo = %.1f m"
                 % (candidate, count, max_offset_cap))
@@ -2041,7 +2324,7 @@ class MainWindow(QMainWindow):
 
     def setNodesOutputFilename(self):
         name, ok = QInputDialog.getText(self, "Nodes Grid (Design)",
-            "Nome do arquivo de saida (salvo em output_dir):", text=self.nodesOutputFilename)
+            "Output filename (salvo em output_dir):", text=self.nodesOutputFilename)
         if ok and name.strip():
             name = os.path.basename(name.strip())
             if not name.lower().endswith('.txt'):
@@ -2100,12 +2383,59 @@ class MainWindow(QMainWindow):
 
     def setShotsOutputFilename(self):
         name, ok = QInputDialog.getText(self, "Shots Grid (Design)",
-            "Nome do arquivo de saida (salvo em output_dir):", text=self.shotsOutputFilename)
+            "Output filename (salvo em output_dir):", text=self.shotsOutputFilename)
         if ok and name.strip():
             name = os.path.basename(name.strip())
             if not name.lower().endswith('.txt'):
                 name += '.txt'
             self.shotsOutputFilename = name
+            self._saveParams()
+
+    def setSurveyVesselSpeed(self):
+        val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
+            "Vessel speed (knots) -- usada no calculo de tempo das sail lines:",
+            self.surveyVesselSpeed, 0.1, 30.0, 2)
+        if ok:
+            self.surveyVesselSpeed = val
+            self._saveParams()
+
+    def setSurveyTurnTime(self):
+        val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
+            "Tempo medio de mudanca de linha / virada entre sail lines (minutos):",
+            self.surveyTurnTime, 0.0, 600.0, 1)
+        if ok:
+            self.surveyTurnTime = val
+            self._saveParams()
+
+    def setSurveyMaxOffset(self):
+        val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
+            "Survey maximum offset (m):", self.surveyMaxOffset, 0.1, 1000000.0, 1)
+        if ok:
+            self.surveyMaxOffset = val
+            self._saveParams()
+
+    def setSurveyRecordLength(self):
+        val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
+            "Record length (s):", self.surveyRecordLength, 0.1, 100000.0, 1)
+        if ok:
+            self.surveyRecordLength = val
+            self._saveParams()
+
+    def setSurveySampleRate(self):
+        val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
+            "Amostragem / intervalo de amostragem (ms):", self.surveySampleRate, 0.01, 1000.0, 2)
+        if ok:
+            self.surveySampleRate = val
+            self._saveParams()
+
+    def setSurveyReportFilename(self):
+        name, ok = QInputDialog.getText(self, "Survey Report (Parameters)",
+            "Output filename (PDF, salvo em output_dir):", text=self.surveyReportFilename)
+        if ok and name.strip():
+            name = os.path.basename(name.strip())
+            if not name.lower().endswith('.pdf'):
+                name += '.pdf'
+            self.surveyReportFilename = name
             self._saveParams()
 
     def showHelp(self):
@@ -2265,7 +2595,7 @@ class MainWindow(QMainWindow):
         the user answered "Nao" to the initial question, or canceled
         that specific field's dialog (in which case just that value
         falls back to automatic measurement/estimation in
-        _layerLineStats). Layers generated by Design > Gerar Nodes/Shots
+        _layerLineStats). Layers generated by Design > Generate Nodes/Shots
         already know these values exactly and don't call this. """
         reply = QMessageBox.question(self, title,
             "Quer entrar com o azimute e o espacamento X/Y das linhas de %s?" % friendly_name,
@@ -2291,8 +2621,8 @@ class MainWindow(QMainWindow):
         return azimuth, dx, dy
 
     def showXY( self, p ):
-       """ SLOT. Show coordinates """
-       self.lblXY.setText( str(float(p.x())) + " | " + str(float(p.y())) )
+       """ SLOT. Show coordinates, rounded to 1 decimal place """
+       self.lblXY.setText( "%.1f | %.1f" % (p.x(), p.y()) )
 
     def connect_pt(self):
         self.map_canvas.setMapTool(self.tool_connect)
@@ -2499,7 +2829,7 @@ class MainWindow(QMainWindow):
         calculation done afterwards with max offset <= this cap reuses the
         file instead of recomputing the full spatial search. """
 
-        max_offset, ok = QInputDialog.getDouble(self, "Arquivo CMP",
+        max_offset, ok = QInputDialog.getDouble(self, "CMP File",
             "Offset maximo a incluir no arquivo CMP (m):\n"
             "Calculos feitos depois podem usar qualquer offset ate este valor\n"
             "sem precisar recalcular tudo de novo.",
@@ -2509,7 +2839,7 @@ class MainWindow(QMainWindow):
 
         default_path = os.path.join(self.output_dir, "cmp_cache.cmp")
         path, _ = QFileDialog.getSaveFileName(self, "Salvar arquivo CMP", default_path,
-            "Arquivo CMP (*.cmp)", options=QFileDialog.DontUseNativeDialog)
+            "CMP File (*.cmp)", options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
         if not path.lower().endswith('.cmp'):
@@ -2524,20 +2854,20 @@ class MainWindow(QMainWindow):
 
         if self.pairs_error:
             self.cmp_file, self.cmp_max_offset = old_file, old_cap
-            QMessageBox.warning(self, "Arquivo CMP", self.pairs_error)
+            QMessageBox.warning(self, "CMP File", self.pairs_error)
             return
         if self.pairs_canceled:
             self.cmp_file, self.cmp_max_offset = old_file, old_cap
-            QMessageBox.information(self, "Arquivo CMP", "Geracao cancelada.")
+            QMessageBox.information(self, "CMP File", "Geracao cancelada.")
             return
         if count == 0:
             self.cmp_file, self.cmp_max_offset = old_file, old_cap
-            QMessageBox.information(self, "Arquivo CMP",
+            QMessageBox.information(self, "CMP File",
                 "Nenhum par fonte-receptor encontrado ate o offset informado.")
             return
 
-        QMessageBox.information(self, "Arquivo CMP",
-            "Arquivo CMP gerado e salvo em disco:\n%s\n\n"
+        QMessageBox.information(self, "CMP File",
+            "CMP File gerado e salvo em disco:\n%s\n\n"
             "%d pares (offset ate %.1f m).\n\n"
             "Fold Map, Azimuth Map e Fold Rose calculados agora com offset\n"
             "maximo ate esse valor vao reaproveitar o arquivo automaticamente."
@@ -2546,13 +2876,13 @@ class MainWindow(QMainWindow):
     def saveCMPTable(self):
         """ Save a copy of the current on-disk CMP cache elsewhere. """
         if not self.cmp_file or not os.path.exists(self.cmp_file):
-            QMessageBox.warning(self, "Arquivo CMP",
+            QMessageBox.warning(self, "CMP File",
                 "Nenhum arquivo CMP em cache no momento. Calcule um Fold/Azimuth Map, "
                 "ou use 'Gerar arquivo CMP' primeiro.")
             return
 
         path, _ = QFileDialog.getSaveFileName(self, "Salvar copia do arquivo CMP",
-            self.output_dir, "Arquivo CMP (*.cmp)", options=QFileDialog.DontUseNativeDialog)
+            self.output_dir, "CMP File (*.cmp)", options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
         if not path.lower().endswith('.cmp'):
@@ -2561,21 +2891,21 @@ class MainWindow(QMainWindow):
         try:
             shutil.copy(self.cmp_file, path)
         except Exception as e:
-            QMessageBox.warning(self, "Arquivo CMP", "Erro ao copiar: %s" % str(e))
+            QMessageBox.warning(self, "CMP File", "Erro ao copiar: %s" % str(e))
             return
 
-        QMessageBox.information(self, "Arquivo CMP", "Copia salva em:\n%s" % path)
+        QMessageBox.information(self, "CMP File", "Copia salva em:\n%s" % path)
 
     def loadCMPTable(self):
         path, _ = QFileDialog.getOpenFileName(self, "Carregar arquivo CMP", self.output_dir,
-            "Arquivo CMP (*.cmp)", options=QFileDialog.DontUseNativeDialog)
+            "CMP File (*.cmp)", options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
 
         extent, max_offset_cap, count = self._readCMPHeader(path)
 
         if count == 0:
-            QMessageBox.warning(self, "Arquivo CMP", "Arquivo vazio ou invalido.")
+            QMessageBox.warning(self, "CMP File", "Arquivo vazio ou invalido.")
             return
 
         self.cmp_file = path
@@ -2583,15 +2913,15 @@ class MainWindow(QMainWindow):
         self.cmp_max_offset = max_offset_cap
 
         if self.cmp_max_offset is None:
-            max_offset_cap, ok = QInputDialog.getDouble(self, "Arquivo CMP",
+            max_offset_cap, ok = QInputDialog.getDouble(self, "CMP File",
                 "O arquivo nao tem cabecalho de offset maximo.\n"
                 "Informe o offset maximo coberto por este arquivo (m):",
                 8000.0, 0.0, 1000000.0, 1)
             if ok:
                 self.cmp_max_offset = max_offset_cap
 
-        QMessageBox.information(self, "Arquivo CMP",
-            "Arquivo CMP carregado (%s): %d pares, offset maximo = %s m"
+        QMessageBox.information(self, "CMP File",
+            "CMP File carregado (%s): %d pares, offset maximo = %s m"
             % (path, count, str(self.cmp_max_offset)))
 
     def _loadPolygonForDesign(self, poly_name, friendly_name, title):
@@ -2771,7 +3101,7 @@ class MainWindow(QMainWindow):
         name "<layer_name>_design.txt", same as before). If ask_save is
         False, writes straight to save_path with no dialog -- used for
         Sail Lines, which are now calculated and saved automatically
-        (always as "sail.txt") right after Gerar Shots, with no extra
+        (always as "sail.txt") right after Generate Shots, with no extra
         questions.
 
         Returns the path actually saved to, or None if the user canceled
@@ -3508,6 +3838,14 @@ class MainWindow(QMainWindow):
             'avg_length_km': avg_length_km, 'avg_dx': avg_dx, 'avg_dy': avg_dy,
             'max_pts_line': max_pts_line, 'min_pts_line': min_pts_line,
             'azimuth_source': azimuth_source, 'dx_source': dx_source, 'dy_source': dy_source,
+            # per-line lengths (km), one per physical line, in spatial
+            # (perpendicular-projection) order -- i.e. already in a
+            # sensible "line 1, line 2, ..." sequence, since clusters
+            # were built by walking the v-sorted points in order. Line
+            # NUMBERS are just this sequential position (1..n_lines),
+            # not the file's own 'l' attribute (not trusted -- see
+            # docstring above).
+            'line_lengths_km': line_lengths_km,
             # kept for troubleshooting (not shown in the report itself
             # anymore): which read path was used and how long it took
             'debug_read_path': _read_path_used, 'debug_read_seconds': _read_seconds,
@@ -3554,22 +3892,16 @@ class MainWindow(QMainWindow):
         loaded layers' geometry/attributes, not from whatever
         parameters were used when they were generated (so it also works
         for layers loaded from disk, not just ones just designed in
-        this session). Opens in its own window right away, and is also
-        saved as a PDF (the window doesn't depend on the PDF save
+        this session). Vessel speed, turn time, max offset, record
+        length and sample rate come straight from the persisted Survey
+        Report (Parameters) settings (Computations menu) -- no dialogs
+        asked here at all. Opens in its own window right away, and is
+        also saved as a PDF (the window doesn't depend on the PDF save
         actually happening). """
         title = 'Survey Report'
 
-        speed_kn, ok1 = QInputDialog.getDouble(self, title,
-            "Average vessel speed (knots) -- used for sail line timing:",
-            4.5, 0.1, 30.0, 2)
-        if not ok1:
-            return
-
-        turn_min, ok2 = QInputDialog.getDouble(self, title,
-            "Average line-change / turn time between sail lines (minutes):",
-            60.0, 0.0, 600.0, 1)
-        if not ok2:
-            return
+        speed_kn = self.surveyVesselSpeed
+        turn_min = self.surveyTurnTime
 
         speed_kmh = speed_kn * 1.852
         speed_ms = speed_kmh * 1000.0 / 3600.0
@@ -3646,6 +3978,28 @@ class MainWindow(QMainWindow):
                      % (APP_PROJECT, APP_VERSION,
                         QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm")))
 
+        # Blending time -- pop interval divided by vessel speed, same
+        # formula as the Shooting Diagram's "Blending". Computed from the
+        # persisted Shots Grid (Design) parameters (shot spacing / number
+        # of sources), like the other Survey Design items -- so it's
+        # always available here even if no 'shots' layer is loaded (the
+        # Shots section below shows the layer-measured equivalent,
+        # "Contamination time", once a shots layer is loaded).
+        pop = (self.shotsDesignDx / self.shotsDesignNSources
+               if self.shotsDesignNSources else self.shotsDesignDx)
+        blend_s = pop / speed_ms if speed_ms else None
+
+        html.append("<h2>Survey Design</h2>"
+            "<ul>"
+            "<li>Vessel speed: %.2f kn</li>"
+            "<li>Line-change / turn time: %.1f min</li>"
+            "<li>Maximum offset: %.1f m</li>"
+            "<li>Record length: %.1f s</li>"
+            "<li>Sample rate: %.2f ms</li>"
+            "<li>Blending time (pop / vessel speed): %s s</li>"
+            "</ul>" % (speed_kn, turn_min, self.surveyMaxOffset,
+                       self.surveyRecordLength, self.surveySampleRate, fmt(blend_s)))
+
         html.append("<h2>Nodes</h2>")
         if nodes_stats is None:
             html.append("<p><i>'nodes' layer not loaded -- section not calculated.</i></p>")
@@ -3672,6 +4026,8 @@ class MainWindow(QMainWindow):
         if shots_stats is None:
             html.append("<p><i>'shots' layer not loaded -- section not calculated.</i></p>")
         else:
+            # layer-measured equivalent of Blending time above (pop / vessel
+            # speed), using the actual loaded shots layer's spacing
             contam_s = (shots_stats['avg_dx'] / speed_ms
                         if (shots_stats['avg_dx'] is not None and speed_ms) else None)
             html.append("<ul>"
@@ -3692,6 +4048,44 @@ class MainWindow(QMainWindow):
                            fmt_int(shots_stats['max_pts_line']), fmt_int(shots_stats['min_pts_line']),
                            fmt(shots_stats['total_km']),
                            fmt(shots_stats['avg_length_km']), fmt(contam_s)))
+
+        html.append("<h2>Fold</h2>")
+        node_dx = nodes_stats['avg_dx'] if nodes_stats is not None else None
+        node_dy = nodes_stats['avg_dy'] if nodes_stats is not None else None
+        if nodes_stats is None or not node_dx or not node_dy:
+            html.append("<p><i>'nodes' layer not loaded (or its X/Y spacing is unknown) -- "
+                "fold table not calculated.</i></p>")
+        else:
+            # Nominal fold estimate, listed at 1000 m offset steps up to
+            # the configured Survey maximum offset (always ending exactly
+            # at that value, even if it isn't a multiple of 1000 m):
+            #   Foldx = offset / (2 * node dx)
+            #   Foldy = offset / (2 * node dy)
+            #   Fold  = PI * Foldx * Foldy
+            offset_max = self.surveyMaxOffset
+            offset_steps = []
+            step = 1000.0
+            o = step
+            while o < offset_max - 1e-9:
+                offset_steps.append(o)
+                o += step
+            offset_steps.append(offset_max)
+
+            rows = []
+            for off in offset_steps:
+                foldx = off / (2.0 * node_dx)
+                foldy = off / (2.0 * node_dy)
+                fold = math.pi * foldx * foldy
+                rows.append("<tr><td>0 - %.0f</td><td>%.1f</td><td>%.1f</td>"
+                    "<td>%.1f</td></tr>" % (off, foldx, foldy, fold))
+
+            html.append("<p>Fold = PI &times; Foldx &times; Foldy, com Foldx = offset / "
+                "(2 &times; node dx) e Foldy = offset / (2 &times; node dy) -- "
+                "node dx = %s m, node dy = %s m (Nodes, acima).</p>"
+                % (fmt(node_dx), fmt(node_dy)))
+            html.append("<table border='1' cellspacing='0' cellpadding='4'>"
+                "<tr><th>Offset range (m)</th><th>Foldx</th><th>Foldy</th><th>Fold</th></tr>"
+                + "".join(rows) + "</table>")
 
         html.append("<h2>Sail Lines</h2>")
         if sail_stats is None:
@@ -3718,6 +4112,34 @@ class MainWindow(QMainWindow):
                            fmt(sail_stats['avg_length_km']), speed_kn, fmt_hours(sail_hours),
                            n_turns, turn_min, fmt_hours(turn_hours), fmt_hours(total_hours)))
 
+            # per-line breakdown -- line NUMBER here is just the
+            # sequential position (1..n) in the geometric clustering
+            # order (see _layerLineStats), not the file's own 'l'
+            # attribute, since that isn't trusted for line identity.
+            sail_line_km = sail_stats.get('line_lengths_km') or []
+            if sail_line_km:
+                sail_rows = "".join(
+                    "<tr><td>%d</td><td>%.2f</td></tr>" % (i + 1, km)
+                    for i, km in enumerate(sail_line_km))
+                html.append("<p>Sail lines -- length per line:</p>"
+                    "<table border='1' cellspacing='0' cellpadding='4'>"
+                    "<tr><th>Line</th><th>Km</th></tr>" + sail_rows + "</table>")
+
+        html.append("<h2>OBN Lines</h2>")
+        if nodes_stats is None:
+            html.append("<p><i>'nodes' layer not loaded -- section not calculated.</i></p>")
+        else:
+            node_line_km = nodes_stats.get('line_lengths_km') or []
+            if not node_line_km:
+                html.append("<p><i>No node lines found.</i></p>")
+            else:
+                node_rows = "".join(
+                    "<tr><td>%d</td><td>%.2f</td></tr>" % (i + 1, km)
+                    for i, km in enumerate(node_line_km))
+                html.append("<p>OBN (node) lines -- length per line:</p>"
+                    "<table border='1' cellspacing='0' cellpadding='4'>"
+                    "<tr><th>Line</th><th>Km</th></tr>" + node_rows + "</table>")
+
         progress.setValue(4)
 
         if nodes_stats is None and shots_stats is None and sail_stats is None:
@@ -3728,16 +4150,14 @@ class MainWindow(QMainWindow):
         report_html = "\n".join(html)
 
         # Show the report in its own window right away -- doesn't depend
-        # on whether the user goes on to save (or cancels) the PDF below.
+        # on whether the PDF save below succeeds.
         self._showReportWindow(title, report_html)
 
-        default_path = os.path.join(self.output_dir, "survey_report.pdf")
-        path, _ = QFileDialog.getSaveFileName(self, "Save Survey Report", default_path,
-            "PDF Files (*.pdf)", options=QFileDialog.DontUseNativeDialog)
-        if not path:
-            return
-        if not path.lower().endswith('.pdf'):
-            path += '.pdf'
+        # Saved straight to output_dir under the persisted filename (no
+        # "Save as" dialog asked) -- same one-click convention as the
+        # Nodes/Shots/Sail outputs; change the name via Survey Report
+        # (Parameters) > Output filename (PDF).
+        path = os.path.join(self.output_dir, self.surveyReportFilename)
 
         try:
             doc = QTextDocument()
