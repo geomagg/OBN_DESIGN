@@ -1,4 +1,4 @@
-# OBN Design (Map_2.62)
+# OBN Design (Map_2.6)
 
 Aplicativo desktop em **PyQt5 + PyQGIS** para desenho e QC de aquisição sísmica OBN (Ocean Bottom Node): plotagem de nodes, shots, sail lines, polígonos de área, geração de grid de nodes, cálculo de mapas de fold, azimute e diagramas de rosa offset-azimute, geração de relatório de survey (Survey Report), e preview da disposição de linhas de tiro/navegação (Shooting Diagram).
 
@@ -31,7 +31,8 @@ O executável `map` chama `Map.py`, que inicializa o ambiente QGIS (`app.initQgi
 | `info_tool.py` | Versão antiga/duplicada do `infoTool` — não é usada (o app importa de `map_tool.py`); pode ser removida |
 | `icons.py` / `icons.qrc` | Recursos Qt (ícones da toolbar) compilados |
 | `map.spec` | Spec do PyInstaller, se for gerar um executável empacotado |
-| `gisis_logo.png` | Logo da GISIS, embutido automaticamente (base64) no cabeçalho do Survey Report, se o arquivo existir na pasta do app |
+| `gisis_logo.png` | Logo da GISIS — usado como ícone da janela/taskbar, como overlay no canto **inferior esquerdo** do canvas do mapa (reposicionado automaticamente ao redimensionar a janela ou abrir/fechar a legenda de fold/azimuth), e embutido automaticamente (base64) no cabeçalho do Survey Report; tudo condicional a esse arquivo existir na pasta do app |
+| `colorbar.png` | Ícone (gradiente jet) usado nos botões de escala de cor/legenda do Fold Map (Layer Preferences e toolbar) |
 | `nodes.txt`, `shots.txt`, `sail.txt`, `grid.txt`, `pol2.txt`, `polshot.txt`/`pol3.txt` | Arquivos de dados (ver formato abaixo) |
 | `cmp_cache.cmp` | Cache binário dos pares fonte-receptor (gerado automaticamente, ver seção Arquivo CMP) |
 
@@ -59,15 +60,14 @@ Recarregar qualquer camada (nodes, shots, sail, grid, polígonos) **substitui** 
 
 - **Layers** — carregar nodes/shots/sail/grid/polígonos, via `Load Shapefiles` (formato shapefile/ogr) ou `Load txt files` (formato .txt delimitado), ou `Load raster files` (batimetria)
 - **View** — checkboxes para mostrar/esconder cada camada (nodes, shots, sail, grid, polígonos, raster de batimetria, fold map, azimuth map)
-- **Layer Preferences** — para nodes/shots/sail: cor e tamanho do ponto; para os polígonos (pol2/polshot): cor e espessura do **contorno**, além de cor e **transparência** de **preenchimento** (fundo), configuráveis separadamente; e transparência + legenda de cor para fold/azimuth map
+- **Layer Preferences** — para nodes/shots/sail: cor, tamanho e **transparência**; para os polígonos (pol2/polshot/halo): cor, espessura do contorno e **transparência**; para o Fold Map: transparência, **escala de cor** (5 opções prontas — Jet/Espectral/Viridis/Vermelho-Amarelo-Verde/Escala de cinza — atalho `Ctrl+B`, **não** persistida entre sessões), contorno das células (grid) liga/desliga, e legenda de cor (aparece automaticamente ao calcular um novo Fold Map; também disponível como botão na toolbar ao lado de "Fold Map", atalho `Ctrl+Shift+B`); para o Azimuth Map: transparência e legenda de cor. Todos esses ajustes (exceto a escala de cor do Fold Map) ficam gravados em `obn_design_params.json` e voltam automaticamente na próxima abertura
 - **Preferences** — cor de fundo do canvas, e **diretório de dados** (pasta padrão dos diálogos "Open file")
 - **Design**:
   - **Gerar Nodes (grid no Polígono)** — cria um grid regular de nodes dentro do polígono `pol2`, a partir do espaçamento X (entre nodes na linha), espaçamento Y (entre linhas), direção das linhas (azimute), com opção de incluir nodes na borda do polígono e de escalonar (alternar) as linhas em padrão "tijolo". Salva como `nodes.txt` e já carrega a camada.
-  - **Gerar Shots (grid no Polígono)** — mesma lógica dentro do polígono `polshot`, com suporte a 1 (sem flip-flop), 2 (flip-flop), 3 (flip-flap-flop), 4 ou 6 fontes. **Não gera mais as Sail Lines automaticamente** (isso passou a ser um passo separado, veja abaixo) — em designs grandes, o cálculo das sail lines logo em seguida, sem barra de progresso própria, podia parecer que o programa tinha travado.
-  - **Gerar Linhas de Navegação (Sail Lines)** — passo separado de Gerar Shots: le a camada `shots` já carregada (gerada ou lida de arquivo), pergunta o número de fontes, e calcula as sail lines a partir dos shots reais (agrupando linhas consecutivas em passagens e tirando a média das posições de cada rodada) — com sua própria barra de progresso. Se os shots tiverem sido gerados nessa sessão via Gerar Shots, reaproveita automaticamente o espaçamento/azimute usados (senão pergunta). Salva como `sail.txt` (com diálogo de "Salvar como").
+  - **Gerar Shots (grid no Polígono)** — mesma lógica dentro do polígono `polshot` (ou do **Halo**, se configurado), com suporte a 1 (sem flip-flop), 2 (flip-flop), 3 (flip-flap-flop), 4 ou 6 fontes. **As Sail Lines são calculadas e salvas junto, automaticamente**, a partir dos shots reais já gerados (sem pergunta extra): espaçamento entre sail lines = nº de fontes × espaçamento entre linhas de tiro, cada sail line centrada no seu grupo de linhas de fonte, espaçamento entre pontos na linha = "pop" (intervalo de tiro / nº de fontes). Roda inteiramente **em segundo plano** (QThread) — o programa não trava, uma barra de progresso na barra de status acompanha cada etapa (grid, salvar shots.txt, sail lines, salvar sail.txt, carregar as camadas) — e **nem shots nem sail são exibidos automaticamente no mapa** ao terminar: marque o checkbox correspondente em `View` quando quiser vê-los (já ficam carregados e utilizáveis em Edit/CMP/Survey Report antes disso).
   - **Shooting Diagram (Disposição de linhas)** — abre uma janela com um diagrama (matplotlib) das camadas `nodes` e `shots` **já carregadas** (e `sail`, se também estiver carregada), em coordenadas reais — não pede nenhum parâmetro. O item só fica habilitado quando nodes e shots estiverem ambos carregados. As linhas de tiro (agrupadas pelo atributo `L` dos shots) aparecem numa gradação de vermelho a verde, ordenadas pela posição X média de cada linha; os pops (pontos de tiro) têm a mesma cor da sua linha; os nodes aparecem como pontos cinza pequenos, só de contexto; e a linha de navegação (sail), se carregada, aparece em azul com um triângulo marcando o navio. Se as sail lines ainda não tiverem sido geradas, o diagrama mostra normalmente, só sem a camada azul.
 - **Computations**:
-  - **Fold Map** — mapa de fold (cobertura CMP) por bin, com faixa de offset configurável
+  - **Fold Map** — mapa de fold (cobertura CMP) por bin, com faixa de offset configurável. Mostra barra de progresso durante o cálculo, inclusive ao reaproveitar um `cmp_cache.cmp` já existente (levantamentos grandes podem levar um tempo pra ler o cache inteiro). A legenda de cores aparece automaticamente ao terminar
   - **Azimuth Map** — azimute médio (circular) por bin
   - **Fold Rose (Azimute)** — diagrama polar offset × azimute (requer matplotlib)
   - **Survey Report** — relatório com estatísticas de linhas por camada (nodes/shots/sail), calculadas por agrupamento geométrico dos pontos (não pelo atributo `l` do arquivo): número de linhas, densidade, mínimo/máximo de elementos por linha. Exibido em janela (com opção de exportar como PDF) e inclui o logo da GISIS no cabeçalho, quando `gisis_logo.png` está disponível. Algumas estatísticas exigem que o azimute da camada tenha sido informado ao carregá-la.
@@ -77,8 +77,10 @@ Recarregar qualquer camada (nodes, shots, sail, grid, polígonos) **substitui** 
 
 - Pan, Zoom in/out/full extent
 - **Connect** — clique em dois pontos, mostra distância (km) e azimute entre eles
-- **Select Area** — arraste um retângulo no mapa; mostra quantos nodes e shots caem dentro dele
+- **Select Area** — arraste um retângulo no mapa; um combo ao lado do botão escolhe **qual camada** é reportada: **Nodes**/**Shots** (contagem de pontos dentro do retângulo) ou **Fold Map** (número de bins e fold mínimo/máximo/médio na área)
 - **Info tool** — clique numa feição pra ver seus atributos (linha/estação, X/Y); ao identificar, destaca no mapa a linha inteira em **amarelo** e o node/shot clicado em **branco**
+- **Select** / **Deselect** / **Undo** — ferramentas de edição (ver seção do menu Edit no manual embutido, `Help > Manual / Help`); a forma de seleção (Point/Rectangle/Circle) escolhida no diálogo do Select fica gravada como padrão para a próxima vez
+- À direita: **Calculate Nodes** / **Calculate Shots** / **Shooting Diagram** / **Fold Map** / **Survey Report** — atalhos de um clique para as ações equivalentes de Design/Computations, mais um botão extra ao lado de **Fold Map** que liga/desliga a legenda de cores do fold (atalho `Ctrl+Shift+B`)
 
 ## Barra de status
 
@@ -99,8 +101,11 @@ Fold Map, Azimuth Map e Fold Rose compartilham a mesma busca espacial (pares fon
 ## Notas técnicas / limitações conhecidas
 
 - O CRS está fixo em **EPSG:31983** no código (URIs de carregamento e camadas de memória) — para outra zona UTM, seria necessário trocar essas strings.
-- `layer.setOpacity()` é usado para transparência de fold/azimuth map (compatível com QGIS 3.x); versões muito antigas do QGIS podem não ter esse método.
+- `layer.setOpacity()` é usado para transparência em todas as camadas com controle em Layer Preferences (nodes/shots/sail, polígonos, fold/azimuth map), compatível com QGIS 3.x; versões muito antigas do QGIS podem não ter esse método.
+- A seleção por retângulo/círculo em camadas grandes (shots, 100k+ pontos) usa um `QgsSpatialIndex` próprio (R-tree em memória), reconstruído automaticamente quando a camada é trocada/recarregada — evita varrer a camada inteira a cada seleção.
 - Os diálogos de "Open file" usam `QFileDialog.DontUseNativeDialog` para respeitar corretamente o "diretório de dados" configurado — o visual do diálogo é o genérico do Qt, não o nativo do sistema operacional.
 - A convenção de azimute usada em todo o app é 0° = Norte, aumentando no sentido horário (mesma convenção do `Connect`, do Azimuth Map e do Design de nodes).
 - A busca de atributos de linha/estação (`L`/`S`) nas camadas é feita ignorando maiúsculas/minúsculas, já que os arquivos `.txt` são gravados com cabeçalho em minúsculas.
-- O Shooting Diagram é uma prévia geométrica local (coordenadas através/ao longo da linha, sem rotação de azimute) — não reflete o recorte pelo polígono nem a extensão real do levantamento, só o padrão de espaçamento entre linhas de tiro, navegação e pops para a configuração de fontes escolhida.
+- O Shooting Diagram plota as camadas `nodes`/`shots`/`sail` já carregadas, em coordenadas reais de mapa — não é mais uma prévia esquemática/paramétrica.
+- Gerar Nodes/Shots usa um "geometry engine" preparado do GEOS pra testar quais pontos caem dentro do polígono, reaproveitado para todos os pontos candidatos (bem mais rápido que testar cada ponto contra o polígono do zero), e processa eventos do Qt periodicamente durante o cálculo para a interface não travar em grids grandes; se o engine preparado não estiver disponível nessa instalação do QGIS, cai automaticamente no método antigo (mais lento, mas com o mesmo resultado).
+- A lentidão ao selecionar (retângulo/círculo/clique) em camadas grandes (shots, 100k+ pontos) na aba Edit não vinha do `QgsFeatureRequest.setFilterRect` nem do índice espacial declarado na URI (`spatialIndex=yes`) — na prática, com o provider `delimitedtext`, isso ainda custava ~O(total de features). A correção foi construir um `QgsSpatialIndex` próprio (R-tree em memória, ver nota acima) por cima da camada. Outras duas otimizações menores no mesmo processo: os `QgsRubberBand.addPoint()` da prévia de seleção passaram a usar `doUpdate=False` em todos os pontos menos o último (evita um repaint por ponto), e um Point Cluster renderer chegou a ser testado para os shots, mas foi revertido — não reduzia o tempo de leitura/plotagem (só o número de símbolos desenhados) e trocava a estrela por bolotas coloridas. O símbolo de shots continua sendo uma estrela.

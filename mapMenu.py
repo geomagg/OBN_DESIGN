@@ -4,9 +4,9 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
                              QMessageBox, QColorDialog, QStatusBar, QInputDialog,
                              QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy,
-                             QTableWidget, QTableWidgetItem)
+                             QTableWidget, QTableWidgetItem, QProgressBar, QComboBox)
 from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
-from PyQt5.QtCore import Qt, QDateTime
+from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand)
@@ -43,6 +43,28 @@ CMP_RECORD_SIZE = struct.calcsize(CMP_RECORD_FMT)
 APP_VERSION = "2.6"
 APP_PROJECT = "UFF / SHELL"
 
+# Named color ramps offered for the Fold Map (Layer Preferences > Fold Map
+# Layer > Color scale). Each is a low-to-high list of QColor -- the fold
+# map is split into as many graduated classes as colors in the chosen ramp.
+FOLD_COLOR_SCALES = {
+    'Jet (azul-vermelho)': [
+        QColor(0, 0, 255), QColor(0, 255, 255), QColor(0, 255, 0),
+        QColor(255, 255, 0), QColor(255, 0, 0)],
+    'Espectral (azul-verde-vermelho)': [
+        QColor(50, 80, 168), QColor(70, 160, 200), QColor(130, 210, 140),
+        QColor(240, 220, 100), QColor(230, 140, 60), QColor(210, 50, 50)],
+    'Viridis (roxo-amarelo)': [
+        QColor(68, 1, 84), QColor(59, 82, 139), QColor(33, 145, 140),
+        QColor(94, 201, 98), QColor(253, 231, 37)],
+    'Vermelho-Amarelo-Verde': [
+        QColor(215, 25, 28), QColor(253, 174, 97), QColor(255, 255, 191),
+        QColor(166, 217, 106), QColor(26, 150, 65)],
+    'Escala de cinza': [
+        QColor(235, 235, 235), QColor(180, 180, 180), QColor(120, 120, 120),
+        QColor(70, 70, 70), QColor(10, 10, 10)],
+}
+FOLD_COLOR_SCALE_DEFAULT = 'Jet (azul-vermelho)'
+
 # Small JSON file, next to mapMenu.py, holding persisted app settings --
 # currently just input_dir/output_dir (see _loadParams/_saveParams). Kept
 # next to the script itself (not inside input_dir/output_dir) so it isn't
@@ -58,15 +80,19 @@ HELP_HTML = """
 <h2>OBN Design -- Manual rapido</h2>
 <p>Ferramenta para desenho e QC de aquisicao sismica OBN: plotagem de nodes,
 shots, sail lines e poligonos de area, alem de calculo de fold, azimute e
-diagramas offset-azimute.</p>
+diagramas offset-azimute. O logo do GISIS fica sobreposto no <b>canto
+inferior esquerdo</b> do mapa (se o arquivo <code>gisis_logo.png</code>
+estiver na mesma pasta do programa) e se reposiciona sozinho quando a
+janela ou a legenda do fold/azimuth map muda de tamanho.</p>
 
 <h3>Barra de ferramentas</h3>
 <ul>
 <li><b>Pan / Zoom in / Zoom out / Full extent</b> -- navegacao basica no mapa.</li>
 <li><b>Connect</b> -- clique em dois pontos no mapa; mostra distancia (km) e
 azimute (graus) entre eles.</li>
-<li><b>Select Area</b> -- arraste um retangulo no mapa; mostra quantos
-<i>nodes</i> e <i>shots</i> caem dentro dele.</li>
+<li><b>Select Area</b> -- arraste um retangulo no mapa; mostra a contagem
+(ou, para Fold Map, o minimo/maximo/medio) da camada escolhida no
+combo ao lado do botao: <i>Nodes</i>, <i>Shots</i> ou <i>Fold Map</i>.</li>
 <li><b>Info tool</b> -- clique numa feicao pra ver seus atributos
 (linha/estacao, X/Y).</li>
 <li><b>Select</b> -- ferramenta interativa de selecao (tambem no menu
@@ -93,7 +119,10 @@ Report (PDF)</i> (usam os parametros ja configurados em <i>Nodes Grid
 (Design)</i> / <i>Shots Grid (Design)</i> / <i>Survey Report
 (Parameters)</i>, sem abrir dialogo nenhum -- exceto o Shooting Diagram,
 que continua pedindo os parametros do diagrama a cada vez, ja que nao sao
-persistidos).</li>
+persistidos). Logo ao lado do botao <b>Fold Map</b>, um segundo botao
+(mesmo icone da barra de cores, atalho <b>Ctrl+Shift+B</b>) liga/desliga
+a legenda de cores do fold com um clique -- ver <i>Layer Preferences >
+Fold Map Layer</i> abaixo.</li>
 </ul>
 <p>As coordenadas X/Y do cursor no mapa aparecem continuamente na
 <b>barra de status</b> (embaixo da janela), arredondadas pra uma casa
@@ -143,11 +172,14 @@ pergunta se a selecao vai ser por <b>Point</b> (clique perto de um ponto,
 alternando ele dentro/fora da selecao), <b>Rectangle</b> (arraste um
 retangulo -- todo ponto da camada ativa dentro dele entra na selecao) ou
 <b>Circle</b> (arraste do centro pro raio desejado -- todo ponto dentro
-do circulo entra na selecao), e ativa a ferramenta escolhida. <b>Uma
-selecao (um clique, um retangulo ou um circulo) ja desativa a
-ferramenta</b> (volta pro Pan) -- pra continuar selecionando mais em
-seguida sem precisar clicar em Select de novo (e escolher o formato outra
-vez), <b>segure Ctrl</b> durante o clique/arrasto.</li>
+do circulo entra na selecao), e ativa a ferramenta escolhida. A caixa de
+dialogo continua aparecendo toda vez, mas <b>lembra a ultima opcao
+escolhida</b> como padrao (gravada no arquivo de parametros -- veja
+"Arquivo de parametros" mais abaixo), em vez de sempre voltar pra
+Rectangle. <b>Uma selecao (um clique, um retangulo ou um circulo) ja
+desativa a ferramenta</b> (volta pro Pan) -- pra continuar selecionando
+mais em seguida sem precisar clicar em Select de novo (e escolher o
+formato outra vez), <b>segure Ctrl</b> durante o clique/arrasto.</li>
 <li>Os pontos selecionados ficam destacados no mapa com um marcador
 amarelo, e a barra de status mostra quantos estao selecionados.</li>
 <li><b>Move Selected</b> (menu de <b>botao direito do mouse</b>, ver
@@ -214,11 +246,38 @@ abaixo) e e restaurado automaticamente na proxima vez que o programa
 abrir -- nao precisa reconfigurar toda vez quais camadas ficam visiveis.</p>
 
 <h3>Menu Layer Preferences</h3>
-<p>Cor e tamanho de nodes/shots/sail; cor e espessura de linha dos
-poligonos de Node (pol2), Shot (polshot) e <b>Halo</b>; transparencia e
-visibilidade da legenda de cores do fold map e do azimuth map. <b>Todos
-esses ajustes tambem sao gravados no arquivo de parametros</b> e
-recarregados automaticamente na proxima abertura do programa.</p>
+<ul>
+<li><b>Nodes / Shots / Sail Layer</b> -- <i>Color</i>, <i>Size</i> e
+<b>Transparency</b> (0-100%) de cada uma.</li>
+<li><b>Nodes / Shots Polygon Layer</b> e <b>Halo Polygon Layer</b> --
+<i>Color</i>, <i>Line width</i> e <b>Transparency</b> de cada poligono.</li>
+<li><b>Fold Map Layer</b>:
+  <ul>
+  <li><i>Transparency</i> -- opacidade da camada.</li>
+  <li><b>Color scale</b> -- escolhe entre 5 escalas de cor prontas
+  (<i>Jet</i>, <i>Espectral</i>, <i>Viridis</i>,
+  <i>Vermelho-Amarelo-Verde</i>, <i>Escala de cinza</i>). Atalho
+  <b>Ctrl+B</b>. Ao contrario dos outros itens desta secao, <b>essa
+  escolha NAO fica gravada</b> no arquivo de parametros -- toda vez que o
+  programa abre, volta pra <i>Jet</i>.</li>
+  <li><i>Show bin grid lines</i> (checkbox) -- liga/desliga o contorno
+  preto em volta de cada celula (bin) do fold map: marcado, fica com
+  aparencia de grade; desmarcado, uma superficie de cor mais continua.</li>
+  <li><i>Show color legend</i> (checkbox) -- mostra/esconde o painel
+  lateral com a legenda de cores. <b>Aparece automaticamente</b> toda vez
+  que um novo Fold Map e calculado (Computations > Fold Map), sem
+  precisar marcar na mao. Tambem disponivel como botao na barra de
+  ferramentas, ao lado do botao <b>Fold Map</b>, com atalho
+  <b>Ctrl+Shift+B</b>.</li>
+  </ul>
+</li>
+<li><b>Azimuth Map Layer</b> -- <i>Transparency</i> e <i>Show color
+legend</i> (mesma ideia do Fold Map, mas sem escolha de escala de cor
+nem grid lines).</li>
+</ul>
+<p><b>Todos os ajustes acima, exceto a Color scale do Fold Map, sao
+gravados no arquivo de parametros</b> e recarregados automaticamente na
+proxima abertura do programa.</p>
 
 <h3>Menu Preferences</h3>
 <ul>
@@ -266,7 +325,17 @@ saida configurado (sem pedir confirmacao), ja carregando a camada.
 <li><b>Generate Shots (grid in Polygon)</b> -- mesma logica, dentro do
 poligono <i>polshot</i> (Shot Polygon) ou do <b>Halo</b> (veja abaixo),
 usando os parametros configurados em <i>Shots Grid (Design)</i>, e salva
-direto no arquivo de saida configurado, ja carregando a camada.
+direto no arquivo de saida configurado. <b>Roda em segundo plano</b>
+(o programa nao trava enquanto calcula -- uma barra de progresso
+aparece no canto direito da barra de status, junto com uma mensagem de
+texto do que esta sendo feito no momento, cobrindo cada etapa: gerar o
+grid, salvar o .txt, calcular as sail lines, salvar o .txt delas, e por
+fim carregar as camadas) e avisa com uma janela quando tudo estiver
+pronto e carregado. <b>Nem shots nem as Sail Lines calculadas junto (veja
+abaixo) sao exibidas automaticamente no mapa</b> -- marque o checkbox
+correspondente em <i>View</i> quando quiser ve-las; ate la elas ja
+estao carregadas e utilizaveis em tudo (Edit, CMP, Survey Report),
+so nao aparecem desenhadas.
 <p><b>Shots Grid (Design)</b> (submenu):</p>
   <ul>
   <li><i>Shot spacing (dx)</i>, <i>Line spacing
@@ -328,8 +397,12 @@ parametros e nomes de arquivo de saida de <i>Nodes Grid (Design)</i> e
 (Parameters)</b> (velocidade do navio, tempo de mudanca de linha, offset
 maximo do levantamento, tempo de registro, amostragem e nome do arquivo
 de saida), todos os itens
-de <b>Layer Preferences</b> e todos os checkboxes do <b>menu View</b>
-(incluindo Statusbar) -- ficam gravados automaticamente, a cada alteracao,
+de <b>Layer Preferences</b> (cores, tamanhos, espessuras e
+<b>transparencias</b> de todas as camadas, incluindo Fold/Azimuth Map --
+exceto a <i>Color scale</i> do Fold Map, que nunca e gravada, veja acima),
+todos os checkboxes do <b>menu View</b> (incluindo Statusbar), e a
+<b>ultima forma escolhida no Select</b> (Point/Rectangle/Circle, veja
+menu Edit acima) -- ficam gravados automaticamente, a cada alteracao,
 num arquivo
 <code>obn_design_params.json</code> guardado na mesma pasta do programa
 (<i>mapMenu.py</i>). Voce nao precisa mexer nesse arquivo diretamente: ele
@@ -347,7 +420,13 @@ e projeto associado).</p>
 <h3>Menu Computations</h3>
 <ul>
 <li><b>Fold Map</b> -- mapa de fold (cobertura CMP) por bin, numa faixa de
-offset escolhida (minimo e maximo).</li>
+offset escolhida (minimo e maximo). Mostra uma barra de progresso durante
+o calculo, mesmo quando reaproveita o <i>CMP File</i> ja existente (veja
+abaixo) -- levantamentos grandes podem levar um tempo pra ler o cache
+inteiro, e a barra evita que o programa pareca travado nesse meio tempo.
+A escala de cor, o contorno das celulas (grid) e a legenda sao
+configuraveis em <i>Layer Preferences > Fold Map Layer</i> (veja acima);
+a legenda de cores aparece automaticamente assim que o calculo termina.</li>
 <li><b>Azimuth Map</b> -- azimute medio (circular) por bin, na mesma logica
 de bins do Fold Map.</li>
 <li><b>Fold Rose (Azimuth)</b> -- diagrama polar offset x azimute: angulo =
@@ -483,6 +562,297 @@ maximo, tempo de registro, amostragem) e gere o <b>Survey Report
 </ol>
 """
 
+def _gridDims(poly_geom, dx, dy, azimuth, l_phase_offset=0.0):
+    """ Pure geometry math (no Qt calls -- safe to call from a
+    background thread) shared by the Nodes grid generation (still
+    synchronous, unchanged) and the background Shots/Sail generation
+    (ShotsSailGenWorker below): works out the along-track/perpendicular
+    axes (u, v) for `azimuth`, the polygon's bounding-box center, and
+    the grid's starting corner (l0, s0) plus candidate line/station
+    counts. Returns None if the polygon has no vertices. """
+    theta = math.radians(azimuth)
+    u = (math.sin(theta), math.cos(theta))     # along the line (station direction, spaced by dx)
+    v = (math.cos(theta), -math.sin(theta))    # perpendicular (line direction, spaced by dy)
+
+    verts = list(poly_geom.vertices())
+    if not verts:
+        return None
+
+    bbox = poly_geom.boundingBox()
+    cx = (bbox.xMinimum() + bbox.xMaximum()) / 2.0
+    cy = (bbox.yMinimum() + bbox.yMaximum()) / 2.0
+
+    s_vals = []
+    l_vals = []
+    for pt in verts:
+        rx = pt.x() - cx
+        ry = pt.y() - cy
+        s_vals.append(rx * u[0] + ry * u[1])
+        l_vals.append(rx * v[0] + ry * v[1])
+
+    s_min, s_max = min(s_vals), max(s_vals)
+    l_min, l_max = min(l_vals), max(l_vals)
+
+    l0 = math.floor((l_min - l_phase_offset) / dy) * dy + l_phase_offset
+    s0 = math.floor(s_min / dx) * dx
+    n_lines = int(math.floor((l_max - l0) / dy)) + 2
+    n_stations = int(math.floor((s_max - s0) / dx)) + 2
+
+    return {
+        'u': u, 'v': v, 'cx': cx, 'cy': cy,
+        'l0': l0, 's0': s0, 'l_max': l_max, 's_max': s_max,
+        'n_lines': n_lines, 'n_stations': n_stations,
+        'total_candidates': n_lines * n_stations,
+    }
+
+def _gridRowsPure(poly_geom, dims, dx, dy, start_line, start_station, include_boundary,
+                   stagger_positions=1, progress_cb=None):
+    """ The candidate-point loop itself, using dims from _gridDims --
+    no QProgressDialog/QMessageBox here (unlike the Nodes path), so
+    this can run in a background QThread: progress_cb(li, n_lines), if
+    given, is called every iteration instead of updating a dialog
+    directly (the caller decides how often to actually act on it, e.g.
+    throttling before emitting a Qt signal). QgsGeometry read-only
+    calls (vertices/boundingBox/intersects/contains) are safe off the
+    main thread as long as nothing else touches poly_geom
+    concurrently, which holds here since the main thread just waits
+    for this to finish. Returns rows (a list of (x, y, station, line)
+    tuples). """
+    pop = dx / stagger_positions
+    u, v = dims['u'], dims['v']
+    cx, cy = dims['cx'], dims['cy']
+    l0, s0 = dims['l0'], dims['s0']
+    l_max, s_max = dims['l_max'], dims['s_max']
+    n_lines, n_stations = dims['n_lines'], dims['n_stations']
+
+    rows = []
+    line_num = start_line
+    for li in range(n_lines):
+        if progress_cb:
+            progress_cb(li, n_lines)
+        l_coord = l0 + li * dy
+        if l_coord > l_max + dy:
+            break
+        s_offset = (li % stagger_positions) * pop if stagger_positions > 1 else 0.0
+        station_num = start_station
+        any_in_line = False
+        for si in range(n_stations):
+            s_coord = s0 + s_offset + si * dx
+            if s_coord > s_max + dx:
+                break
+            x = cx + s_coord * u[0] + l_coord * v[0]
+            y = cy + s_coord * u[1] + l_coord * v[1]
+            pt_geom = QgsGeometry.fromPointXY(QgsPointXY(x, y))
+            is_inside = poly_geom.intersects(pt_geom) if include_boundary else poly_geom.contains(pt_geom)
+            if is_inside:
+                rows.append((x, y, station_num, line_num))
+                station_num += 1
+                any_in_line = True
+        if any_in_line:
+            line_num += 1
+    if progress_cb:
+        progress_cb(n_lines, n_lines)
+    return rows
+
+def _sailLinesPure(shot_rows, azimuth, n_sources, pop, progress_cb=None):
+    """ Pure version of the Sail Lines derivation (no Qt widgets, safe
+    for a background thread -- see ShotsSailGenWorker). Same math as
+    the app's original sail-line calculation: shot lines are grouped
+    into consecutive blocks of n_sources lines, each sail line centered
+    on its own block's real geometry. Raises ValueError if there
+    aren't at least n_sources real shot lines to group. Returns a list
+    of (x, y, station, line) rows, or None if nothing could be
+    computed. """
+    theta = math.radians(azimuth)
+    u = (math.sin(theta), math.cos(theta))
+    v = (math.cos(theta), -math.sin(theta))
+
+    lines = {}
+    for x, y, s, l in shot_rows:
+        lines.setdefault(l, []).append((s, x, y))
+    line_nums = sorted(lines.keys())
+    for l in line_nums:
+        lines[l].sort(key=lambda p: p[0])
+
+    if len(line_nums) < n_sources:
+        raise ValueError(
+            "So %d linha(s) de tiro gerada(s) -- sao necessarias pelo menos %d "
+            "(numero de fontes) para calcular as sail lines." % (len(line_nums), n_sources))
+
+    block_starts = list(range(0, len(line_nums), n_sources))
+    sail_rows = []
+    sail_line_num = 1
+    for bi, block_start in enumerate(block_starts):
+        if progress_cb:
+            progress_cb(bi, len(block_starts))
+        block_lines = line_nums[block_start:block_start + n_sources]
+        pts = []
+        for l in block_lines:
+            pts.extend(lines[l])
+        if not pts:
+            continue
+
+        xs = [p[1] for p in pts]
+        ys = [p[2] for p in pts]
+        cx = sum(xs) / len(xs)
+        cy = sum(ys) / len(ys)
+
+        s_vals = [(p[1] - cx) * u[0] + (p[2] - cy) * u[1] for p in pts]
+        l_vals = [(p[1] - cx) * v[0] + (p[2] - cy) * v[1] for p in pts]
+        s_min, s_max = min(s_vals), max(s_vals)
+        l_avg = sum(l_vals) / len(l_vals)
+
+        n_pts = int(math.floor((s_max - s_min) / pop)) + 1 if pop > 0 else 0
+        station_num = 1
+        for i in range(n_pts + 1):
+            s_coord = s_min + i * pop
+            if s_coord > s_max + 1e-6:
+                break
+            x = cx + s_coord * u[0] + l_avg * v[0]
+            y = cy + s_coord * u[1] + l_avg * v[1]
+            sail_rows.append((x, y, station_num, sail_line_num))
+            station_num += 1
+        sail_line_num += 1
+    return sail_rows or None
+
+def _writeGridRowsFile(path, rows, progress_cb=None):
+    """ Writes rows (x, y, station, line tuples) to `path` in this
+    app's own "x y s l" grid text format -- same format as
+    _saveGridLayer, factored out so the background shots/sail
+    generation worker can write files with plain file I/O only,
+    nothing Qt-related. progress_cb(i, n), if given, is called every
+    5000 rows (and once more at the end) so a big file's write shows
+    incremental progress instead of just a "saving..." message that
+    doesn't move until the whole thing is done. """
+    n = len(rows)
+    with open(path, 'w') as f:
+        f.write("x y s l\n")
+        for i, (x, y, s, l) in enumerate(rows):
+            f.write("%.2f %.2f %d %d\n" % (x, y, s, l))
+            if progress_cb and (i % 5000 == 0):
+                progress_cb(i, n)
+    if progress_cb:
+        progress_cb(n, n)
+
+class ShotsSailGenWorker(QThread):
+    """ Runs Shots grid generation + the derived Sail Lines calculation
+    off the main thread (Gallotti asked for Generate Shots/Sail to run
+    in the background instead of freezing the app): only pure math
+    (_gridRowsPure/_sailLinesPure) and plain text file writes
+    (_writeGridRowsFile) happen in run(), nothing here touches a
+    QWidget or a QGIS layer/provider object -- those aren't safe to
+    create/manipulate off the main thread. The main thread picks the
+    result back up once finished_ok fires (see designShotsGrid /
+    _onShotsSailGenFinished) to actually load the .txt files as QGIS
+    layers, same as before, just not blocking the UI while getting
+    there. """
+
+    progress = pyqtSignal(str)
+    progress_pct = pyqtSignal(int)
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    # rough stage weights for progress_pct, so the bar moves through
+    # roughly the same relative amount of time in each stage --
+    # generating the grid dominates for a big shots layer, so it gets
+    # most of the range; writing each file and the sail-line calc get
+    # a smaller slice each. Loading the layers back on the main thread
+    # (see _onShotsSailGenFinished) takes it from PCT_DONE to 100.
+    PCT_GRID_START, PCT_GRID_END = 0, 65
+    PCT_WRITE_SHOTS_START, PCT_WRITE_SHOTS_END = 65, 70
+    PCT_SAIL_START, PCT_SAIL_END = 70, 90
+    PCT_WRITE_SAIL_START, PCT_WRITE_SAIL_END = 90, 95
+    PCT_DONE = 95
+
+    def __init__(self, poly_geom, dims, dx, dy, azimuth, start_line, start_station,
+                 include_boundary, n_sources, shots_path, sail_path, parent=None):
+        super().__init__(parent)
+        self.poly_geom = poly_geom
+        self.dims = dims
+        self.dx = dx
+        self.dy = dy
+        self.azimuth = azimuth
+        self.start_line = start_line
+        self.start_station = start_station
+        self.include_boundary = include_boundary
+        self.n_sources = n_sources
+        self.shots_path = shots_path
+        self.sail_path = sail_path
+
+    def _emitGridProgress(self, li, n):
+        if li % 200 != 0 and li != n:
+            return
+        self.progress.emit("Gerando grid de shots... linha %d/%d" % (li, n))
+        pct = self.PCT_GRID_START
+        if n:
+            pct += int((self.PCT_GRID_END - self.PCT_GRID_START) * li / n)
+        self.progress_pct.emit(pct)
+
+    def _emitSailProgress(self, bi, n):
+        if bi % 50 != 0 and bi != n:
+            return
+        self.progress.emit("Calculando sail lines... %d/%d" % (bi, n))
+        pct = self.PCT_SAIL_START
+        if n:
+            pct += int((self.PCT_SAIL_END - self.PCT_SAIL_START) * bi / n)
+        self.progress_pct.emit(pct)
+
+    def _emitWriteProgress(self, filename, pct_start, pct_end, i, n):
+        self.progress.emit("Salvando %s... %d/%d" % (filename, i, n))
+        pct = pct_start
+        if n:
+            pct += int((pct_end - pct_start) * i / n)
+        self.progress_pct.emit(pct)
+
+    def run(self):
+        try:
+            self.progress.emit("Gerando grid de shots...")
+            self.progress_pct.emit(self.PCT_GRID_START)
+            rows = _gridRowsPure(
+                self.poly_geom, self.dims, self.dx, self.dy,
+                self.start_line, self.start_station, self.include_boundary,
+                stagger_positions=self.n_sources,
+                progress_cb=self._emitGridProgress)
+            if not rows:
+                self.failed.emit("Nenhum ponto caiu dentro do poligono com esses parametros.")
+                return
+
+            self.progress.emit("Salvando shots.txt...")
+            _writeGridRowsFile(self.shots_path, rows,
+                progress_cb=lambda i, n: self._emitWriteProgress(
+                    "shots.txt", self.PCT_WRITE_SHOTS_START, self.PCT_WRITE_SHOTS_END, i, n))
+
+            pop = self.dx / self.n_sources
+            sail_rows = None
+            sail_path_written = None
+            sail_error = None
+            try:
+                self.progress.emit("Calculando sail lines...")
+                sail_rows = _sailLinesPure(
+                    rows, self.azimuth, self.n_sources, pop,
+                    progress_cb=self._emitSailProgress)
+                if sail_rows:
+                    self.progress.emit("Salvando sail.txt...")
+                    _writeGridRowsFile(self.sail_path, sail_rows,
+                        progress_cb=lambda i, n: self._emitWriteProgress(
+                            "sail.txt", self.PCT_WRITE_SAIL_START, self.PCT_WRITE_SAIL_END, i, n))
+                    sail_path_written = self.sail_path
+            except ValueError as e:
+                # Not enough shot lines to derive sail lines from -- the
+                # shots themselves are still fine, so this doesn't fail
+                # the whole job, just leaves sail_rows/sail_path empty
+                # and reports why in the final result.
+                sail_error = str(e)
+
+            self.progress_pct.emit(self.PCT_DONE)
+            self.finished_ok.emit({
+                'rows': rows, 'shots_path': self.shots_path,
+                'sail_rows': sail_rows, 'sail_path': sail_path_written,
+                'sail_error': sail_error, 'pop': pop,
+            })
+        except Exception as e:
+            self.failed.emit(str(e))
+
 class MainWindow(QMainWindow):
     def __init__(self):
         QMainWindow.__init__(self)
@@ -582,19 +952,27 @@ class MainWindow(QMainWindow):
         # way around.
         self.nodesColor = QColor(255, 0, 0)
         self.nodesSize = 3
+        self.nodesOpacity = 1.0
         self.shotsColor = QColor(0, 0, 255)
         self.shotsSize = 2
+        self.shotsOpacity = 1.0
         self.sailColor = QColor(0, 100, 0)
         self.sailSize = 1
+        self.sailOpacity = 1.0
         self.polNodeColor = QColor(4, 126, 14)
         self.polNodeOutlineWidth = 0.5
+        self.polNodeOpacity = 1.0
         self.polShotColor = QColor(128, 128, 255)
         self.polShotOutlineWidth = 0.5
+        self.polShotOpacity = 1.0
         self.haloColor = QColor(255, 140, 0)
         self.haloOutlineWidth = 0.5
+        self.haloOpacity = 1.0
         self.foldOpacity = 0.6
         self.foldRanges = []
         self.foldLegendVisible = False
+        self.foldShowGrid = True   # outline each fold bin cell (the "grid" look) or not
+        self.foldColorScale = FOLD_COLOR_SCALE_DEFAULT
         self.azimuthOpacity = 0.6
         self.azimuthRanges = []
         self.azimuthLegendVisible = False
@@ -632,6 +1010,16 @@ class MainWindow(QMainWindow):
         # doesn't exist yet at this point in __init__).
         self.editActiveLayer = 'nodes'
         self.editSelectedFids = set()
+        # Edit > Select shape (Point/Rectangle/Circle) -- IS persisted
+        # (see _loadParams/_saveParams): editSelectMode() below still
+        # asks every time, but defaults to whichever shape was picked
+        # last, instead of always defaulting back to Rectangle.
+        self.editSelectShape = 'Rectangle'
+        # Select Area (toolbar) state -- NOT persisted (session-only):
+        # which layer countInArea() reports on -- 'nodes', 'shots' or
+        # 'fold' (fold_map), chosen from the small combo box added next
+        # to the Select Area button on the toolbar (see initUI).
+        self.areaSelectLayer = 'nodes'
         self.editSelectionRubberband = None
         self._editListWindow = None
         # single-level undo: {'layer_name', 'path', 'content'} snapshot
@@ -652,6 +1040,17 @@ class MainWindow(QMainWindow):
         # Active Layer is changed -- see _getEditSpatialIndex.
         self.editSpatialIndex = None
         self.editSpatialIndexLayer = None
+
+        # Background Shots/Sail generation (designShotsGrid) -- see
+        # ShotsSailGenWorker. _shotsSailGenWorker holds the running
+        # QThread (None when idle; also keeps it alive/referenced while
+        # running, since PyQt drops an unreferenced QThread). _shotsGenContext
+        # stashes the title/dx/dy/azimuth/n_sources that
+        # _onShotsSailGenFinished needs once the background job
+        # completes, since that happens well after designShotsGrid
+        # itself has already returned.
+        self._shotsSailGenWorker = None
+        self._shotsGenContext = None
 
         self._loadParams()
 
@@ -713,7 +1112,12 @@ class MainWindow(QMainWindow):
         # only loaded (and shown) once the user brings them in via Layers
         self.actShowPolNodeLayer.setChecked(pol2_ok)
         self.actShowPolShotLayer.setChecked(polshot_ok)
-        self.showVisibleMapLayers()
+        # silent=True: any other "View" checkbox restored as checked from
+        # a previous session (nodes/shots/sail/grid/...) but whose layer
+        # isn't actually loaded yet (none of those auto-load at startup)
+        # should just get quietly unchecked here, not pop up a "shapefile
+        # NOT loaded" warning the user didn't ask for.
+        self.showVisibleMapLayers(silent=True)
 
         # reuse a CMP cache left over from a previous run, if one exists
         # in the data folder (silent -- no popup at startup)
@@ -727,6 +1131,17 @@ class MainWindow(QMainWindow):
 
         self.statusbar = self.statusBar()
         self.statusbar.showMessage('Ready')
+
+        # Progress bar for background jobs (currently: Generate Shots/
+        # Sail -- see ShotsSailGenWorker) -- lives permanently docked at
+        # the right of the status bar, hidden except while a background
+        # job is running, so there's a visual (not just text) sense of
+        # how far along it is.
+        self.genProgressBar = QProgressBar()
+        self.genProgressBar.setRange(0, 100)
+        self.genProgressBar.setMaximumWidth(200)
+        self.genProgressBar.setVisible(False)
+        self.statusbar.addPermanentWidget(self.genProgressBar)
 
         # Canvas
         frame = QFrame(self)
@@ -755,7 +1170,7 @@ class MainWindow(QMainWindow):
         self.map_canvas.customContextMenuRequested.connect(self.showMapContextMenu)
 #
 #
-        # GISIS logo overlay -- bottom-right corner of the map canvas,
+        # GISIS logo overlay -- bottom-left corner of the map canvas,
         # repositioned on resize (see resizeEvent/_positionLogo below).
         # Mouse-transparent so it never blocks map interaction.
         self.logoLabel = None
@@ -787,6 +1202,19 @@ class MainWindow(QMainWindow):
         self.azimuthLegendDock.setWidget(self.azimuthLegendWidget)
         self.addDockWidget(Qt.RightDockWidgetArea, self.azimuthLegendDock)
         self.azimuthLegendDock.hide()
+
+        # Docking/undocking either legend resizes map_canvas without
+        # resizing the main window itself, so our resizeEvent() override
+        # (which repositions the GISIS logo overlay) never fires and the
+        # logo is left wherever it was. visibilityChanged catches every
+        # way a dock's visibility can change -- the toggle action/toolbar
+        # button, AND the dock's own close button ("x") -- and the actual
+        # layout change only takes effect after that happens, so defer
+        # the reposition to the next event loop tick.
+        self.foldLegendDock.visibilityChanged.connect(
+            lambda _visible: QTimer.singleShot(0, self._positionLogo))
+        self.azimuthLegendDock.visibilityChanged.connect(
+            lambda _visible: QTimer.singleShot(0, self._positionLogo))
 
         # coordinates bar
         self.lblXY = QLabel()
@@ -1067,6 +1495,11 @@ class MainWindow(QMainWindow):
         nodesTypeMenu.addAction(actPreferencesNodesSize)
         actPreferencesNodesSize.triggered.connect(self.setNodesSize)
 
+        actPreferencesNodesTransparency = QAction('Transparency', self)
+        actPreferencesNodesTransparency.setStatusTip('Nodes transparency')
+        nodesTypeMenu.addAction(actPreferencesNodesTransparency)
+        actPreferencesNodesTransparency.triggered.connect(self.setNodesTransparency)
+
         layerPreferencesMenu.addMenu(nodesTypeMenu)
 
         # Shots: color + size
@@ -1079,6 +1512,11 @@ class MainWindow(QMainWindow):
         actPreferencesShotsSize.setStatusTip('Shots size')
         shotsTypeMenu.addAction(actPreferencesShotsSize)
         actPreferencesShotsSize.triggered.connect(self.setShotsSize)
+
+        actPreferencesShotsTransparency = QAction('Transparency', self)
+        actPreferencesShotsTransparency.setStatusTip('Shots transparency')
+        shotsTypeMenu.addAction(actPreferencesShotsTransparency)
+        actPreferencesShotsTransparency.triggered.connect(self.setShotsTransparency)
 
         layerPreferencesMenu.addMenu(shotsTypeMenu)
 
@@ -1093,6 +1531,11 @@ class MainWindow(QMainWindow):
         sailTypeMenu.addAction(actPreferencesSailSize)
         actPreferencesSailSize.triggered.connect(self.setSailSize)
 
+        actPreferencesSailTransparency = QAction('Transparency', self)
+        actPreferencesSailTransparency.setStatusTip('Sail line transparency')
+        sailTypeMenu.addAction(actPreferencesSailTransparency)
+        actPreferencesSailTransparency.triggered.connect(self.setSailTransparency)
+
         layerPreferencesMenu.addMenu(sailTypeMenu)
 
         # Nodes polygon (pol2): color + line width
@@ -1105,6 +1548,11 @@ class MainWindow(QMainWindow):
         actPreferencesPolNodeWidth.setStatusTip('Nodes polygon outline width')
         polNodesTypeMenu.addAction(actPreferencesPolNodeWidth)
         actPreferencesPolNodeWidth.triggered.connect(self.setPolNodeWidth)
+
+        actPreferencesPolNodeTransparency = QAction('Transparency', self)
+        actPreferencesPolNodeTransparency.setStatusTip('Nodes polygon transparency')
+        polNodesTypeMenu.addAction(actPreferencesPolNodeTransparency)
+        actPreferencesPolNodeTransparency.triggered.connect(self.setPolNodeTransparency)
 
         layerPreferencesMenu.addMenu(polNodesTypeMenu)
 
@@ -1121,6 +1569,11 @@ class MainWindow(QMainWindow):
         polShotsTypeMenu.addAction(actPreferencesPolShotWidth)
         actPreferencesPolShotWidth.triggered.connect(self.setPolShotWidth)
 
+        actPreferencesPolShotTransparency = QAction('Transparency', self)
+        actPreferencesPolShotTransparency.setStatusTip('Shots polygon transparency')
+        polShotsTypeMenu.addAction(actPreferencesPolShotTransparency)
+        actPreferencesPolShotTransparency.triggered.connect(self.setPolShotTransparency)
+
         layerPreferencesMenu.addMenu(polShotsTypeMenu)
 
         # Halo polygon (expanded nodes polygon): color + line width
@@ -1136,6 +1589,11 @@ class MainWindow(QMainWindow):
         haloTypeMenu.addAction(actPreferencesHaloWidth)
         actPreferencesHaloWidth.triggered.connect(self.setHaloWidth)
 
+        actPreferencesHaloTransparency = QAction('Transparency', self)
+        actPreferencesHaloTransparency.setStatusTip('Halo transparency')
+        haloTypeMenu.addAction(actPreferencesHaloTransparency)
+        actPreferencesHaloTransparency.triggered.connect(self.setHaloTransparency)
+
         layerPreferencesMenu.addMenu(haloTypeMenu)
 
         # Fold map: transparency + color scale legend
@@ -1146,12 +1604,29 @@ class MainWindow(QMainWindow):
         foldTypeMenu.addAction(actFoldTransparency)
         actFoldTransparency.triggered.connect(self.setFoldTransparency)
 
-        self.actShowFoldLegend = QAction('Show color legend', self, checkable=True)
-        self.actShowFoldLegend.setStatusTip('Show/hide fold map color legend')
+        actFoldColorScale = QAction(QIcon(os.path.join(curr_dir, 'colorbar.png')), 'Color scale', self)
+        actFoldColorScale.setShortcut('Ctrl+B')
+        actFoldColorScale.setStatusTip('Choose the fold map color scale (Ctrl+B)')
+        foldTypeMenu.addAction(actFoldColorScale)
+        actFoldColorScale.triggered.connect(self.setFoldColorScale)
+
+        # also added to the toolbar (next to the Fold Map icon) further
+        # down, once self.toolbar exists -- same QAction, so the menu
+        # checkbox and the toolbar button always stay in sync
+        self.actShowFoldLegend = QAction(QIcon(os.path.join(curr_dir, 'colorbar.png')),
+            'Show color legend', self, checkable=True)
+        self.actShowFoldLegend.setShortcut('Ctrl+Shift+B')
+        self.actShowFoldLegend.setStatusTip('Show/hide fold map color legend (Ctrl+Shift+B)')
         self.actShowFoldLegend.setChecked(self.foldLegendVisible)
         foldTypeMenu.addAction(self.actShowFoldLegend)
         self.actShowFoldLegend.triggered.connect(self.toggleFoldLegend)
         self.toggleFoldLegend(self.foldLegendVisible)  # apply the loaded/default state to the dock itself
+
+        self.actShowFoldGrid = QAction('Show bin grid lines', self, checkable=True)
+        self.actShowFoldGrid.setStatusTip('Show/hide the outline of each fold bin cell')
+        self.actShowFoldGrid.setChecked(self.foldShowGrid)
+        foldTypeMenu.addAction(self.actShowFoldGrid)
+        self.actShowFoldGrid.triggered.connect(self.toggleFoldGrid)
 
         layerPreferencesMenu.addMenu(foldTypeMenu)
 
@@ -1349,12 +1824,12 @@ class MainWindow(QMainWindow):
 
         designMenu.addMenu(nodesDesignMenu)
 
-        designShotsAct = QAction(QIcon(":/icons/polygon.png"), 'Generate Shots (grid in Polygon)', self)
-        designShotsAct.setStatusTip('Generate a regular shots grid (and the matching Sail Lines) -- uses '
+        self.designShotsAct = QAction(QIcon(":/icons/polygon.png"), 'Generate Shots (grid in Polygon)', self)
+        self.designShotsAct.setStatusTip('Generate a regular shots grid (and the matching Sail Lines) -- uses '
             'the dx/dy/azimuth/start line-station/n sources/polygon/output filename settings from '
-            'Shots Grid (Design) below, no dialogs asked')
-        designMenu.addAction(designShotsAct)
-        designShotsAct.triggered.connect(self.designShotsGrid)
+            'Shots Grid (Design) below, no dialogs asked; runs in the background')
+        designMenu.addAction(self.designShotsAct)
+        self.designShotsAct.triggered.connect(self.designShotsGrid)
 
         # Shots Grid (Design) parameters -- same idea as Nodes Grid
         # (Design) above, plus n_sources (flip-flop) and which polygon
@@ -1490,14 +1965,26 @@ class MainWindow(QMainWindow):
         self.tool_connect = ConnectTool(self.map_canvas)
         self.tool_connect.line_complete.connect(self.connect_complete)
 
-        # Select area (count nodes/shots)
+        # Select area (count nodes/shots, or fold stats, in a dragged
+        # rectangle) -- the small combo box right after the button picks
+        # which of the three countInArea() reports on; 'nodes' by default.
         self.area_select_action = QAction(QIcon(":/icons/polygon.png"), "Select Area", self)
         self.area_select_action.setCheckable(True)
-        self.area_select_action.setStatusTip('Arraste um retangulo no mapa para contar nodes/shots na area')
+        self.area_select_action.setStatusTip('Arraste um retangulo no mapa para contar/analisar '
+            'a camada escolhida ao lado (Nodes/Shots/Fold Map) na area')
         self.toolbar.addAction(self.area_select_action)
         self.area_select_action.triggered.connect(self.selectArea)
         self.tool_area_select = RectSelectTool(self.map_canvas)
         self.tool_area_select.area_selected.connect(self.countInArea)
+
+        self.areaSelectLayerCombo = QComboBox()
+        self.areaSelectLayerCombo.addItem('Nodes', 'nodes')
+        self.areaSelectLayerCombo.addItem('Shots', 'shots')
+        self.areaSelectLayerCombo.addItem('Fold Map', 'fold_map')
+        self.areaSelectLayerCombo.setCurrentIndex(0)
+        self.areaSelectLayerCombo.setToolTip('Camada usada pelo Select Area (Nodes/Shots/Fold Map)')
+        self.areaSelectLayerCombo.currentIndexChanged.connect(self._setAreaSelectLayer)
+        self.toolbar.addWidget(self.areaSelectLayerCombo)
 
         # Edit: a single "Select" tool acts on whichever layer is chosen
         # in Edit > Active Layer. Clicking it asks whether to select by
@@ -1587,6 +2074,12 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.actionCalcFold)
         self.actionCalcFold.triggered.connect(self.computeFoldMap)
 
+        # right next to the Fold Map button: one-click on/off for the fold
+        # color legend (same action as Layer Preferences > Fold Map Layer >
+        # Show color legend -- added there already, this just puts it on
+        # the toolbar too)
+        self.toolbar.addAction(self.actShowFoldLegend)
+
         self.actionCalcSurveyReport = QAction(QIcon('report.png'), 'Survey Report', self)
         self.actionCalcSurveyReport.setStatusTip('Generate the Survey Report PDF '
             '(same as Computations > Survey Report (PDF))')
@@ -1669,7 +2162,14 @@ class MainWindow(QMainWindow):
         poly_layer.updateExtents()
         return poly_layer
 
-    def showVisibleMapLayers(self):
+    def showVisibleMapLayers(self, silent=False):
+     # silent=True: used right after startup, when a checkbox state
+     # restored from a previous session's saved preferences (nodes/shots/
+     # sail/grid/etc "View" checkboxes) may not match what's actually
+     # loaded yet, since none of those layers are auto-loaded at startup.
+     # In that one case we just uncheck the box quietly instead of
+     # popping up a "shapefile NOT loaded" warning the user did nothing
+     # to trigger.
      lay1=[]
      self.project.instance().addMapLayers(lay)
 
@@ -1680,24 +2180,35 @@ class MainWindow(QMainWindow):
                   'size' : str(self.nodesSize), 'name' : "circle" })
          renderer = QgsSingleSymbolRenderer(isymbol)
          layer.setRenderer(renderer)
+         layer.setOpacity(self.nodesOpacity)
          lay1.append(layer)
      else:
        if self.actShowNodesLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Nodes shapefile NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Nodes shapefile NOT loaded")
          self.actShowNodesLayer.setChecked(False)
 
      if (next((x for x in lay if x.name() == 'shots'), None)):
        layer=next((x for x in lay if x.name() == 'shots'), None)
        if self.actShowShotsLayer.isChecked():
+         # Point Cluster renderer was tried here and reverted: it turned
+         # every shot into a plain colored circle ("bolotas azuis"),
+         # losing the star shape, AND didn't actually reduce plotting
+         # time -- meaning the slowness isn't from painting individual
+         # symbols (which clustering would fix) but from something else
+         # in reading/rendering the layer itself, so this needs a
+         # different fix. Back to the plain single symbol for now.
          isymbol = QgsMarkerSymbol.createSimple({'color' : self.shotsColor.name(),
                   'size' : str(self.shotsSize), 'name' : "star" })
          renderer = QgsSingleSymbolRenderer(isymbol)
          layer.setRenderer(renderer)
+         layer.setOpacity(self.shotsOpacity)
          lay1.append(layer)
 
      else:
        if self.actShowShotsLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile NOT loaded")
          self.actShowShotsLayer.setChecked(False)
 
 
@@ -1709,10 +2220,12 @@ class MainWindow(QMainWindow):
                   'size' : str(self.sailSize), 'name' : "square" })
           renderer = QgsSingleSymbolRenderer(isymbol)
           layer.setRenderer(renderer)
+          layer.setOpacity(self.sailOpacity)
           lay1.append(layer)
      else:
        if self.actShowSailLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Sail shapefile NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Sail shapefile NOT loaded")
          self.actShowSailLayer.setChecked(False)
 
 
@@ -1727,7 +2240,8 @@ class MainWindow(QMainWindow):
           lay1.append(layer)
      else:
        if self.actShowGridLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Grid shapefile NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Grid shapefile NOT loaded")
          self.actShowGridLayer.setChecked(False)
 
 
@@ -1748,11 +2262,13 @@ class MainWindow(QMainWindow):
          isymbol.changeSymbolLayer(0, symbol_layer)
          renderer = QgsSingleSymbolRenderer(isymbol)
          layer.setRenderer(renderer)
+         layer.setOpacity(self.polNodeOpacity)
          layer.triggerRepaint()
          lay1.append(layer)
      else:
        if self.actShowPolNodeLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Pol2 shapefile NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Pol2 shapefile NOT loaded")
          self.actShowPolNodeLayer.setChecked(False)
 
      if (next((x for x in lay if x.name() == 'polshot'), None)):
@@ -1768,11 +2284,13 @@ class MainWindow(QMainWindow):
         isymbol.changeSymbolLayer(0, symbol_layer)
         renderer = QgsSingleSymbolRenderer(isymbol)
         layer.setRenderer(renderer)
+        layer.setOpacity(self.polShotOpacity)
         layer.triggerRepaint()
         lay1.append(layer)
      else:
        if self.actShowPolShotLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Polshot shapefile NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Polshot shapefile NOT loaded")
          self.actShowPolShotLayer.setChecked(False)
 
      if (next((x for x in lay if x.name() == 'halo'), None)):
@@ -1788,11 +2306,13 @@ class MainWindow(QMainWindow):
         isymbol.changeSymbolLayer(0, symbol_layer)
         renderer = QgsSingleSymbolRenderer(isymbol)
         layer.setRenderer(renderer)
+        layer.setOpacity(self.haloOpacity)
         layer.triggerRepaint()
         lay1.append(layer)
      else:
        if self.actShowHaloLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Halo layer NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Halo layer NOT loaded")
          self.actShowHaloLayer.setChecked(False)
 
      # Rasters
@@ -1820,7 +2340,8 @@ class MainWindow(QMainWindow):
 
      else:
        if self.actShowRasterBathyLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Raster BAthymetry  NOT loaded")
+         if not silent:
+           QMessageBox.about(self, "LAYER LOADED!", "Raster BAthymetry  NOT loaded")
          self.actShowRasterBathyLayer.setChecked(False)
 
      # Fold map (computed layer)
@@ -2372,6 +2893,9 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'nodes_size')
         if val is not None and val > 0:
             self.nodesSize = val
+        val = self._paramNumber(params, 'nodes_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.nodesOpacity = val
 
         col = self._paramColor(params, 'shots_color')
         if col:
@@ -2379,6 +2903,9 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'shots_size')
         if val is not None and val > 0:
             self.shotsSize = val
+        val = self._paramNumber(params, 'shots_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.shotsOpacity = val
 
         col = self._paramColor(params, 'sail_color')
         if col:
@@ -2386,6 +2913,9 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'sail_size')
         if val is not None and val > 0:
             self.sailSize = val
+        val = self._paramNumber(params, 'sail_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.sailOpacity = val
 
         col = self._paramColor(params, 'pol_node_color')
         if col:
@@ -2393,6 +2923,9 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'pol_node_outline_width')
         if val is not None and val > 0:
             self.polNodeOutlineWidth = val
+        val = self._paramNumber(params, 'pol_node_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.polNodeOpacity = val
 
         col = self._paramColor(params, 'pol_shot_color')
         if col:
@@ -2400,6 +2933,9 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'pol_shot_outline_width')
         if val is not None and val > 0:
             self.polShotOutlineWidth = val
+        val = self._paramNumber(params, 'pol_shot_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.polShotOpacity = val
 
         col = self._paramColor(params, 'halo_color')
         if col:
@@ -2407,6 +2943,9 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'halo_outline_width')
         if val is not None and val > 0:
             self.haloOutlineWidth = val
+        val = self._paramNumber(params, 'halo_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.haloOpacity = val
 
         val = self._paramNumber(params, 'fold_opacity')
         if val is not None and 0.0 <= val <= 1.0:
@@ -2415,12 +2954,23 @@ class MainWindow(QMainWindow):
         if isinstance(params.get('fold_legend_visible'), bool):
             self.foldLegendVisible = params['fold_legend_visible']
 
+        if isinstance(params.get('fold_show_grid'), bool):
+            self.foldShowGrid = params['fold_show_grid']
+
+        # fold_color_scale is intentionally NOT persisted -- Ctrl+B/Color
+        # scale always starts back at FOLD_COLOR_SCALE_DEFAULT each time
+        # the app opens, per user request.
+
         val = self._paramNumber(params, 'azimuth_opacity')
         if val is not None and 0.0 <= val <= 1.0:
             self.azimuthOpacity = val
 
         if isinstance(params.get('azimuth_legend_visible'), bool):
             self.azimuthLegendVisible = params['azimuth_legend_visible']
+
+        shape = params.get('edit_select_shape')
+        if shape in ('Point', 'Rectangle', 'Circle'):
+            self.editSelectShape = shape
 
         # View menu: which layers/statusbar are checked
         view_bool_keys = {
@@ -2478,20 +3028,28 @@ class MainWindow(QMainWindow):
             'survey_report_filename': self.surveyReportFilename,
             'nodes_color': self.nodesColor.name(),
             'nodes_size': self.nodesSize,
+            'nodes_opacity': self.nodesOpacity,
             'shots_color': self.shotsColor.name(),
             'shots_size': self.shotsSize,
+            'shots_opacity': self.shotsOpacity,
             'sail_color': self.sailColor.name(),
             'sail_size': self.sailSize,
+            'sail_opacity': self.sailOpacity,
             'pol_node_color': self.polNodeColor.name(),
             'pol_node_outline_width': self.polNodeOutlineWidth,
+            'pol_node_opacity': self.polNodeOpacity,
             'pol_shot_color': self.polShotColor.name(),
             'pol_shot_outline_width': self.polShotOutlineWidth,
+            'pol_shot_opacity': self.polShotOpacity,
             'halo_color': self.haloColor.name(),
             'halo_outline_width': self.haloOutlineWidth,
+            'halo_opacity': self.haloOpacity,
             'fold_opacity': self.foldOpacity,
             'fold_legend_visible': self.foldLegendVisible,
+            'fold_show_grid': self.foldShowGrid,
             'azimuth_opacity': self.azimuthOpacity,
             'azimuth_legend_visible': self.azimuthLegendVisible,
+            'edit_select_shape': self.editSelectShape,
             # View menu -- read straight off the live checkboxes rather
             # than a separate shadow attribute for each, since showLayer()
             # (the one triggered slot shared by all of them) has no way
@@ -2782,6 +3340,14 @@ class MainWindow(QMainWindow):
             self._saveParams()
             self.showVisibleMapLayers()
 
+    def setNodesTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia dos Nodes",
+            "Opacidade (%):", int(self.nodesOpacity * 100), 0, 100, 5)
+        if ok:
+            self.nodesOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
     def setShotsColor(self):
         col = QColorDialog.getColor(self.shotsColor, self, "Cor dos Shots")
         if col.isValid():
@@ -2794,6 +3360,14 @@ class MainWindow(QMainWindow):
             "Tamanho:", self.shotsSize, 0.1, 50.0, 1)
         if ok:
             self.shotsSize = size
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setShotsTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia dos Shots",
+            "Opacidade (%):", int(self.shotsOpacity * 100), 0, 100, 5)
+        if ok:
+            self.shotsOpacity = opacity_pct / 100.0
             self._saveParams()
             self.showVisibleMapLayers()
 
@@ -2812,6 +3386,14 @@ class MainWindow(QMainWindow):
             self._saveParams()
             self.showVisibleMapLayers()
 
+    def setSailTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia da Sail Line",
+            "Opacidade (%):", int(self.sailOpacity * 100), 0, 100, 5)
+        if ok:
+            self.sailOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
     def setPolNodeColor(self):
         col = QColorDialog.getColor(self.polNodeColor, self, "Cor do Poligono de Nodes")
         if col.isValid():
@@ -2824,6 +3406,14 @@ class MainWindow(QMainWindow):
             "Espessura (mm):", self.polNodeOutlineWidth, 0.1, 20.0, 2)
         if ok:
             self.polNodeOutlineWidth = width
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setPolNodeTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia - Poligono de Nodes",
+            "Opacidade (%):", int(self.polNodeOpacity * 100), 0, 100, 5)
+        if ok:
+            self.polNodeOpacity = opacity_pct / 100.0
             self._saveParams()
             self.showVisibleMapLayers()
 
@@ -2842,6 +3432,14 @@ class MainWindow(QMainWindow):
             self._saveParams()
             self.showVisibleMapLayers()
 
+    def setPolShotTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia - Poligono de Shots",
+            "Opacidade (%):", int(self.polShotOpacity * 100), 0, 100, 5)
+        if ok:
+            self.polShotOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
     def setHaloColor(self):
         col = QColorDialog.getColor(self.haloColor, self, "Cor do Halo")
         if col.isValid():
@@ -2857,13 +3455,21 @@ class MainWindow(QMainWindow):
             self._saveParams()
             self.showVisibleMapLayers()
 
+    def setHaloTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia do Halo",
+            "Opacidade (%):", int(self.haloOpacity * 100), 0, 100, 5)
+        if ok:
+            self.haloOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
     def _positionLogo(self):
-        """ Keep the GISIS logo overlay pinned to the bottom-right corner
+        """ Keep the GISIS logo overlay pinned to the bottom-left corner
         of the map canvas, with a small margin. """
         if not getattr(self, 'logoLabel', None):
             return
         margin = 10
-        x = max(self.map_canvas.width() - self.logoLabel.width() - margin, 0)
+        x = margin
         y = max(self.map_canvas.height() - self.logoLabel.height() - margin, 0)
         self.logoLabel.move(x, y)
 
@@ -2923,30 +3529,52 @@ class MainWindow(QMainWindow):
         self.map_canvas.setMapTool(self.tool_area_select)
         self.area_select_action.setChecked(True)
 
+    def _setAreaSelectLayer(self, index):
+        """ SLOT for areaSelectLayerCombo (toolbar, next to Select Area):
+        picks which layer countInArea() reports on -- 'nodes', 'shots' or
+        'fold_map'. """
+        self.areaSelectLayer = self.areaSelectLayerCombo.itemData(index)
+
     def countInArea(self, rect):
-        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
-        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+        layer_key = self.areaSelectLayer
+        layer = next((x for x in lay if x.name() == layer_key), None)
+        friendly_name = self.areaSelectLayerCombo.currentText()
 
-        node_count = 0
-        shot_count = 0
+        header = ("Area selecionada:\nX: [%.1f, %.1f]   Y: [%.1f, %.1f]\n\n"
+                  % (rect.xMinimum(), rect.xMaximum(), rect.yMinimum(), rect.yMaximum()))
 
-        if nodes_layer and nodes_layer.isValid():
-            for f in nodes_layer.getFeatures():
+        if layer is None or not layer.isValid():
+            QMessageBox.information(self, "Contagem na Area",
+                header + "Camada '%s' nao esta carregada." % friendly_name)
+            self.area_select_action.setChecked(False)
+            return
+
+        if layer_key == 'fold_map':
+            # fold_map is a polygon (bin) layer -- "counting" points
+            # doesn't apply, so report bin count + fold min/max/mean
+            # instead, over every bin that overlaps the selected rectangle
+            rect_geom = QgsGeometry.fromRect(rect)
+            fold_values = []
+            for f in layer.getFeatures():
+                geom = f.geometry()
+                if geom and not geom.isEmpty() and geom.intersects(rect_geom):
+                    fold_values.append(f['fold'])
+            if fold_values:
+                msg = (header + "Fold Map: %d bin(s) na area\n"
+                       "Fold minimo: %d\nFold maximo: %d\nFold medio: %.1f"
+                       % (len(fold_values), min(fold_values), max(fold_values),
+                          sum(fold_values) / float(len(fold_values))))
+            else:
+                msg = header + "Nenhum bin de Fold Map na area."
+        else:
+            count = 0
+            for f in layer.getFeatures():
                 geom = f.geometry()
                 if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
-                    node_count += 1
+                    count += 1
+            msg = header + "%s: %d" % (friendly_name, count)
 
-        if shots_layer and shots_layer.isValid():
-            for f in shots_layer.getFeatures():
-                geom = f.geometry()
-                if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
-                    shot_count += 1
-
-        QMessageBox.information(self, "Contagem na Area",
-            "Area selecionada:\nX: [%.1f, %.1f]   Y: [%.1f, %.1f]\n\nNodes: %d\nShots: %d"
-            % (rect.xMinimum(), rect.xMaximum(), rect.yMinimum(), rect.yMaximum(),
-               node_count, shot_count))
-
+        QMessageBox.information(self, "Contagem na Area", msg)
         self.area_select_action.setChecked(False)
 
     # ------------------------------------------------------------------
@@ -3013,7 +3641,10 @@ class MainWindow(QMainWindow):
         currently the Active Layer (Edit > Active Layer -- sticky, not
         asked here every time; see setEditActiveLayer). Canceling the
         chooser, or the active layer not actually being loaded, just
-        un-checks the button again (no tool change). """
+        un-checks the button again (no tool change). Still asks every
+        time, but defaults to editSelectShape -- the last shape picked,
+        persisted in obn_design_params.json -- instead of always
+        defaulting back to Rectangle. """
         layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
         if layer is None or not layer.isValid():
             QMessageBox.information(self, "Select",
@@ -3022,12 +3653,17 @@ class MainWindow(QMainWindow):
             self.editSelectAction.setChecked(False)
             return
 
+        shapes = ["Point", "Rectangle", "Circle"]
+        default_index = shapes.index(self.editSelectShape) if self.editSelectShape in shapes else 1
         shape_choice, ok = QInputDialog.getItem(self, "Select",
             "Selecionar pontos de '%s' por:" % self.editActiveLayer,
-            ["Point", "Rectangle", "Circle"], 1, False)
+            shapes, default_index, False)
         if not ok:
             self.editSelectAction.setChecked(False)
             return
+
+        self.editSelectShape = shape_choice
+        self._saveParams()
 
         if shape_choice == "Point":
             self.tool_edit_click_select.setLayer(layer)
@@ -3540,13 +4176,37 @@ class MainWindow(QMainWindow):
                     if magic != CMP_MAGIC:
                         raise ValueError("formato de arquivo CMP invalido ou incompativel")
                     f.read(CMP_HEADER_SIZE)   # already known via self.cmp_extent/self.cmp_max_offset
-                    while True:
-                        chunk = f.read(CMP_RECORD_SIZE)
-                        if len(chunk) < CMP_RECORD_SIZE:
-                            break
-                        mx, my, offset, azimuth = struct.unpack(CMP_RECORD_FMT, chunk)
-                        if min_offset <= offset <= max_offset:
-                            yield (mx, my, offset, azimuth)
+
+                    total_size = os.path.getsize(self.cmp_file)
+                    data_size = total_size - len(CMP_MAGIC) - CMP_HEADER_SIZE
+                    total_records = max(0, data_size // CMP_RECORD_SIZE)
+
+                    # reading a big CMP cache can still take a while (many
+                    # millions of records) -- show progress instead of
+                    # leaving the app looking frozen
+                    progress = QProgressDialog(progress_title, "Cancelar", 0, total_records, self)
+                    progress.setWindowTitle("Calculando")
+                    progress.setWindowModality(Qt.WindowModal)
+                    progress.setMinimumDuration(0)
+
+                    i = 0
+                    try:
+                        while True:
+                            chunk = f.read(CMP_RECORD_SIZE)
+                            if len(chunk) < CMP_RECORD_SIZE:
+                                break
+                            if i % 5000 == 0:
+                                progress.setValue(i)
+                                if progress.wasCanceled():
+                                    self.pairs_canceled = True
+                                    break
+                            i += 1
+                            mx, my, offset, azimuth = struct.unpack(CMP_RECORD_FMT, chunk)
+                            if min_offset <= offset <= max_offset:
+                                yield (mx, my, offset, azimuth)
+                        progress.setValue(total_records)
+                    finally:
+                        progress.close()
             except Exception as e:
                 self.pairs_error = "Erro ao ler o cache CMP (%s): %s" % (self.cmp_file, str(e))
             return
@@ -3960,13 +4620,25 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def _reloadTextLayerFile(self, path, layer_name):
+    def _reloadTextLayerFile(self, path, layer_name, auto_show=True):
         """ (Re)loads `path` as a delimited-text layer named `layer_name`
         (this app's own "x y s l" / L,S,X,Y format), replacing any
-        existing layer with that name and checking its View entry, same
-        as the tail of _saveGridLayer (which calls this after writing
-        the file) -- also used by undoLastEdit, after restoring a
-        layer's file from its undo snapshot, to reload it the same way.
+        existing layer with that name -- same as the tail of
+        _saveGridLayer (which calls this after writing the file) --
+        also used by undoLastEdit, after restoring a layer's file from
+        its undo snapshot, to reload it the same way.
+
+        auto_show=True (the default, unchanged behavior) also checks
+        the layer's View entry and repaints the map so it appears
+        immediately -- right for Undo/Delete/Move, where the layer was
+        already visible before the edit. Pass auto_show=False to load
+        the layer into `lay`/the project WITHOUT touching its View
+        checkbox or redrawing the map -- used by the background Shots/
+        Sail generation (designShotsGrid), so a newly generated 100k+
+        point layer doesn't force a possibly slow redraw the user
+        didn't ask for; the layer is loaded and ready to use in Edit
+        etc. either way, just not painted until the user turns its
+        View checkbox on themselves.
 
         Returns the new layer, or None if it didn't load validly (no
         message box here -- callers show their own, since the right
@@ -3978,14 +4650,15 @@ class MainWindow(QMainWindow):
             return None
 
         self.replaceLayerInLay(layer_name, new_layer)
-        view_checkbox = {
-            'nodes': self.actShowNodesLayer,
-            'shots': self.actShowShotsLayer,
-            'sail': self.actShowSailLayer,
-        }.get(layer_name)
-        if view_checkbox is not None:
-            view_checkbox.setChecked(True)
-        self.showVisibleMapLayers()
+        if auto_show:
+            view_checkbox = {
+                'nodes': self.actShowNodesLayer,
+                'shots': self.actShowShotsLayer,
+                'sail': self.actShowSailLayer,
+            }.get(layer_name)
+            if view_checkbox is not None:
+                view_checkbox.setChecked(True)
+            self.showVisibleMapLayers()
         return new_layer
 
     def _computeSailLinesFromShots(self, shot_rows, azimuth, n_sources, pop, title):
@@ -4124,7 +4797,21 @@ class MainWindow(QMainWindow):
             % (len(rows), n_lines_out, path))
 
     def designShotsGrid(self):
+        """ Generate Shots (+ the derived Sail Lines) -- runs the actual
+        grid/sail computation and file writing in a background thread
+        (ShotsSailGenWorker) so the app doesn't freeze while working
+        through a big (100k+ candidate) grid; see _onShotsSailGen*
+        below for what happens once it's done. Neither shots nor sail
+        are turned on/painted automatically when ready -- Gallotti
+        asked for that explicitly, so the user's own View checkboxes
+        (Layers > shots / sail) are what decide when to actually plot
+        them, whenever they want. """
         title = 'Design Shots'
+
+        if self._shotsSailGenWorker is not None and self._shotsSailGenWorker.isRunning():
+            QMessageBox.information(self, title,
+                "Ja existe uma geracao de shots/sail em andamento em segundo plano.")
+            return
 
         # boundary polygon (loaded polshot vs expanded halo), dx/dy/
         # azimuth/start_line/start_station/n_sources/include_boundary/
@@ -4146,16 +4833,101 @@ class MainWindow(QMainWindow):
         include_boundary = self.shotsIncludeBoundary
         n_sources = self.shotsDesignNSources
 
-        pop = dx / n_sources
-
-        rows = self._computeGridPoints(poly_geom, dx, dy, azimuth, start_line, start_station,
-            include_boundary, title, "Gerando grid de shots...", stagger_positions=n_sources)
-        if not rows:
+        dims = _gridDims(poly_geom, dx, dy, azimuth)
+        if dims is None:
+            QMessageBox.warning(self, title, "Nao foi possivel ler os vertices do poligono.")
             return
+        if dims['total_candidates'] > 500000:
+            reply = QMessageBox.question(self, title,
+                "Essa configuracao vai testar aproximadamente %d pontos candidatos, "
+                "o que pode demorar (sera feito em segundo plano, sem travar o "
+                "programa). Deseja continuar?" % dims['total_candidates'],
+                QMessageBox.Yes | QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
 
-        path = self._saveGridLayer(rows, 'shots', 'shots', title, ask_save=False,
-            save_path=os.path.join(self.output_dir, self.shotsOutputFilename))
-        if not path:
+        # stashed for _onShotsSailGenFinished, which runs later (once the
+        # background thread is done) and needs these to build the same
+        # summary message/persisted-preference updates the old
+        # synchronous version did right here
+        self._shotsGenContext = {
+            'title': title, 'dx': dx, 'dy': dy, 'azimuth': azimuth, 'n_sources': n_sources,
+        }
+
+        shots_path = os.path.join(self.output_dir, self.shotsOutputFilename)
+        sail_path = os.path.join(self.output_dir, "sail.txt")
+
+        self.designShotsAct.setEnabled(False)
+        self.actionCalcShots.setEnabled(False)
+        self.statusbar.showMessage("Gerando shots em segundo plano...")
+        self.genProgressBar.setValue(0)
+        self.genProgressBar.setVisible(True)
+
+        worker = ShotsSailGenWorker(poly_geom, dims, dx, dy, azimuth, start_line, start_station,
+            include_boundary, n_sources, shots_path, sail_path, parent=self)
+        worker.progress.connect(self._onShotsSailGenProgress)
+        worker.progress_pct.connect(self.genProgressBar.setValue)
+        worker.finished_ok.connect(self._onShotsSailGenFinished)
+        worker.failed.connect(self._onShotsSailGenFailed)
+        self._shotsSailGenWorker = worker
+        worker.start()
+
+    def _onShotsSailGenProgress(self, text):
+        self.statusbar.showMessage(text)
+
+    def _shotsSailGenDone(self):
+        """ Common cleanup for both _onShotsSailGenFinished and
+        _onShotsSailGenFailed -- re-enables the Generate Shots
+        action/toolbar button, hides the progress bar again, and drops
+        the worker reference (it's already done running by the time
+        either signal fires). """
+        self.designShotsAct.setEnabled(True)
+        self.actionCalcShots.setEnabled(True)
+        self.genProgressBar.setVisible(False)
+        self._shotsSailGenWorker = None
+
+    def _onShotsSailGenFailed(self, message):
+        ctx = self._shotsGenContext or {}
+        title = ctx.get('title', 'Design Shots')
+        self._shotsSailGenDone()
+        self.statusbar.clearMessage()
+        QMessageBox.warning(self, title, message)
+
+    def _onShotsSailGenFinished(self, result):
+        ctx = self._shotsGenContext or {}
+        title = ctx.get('title', 'Design Shots')
+        dx, dy, azimuth, n_sources = ctx.get('dx'), ctx.get('dy'), ctx.get('azimuth'), ctx.get('n_sources')
+
+        rows = result['rows']
+        pop = result['pop']
+
+        # auto_show=False: load the layer(s) into `lay`/the project so
+        # they're immediately usable (Edit's Active Layer, CMP/pairs,
+        # Survey Report, etc.) WITHOUT turning on their View checkbox
+        # or forcing a redraw -- the user decides when to actually plot
+        # shots/sail, via their own View checkboxes, whenever they want.
+        #
+        # This QgsVectorLayer load has to happen here on the main
+        # thread (unlike the grid/sail math, it isn't safe in the
+        # background worker) and for a big (100k+ point) file it isn't
+        # instant either -- so keep the progress bar up and the status
+        # text updated through this part too, with an explicit
+        # processEvents() so they actually repaint before this
+        # (blocking) call runs. Calling _shotsSailGenDone() (which
+        # hides the bar) only at the very end, after both layers are
+        # loaded, is what this is for -- doing it before this point
+        # left the bar looking "stuck" at 100% for as long as this
+        # still-synchronous loading took.
+        self.statusbar.showMessage("Carregando camada de shots...")
+        self.genProgressBar.setValue(97)
+        QApplication.processEvents()
+        new_layer = self._reloadTextLayerFile(result['shots_path'], 'shots', auto_show=False)
+        if new_layer is None:
+            self._shotsSailGenDone()
+            self.statusbar.clearMessage()
+            QMessageBox.warning(self, title,
+                "Shots gerados e salvos em:\n%s\n\nmas nao foi possivel carregar automaticamente."
+                % result['shots_path'])
             return
         self.shotsAzimuth = azimuth
         self.shotsDx = dx
@@ -4168,27 +4940,18 @@ class MainWindow(QMainWindow):
                          "intervalo de tiro por fonte = %.2f m, linhas espacadas de %.2f m."
                          % (n_sources, pop, dx, dy))
 
-        # Sail Lines are calculated automatically from this same shots
-        # configuration -- no extra questions, no save dialog -- and
-        # saved under the standard "sail.txt" name. Crucially, they are
-        # derived DIRECTLY from the real shots just generated (grouped
-        # into blocks of n_sources source lines, each sail line centered
-        # on its own block's real geometry), NOT by independently
-        # re-clipping a fresh grid against the shot polygon -- that
-        # would drift out of sync with the real shots near irregular
-        # polygon edges. Physically: the sail-line spacing works out to
-        # n_sources x the lateral spacing between source lines (dy), and
-        # the spacing of way-points along the sail line is the real
-        # shot-firing interval "pop".
         dy_sail = n_sources * dy
         dx_sail = pop
 
         sail_note = ""
-        sail_rows = self._computeSailLinesFromShots(rows, azimuth, n_sources, pop, title)
-        if sail_rows:
-            sail_path = self._saveGridLayer(sail_rows, 'sail', 'linhas de navegacao', title,
-                ask_save=False, save_path=os.path.join(self.output_dir, "sail.txt"))
-            if sail_path:
+        sail_rows = result['sail_rows']
+        sail_path = result['sail_path']
+        if sail_path:
+            self.statusbar.showMessage("Carregando camada de sail lines...")
+            self.genProgressBar.setValue(99)
+            QApplication.processEvents()
+            sail_layer = self._reloadTextLayerFile(sail_path, 'sail', auto_show=False)
+            if sail_layer is not None:
                 self.sailAzimuth = azimuth
                 self.sailDx = dx_sail
                 self.sailDy = dy_sail
@@ -4202,10 +4965,18 @@ class MainWindow(QMainWindow):
                             "linhas.\nSalvo em:\n%s"
                             % (n_sources, dy, dy_sail, n_sources, dx_sail,
                                len(sail_rows), n_sail_lines, sail_path))
+        elif result.get('sail_error'):
+            sail_note = "\n\nSail Lines nao calculadas: %s" % result['sail_error']
+
+        self.genProgressBar.setValue(100)
+        self._shotsSailGenDone()
+        self.statusbar.clearMessage()
 
         QMessageBox.information(self, title,
             "Grid de shots gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s%s"
-            % (len(rows), n_lines_out, path, extra_note, sail_note))
+            "\n\nShots/Sail carregados mas ainda NAO exibidos no mapa -- marque o "
+            "checkbox correspondente em View quando quiser ve-los."
+            % (len(rows), n_lines_out, result['shots_path'], extra_note, sail_note))
 
     def showShootingDiagram(self):
         """ Design > Diagrama de Disposicao de Tiro: a small, fast,
@@ -5079,6 +5850,12 @@ class MainWindow(QMainWindow):
         self.actShowFoldLayer.setChecked(True)
         self.showVisibleMapLayers()
 
+        # auto-show the color scale legend together with the fold map, so
+        # the user doesn't have to remember to turn it on manually every
+        # time a new fold map is calculated
+        self.actShowFoldLegend.setChecked(True)
+        self.toggleFoldLegend(True)
+
         fold_values = list(fold_grid.values())
         cache_note = ("" if self.pairs_from_cache else
                      "\n\nCache CMP salvo em: %s" % self.cmp_file)
@@ -5282,16 +6059,23 @@ class MainWindow(QMainWindow):
         dialog.exec_()
 
     def applyFoldRenderer(self, layer):
-        """ Apply a graduated color renderer (blue -> red) on the 'fold' field. """
+        """ Apply a graduated color renderer on the 'fold' field, using the
+        color scale chosen in Layer Preferences > Fold Map Layer > Color
+        scale (self.foldColorScale, one of FOLD_COLOR_SCALES). """
 
         values = [f['fold'] for f in layer.getFeatures()]
         vmin, vmax = min(values), max(values)
 
-        n_classes = 5
-        ramp_colors = [QColor(0, 0, 255), QColor(0, 255, 255), QColor(0, 255, 0),
-                       QColor(255, 255, 0), QColor(255, 0, 0)]
+        ramp_colors = FOLD_COLOR_SCALES.get(self.foldColorScale,
+            FOLD_COLOR_SCALES[FOLD_COLOR_SCALE_DEFAULT])
+        n_classes = len(ramp_colors)
 
         step = (vmax - vmin) / float(n_classes) if vmax > vmin else 1.0
+        # "grid" here means the black outline around each bin cell --
+        # with it off, use a hairline outline in the cell's own fill
+        # color so adjacent cells still don't show antialiasing seams,
+        # but no visible grid pattern
+        show_grid = getattr(self, 'foldShowGrid', True)
         ranges = []
         self.foldRanges = []
         for i in range(n_classes):
@@ -5299,8 +6083,8 @@ class MainWindow(QMainWindow):
             upper = vmax if i == n_classes - 1 else vmin + (i + 1) * step
             symbol = QgsFillSymbol.createSimple({
                 'color': ramp_colors[i].name(),
-                'outline_color': 'black',
-                'outline_width': '0.1'})
+                'outline_color': 'black' if show_grid else ramp_colors[i].name(),
+                'outline_width': '0.1' if show_grid else '0.05'})
             label = "%d - %d" % (round(lower), round(upper))
             ranges.append(QgsRendererRange(lower, upper, symbol, label))
             self.foldRanges.append((lower, upper, ramp_colors[i], label))
@@ -5328,6 +6112,23 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "Fold Map", "Calcule o Fold Map primeiro.")
 
+    def setFoldColorScale(self):
+        names = list(FOLD_COLOR_SCALES.keys())
+        current_index = names.index(self.foldColorScale) if self.foldColorScale in names else 0
+        name, ok = QInputDialog.getItem(self, "Escala de cor do Fold Map",
+            "Escala:", names, current_index, editable=False)
+        if not ok:
+            return
+        self.foldColorScale = name
+        # not persisted to obn_design_params.json -- resets to
+        # FOLD_COLOR_SCALE_DEFAULT next time the app opens, per user request
+        fold_layer = next((x for x in lay if x.name() == 'fold_map'), None)
+        if fold_layer:
+            self.applyFoldRenderer(fold_layer)
+            self.map_canvas.refresh()
+        else:
+            QMessageBox.information(self, "Fold Map", "Calcule o Fold Map primeiro.")
+
     def toggleFoldLegend(self, checked):
         self.foldLegendVisible = checked
         self._saveParams()
@@ -5336,6 +6137,21 @@ class MainWindow(QMainWindow):
             self.foldLegendDock.show()
         else:
             self.foldLegendDock.hide()
+        # note: repositioning the GISIS logo overlay after this show/hide
+        # is handled by foldLegendDock.visibilityChanged (see initUI),
+        # which also covers the dock's own close button ("x"), not just
+        # this toggle action
+
+    def toggleFoldGrid(self, checked):
+        """ Show/hide the black outline around each fold bin cell -- with
+        it on, the fold map looks like a grid of colored cells; with it
+        off, a smoother continuous-looking color surface. """
+        self.foldShowGrid = checked
+        self._saveParams()
+        fold_layer = next((x for x in lay if x.name() == 'fold_map'), None)
+        if fold_layer:
+            self.applyFoldRenderer(fold_layer)
+            self.map_canvas.refresh()
 
     def updateFoldLegend(self):
         # clear previous legend rows
@@ -5415,6 +6231,8 @@ class MainWindow(QMainWindow):
             self.azimuthLegendDock.show()
         else:
             self.azimuthLegendDock.hide()
+        # note: see the matching comment in toggleFoldLegend() -- the logo
+        # reposition is handled by azimuthLegendDock.visibilityChanged
 
     def updateAzimuthLegend(self):
         # clear previous legend rows
