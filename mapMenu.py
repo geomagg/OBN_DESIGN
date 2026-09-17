@@ -151,9 +151,15 @@ dados reais: uma estacao faltando, ruido de coordenadas ou efeitos de
 borda perto de um poligono irregular podem distorcer a medida). Cancelar
 qualquer um dos campos individualmente volta a medir/estimar so aquele
 valor a partir da geometria; respondendo <i>Nao</i> à pergunta inicial,
-tudo e medido/estimado automaticamente, como antes. Camadas geradas pelo
-<b>Design > Generate Nodes/Shots</b> ja guardam azimute e espacamento
-usados automaticamente, sem perguntar de novo.</p>
+tudo e medido/estimado automaticamente, como antes. Ao carregar
+especificamente a camada <b>Shots</b> (e so ela), o programa tambem
+pergunta o <b>numero de fontes</b> (flip-flop/flip-flap-flop) usado na
+aquisicao dessa camada -- esse valor e o que aparece como "Numero de
+fontes" na secao Shots do <b>Survey Report</b>; se voce nao informar,
+o relatorio usa o padrao configurado em <i>Shots Grid (Design)</i>.
+Camadas geradas pelo <b>Design > Generate Nodes/Shots</b> ja guardam
+azimute, espacamento e (no caso de Shots) numero de fontes usados
+automaticamente, sem perguntar de novo.</p>
 
 <h3>Menu Edit</h3>
 <p>Selecionar, deletar, mover e listar pontos de qualquer camada de
@@ -166,7 +172,12 @@ qualquer camada de pontos que estiver carregada naquele momento (nodes,
 shots, sail, grid, etc.), nao so 3 fixas. <b>Essa escolha e
 persistente</b> (fica valendo ate voce trocar aqui de novo) -- e o UNICO
 lugar onde a camada e escolhida; o Select (proximo item) nao pergunta
-mais isso toda vez. Trocar de camada aqui limpa a selecao atual.</li>
+mais isso toda vez. Trocar de camada aqui limpa a selecao atual.
+<b>Fold Map</b> tambem aparece nessa lista quando esta carregado, so pra
+consistencia com o combo do <i>Select Area</i> (barra de ferramentas) --
+mas e uma camada de poligonos, entao Select/Delete/Move/List (que so
+entendem pontos) mostram um aviso e nao fazem nada se voce escolhe-lo
+aqui; pra inspecionar bins de fold, use o <i>Select Area</i>.</li>
 <li><b>Select</b> (barra de ferramentas <b>e</b> menu <b>Select</b>):
 pergunta se a selecao vai ser por <b>Point</b> (clique perto de um ponto,
 alternando ele dentro/fora da selecao), <b>Rectangle</b> (arraste um
@@ -520,14 +531,21 @@ robusta a estacoes faltando ou ruido de coordenadas. O relatorio marca,
 pra cada camada, se o azimute e o espacamento X/Y usados foram
 "informados" ou "medidos/estimados".</p>
 Para nodes: area do poligono (<i>pol2</i>), numero de nodes,
-<b>densidade de nodes (nodes/km&sup2;)</b>, espacamento X/Y, numero de
-linhas, <b>numero maximo e minimo de nodes por linha</b>, km total e
-comprimento medio das linhas. Para Fontes (shots): os mesmos itens
-(poligono <i>polshot</i>, densidade em shots/km&sup2;, maximo/minimo de
-shots por linha), mais o <b>tempo de contaminacao</b> (= "pop", intervalo
-real entre disparos, dividido pela velocidade do navio) -- sem o tempo
-estimado de navegacao (que fica concentrado na secao de Sail Lines, ja
-que e o navio que efetivamente navega). Para Sail Lines: numero de
+<b>densidade de nodes (nodes/km&sup2;)</b>, a <b>direcao da linha de
+receptores (azimute)</b> -- "informado" ou "estimado", igual as demais
+secoes -- espacamento X/Y, numero de linhas, <b>numero maximo e minimo de
+nodes por linha</b>, km total e comprimento medio das linhas. Para Fontes
+(shots): os mesmos itens (poligono <i>polshot</i>, densidade em
+shots/km&sup2;, a <b>direcao da linha de tiro (azimute)</b>, maximo/minimo
+de shots por linha), mais o <b>numero de fontes</b> (flip-flop/
+flip-flap-flop) -- o valor informado ao carregar a camada Shots pelo menu
+Layers, ou ja conhecido de uma camada gerada pelo <i>Design > Generate
+Shots</i>; quando nenhum dos dois esta disponivel, usa o padrao
+configurado em <i>Shots Grid (Design)</i>, e o relatorio indica qual das
+duas origens foi usada -- mais o <b>tempo de contaminacao</b> (= "pop",
+intervalo real entre disparos, dividido pela velocidade do navio) -- sem o
+tempo estimado de navegacao (que fica concentrado na secao de Sail Lines,
+ja que e o navio que efetivamente navega). Para Sail Lines: numero de
 pontos, espacamento X/Y, numero de linhas, km total e comprimento medio
 (sem area de poligono, ja que reaproveita o poligono de Shots), mais o
 tempo total navegando as sail lines, o numero de mudancas de linha, o
@@ -885,6 +903,15 @@ class MainWindow(QMainWindow):
         self.shotsAzimuth = None
         self.shotsDx = None
         self.shotsDy = None
+        # Number of sources (flip-flop/flip-flap-flop) actually used by
+        # the currently loaded 'shots' layer -- session-only, like the
+        # azimuth/dx/dy above. Set either when the layer is generated
+        # (Design > Generate Shots, which already knows this exactly) or
+        # when it's loaded manually via the Layers menu and the user
+        # answers _askLineGeometry's "number of sources" question. Falls
+        # back to the Design default (self.shotsDesignNSources) in the
+        # Survey Report when still None.
+        self.shotsNSources = None
         self.sailAzimuth = None
         self.sailDx = None
         self.sailDy = None
@@ -2394,7 +2421,8 @@ class MainWindow(QMainWindow):
              self.replaceLayerInLay('shots', layer)
              self.actShowShotsLayer.setChecked(True)
              self.showVisibleMapLayers()
-             self.shotsAzimuth, self.shotsDx, self.shotsDy = self._askLineGeometry("shots", "LAYER LOADED!")
+             self.shotsAzimuth, self.shotsDx, self.shotsDy, self.shotsNSources = self._askLineGeometry(
+                 "shots", "LAYER LOADED!", ask_n_sources=True)
              QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile loaded")
            else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Shot shapefile NOT loaded")
@@ -2495,7 +2523,8 @@ class MainWindow(QMainWindow):
              self.replaceLayerInLay('shots', layer)
              self.actShowShotsLayer.setChecked(True)
              self.showVisibleMapLayers()
-             self.shotsAzimuth, self.shotsDx, self.shotsDy = self._askLineGeometry("shots", "LAYER LOADED!")
+             self.shotsAzimuth, self.shotsDx, self.shotsDy, self.shotsNSources = self._askLineGeometry(
+                 "shots", "LAYER LOADED!", ask_n_sources=True)
              QMessageBox.about(self, "LAYER LOADED!", "Shots txt layer  loaded")
            else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Shots txt-delimited NOT loaded")
@@ -3477,7 +3506,7 @@ class MainWindow(QMainWindow):
         QMainWindow.resizeEvent(self, event)
         self._positionLogo()
 
-    def _askLineGeometry(self, friendly_name, title):
+    def _askLineGeometry(self, friendly_name, title, ask_n_sources=False):
         """ Ask, right after a nodes/shots/sail layer is loaded manually
         (Layers menu), whether to enter the real design azimuth and X/Y
         spacing directly, instead of letting the Survey Report try to
@@ -3493,12 +3522,18 @@ class MainWindow(QMainWindow):
         that specific field's dialog (in which case just that value
         falls back to automatic measurement/estimation in
         _layerLineStats). Layers generated by Design > Generate Nodes/Shots
-        already know these values exactly and don't call this. """
+        already know these values exactly and don't call this.
+
+        If ask_n_sources is True (shots only), also asks for the number
+        of sources (flip-flop/flip-flap-flop) actually used to acquire
+        this layer, and a 4th value, n_sources, is returned (int, or
+        None if declined/canceled) -- used by the Survey Report instead
+        of the Design (forward-looking) default. """
         reply = QMessageBox.question(self, title,
             "Quer entrar com o azimute e o espacamento X/Y das linhas de %s?" % friendly_name,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
-            return None, None, None
+            return (None, None, None, None) if ask_n_sources else (None, None, None)
 
         azimuth, ok1 = QInputDialog.getDouble(self, title,
             "Direcao das linhas de %s (azimute, graus, 0 = Norte):" % friendly_name,
@@ -3515,7 +3550,15 @@ class MainWindow(QMainWindow):
             50.0, 0.01, 100000.0, 2)
         dy = dy if ok3 else None
 
-        return azimuth, dx, dy
+        if not ask_n_sources:
+            return azimuth, dx, dy
+
+        n_sources, ok4 = QInputDialog.getInt(self, title,
+            "Numero de fontes (flip-flop/flip-flap-flop) de %s:" % friendly_name,
+            self.shotsDesignNSources, 1, 6, 1)
+        n_sources = n_sources if ok4 else None
+
+        return azimuth, dx, dy, n_sources
 
     def showXY( self, p ):
        """ SLOT. Show coordinates, rounded to 1 decimal place """
@@ -3611,7 +3654,15 @@ class MainWindow(QMainWindow):
         Active Layer submenu right before it's displayed, from whatever
         point layers (nodes/shots/sail/grid/...) are loaded at that
         moment, so it always offers exactly what's actually available
-        rather than a fixed nodes/shots/sail list. """
+        rather than a fixed nodes/shots/sail list. Also lists 'fold_map'
+        (if loaded) for consistency with the Select Area toolbar combo,
+        which already offers Nodes/Shots/Fold Map -- but Select/Delete/
+        Move/List are genuinely point-only throughout this whole Edit
+        pipeline (geom.asPoint() everywhere), so picking Fold Map here
+        just makes it the active layer; using it is guarded/blocked with
+        a message in editSelectMode/deleteEditSelection/
+        applyMoveSelection/listEditSelection below, same as a layer that
+        isn't loaded. """
         self.editActiveLayerMenu.clear()
         for act in list(self.editActiveLayerGroup.actions()):
             self.editActiveLayerGroup.removeAction(act)
@@ -3620,15 +3671,22 @@ class MainWindow(QMainWindow):
         point_layers = [x for x in lay
             if isinstance(x, QgsVectorLayer) and x.isValid()
             and x.geometryType() == QgsWkbTypes.PointGeometry]
-        if not point_layers:
+        fold_layer = next((x for x in lay if x.name() == 'fold_map' and x.isValid()), None)
+        offered_layers = point_layers + ([fold_layer] if fold_layer else [])
+        if not offered_layers:
             none_act = self.editActiveLayerMenu.addAction("(no point layer loaded)")
             none_act.setEnabled(False)
             return
 
-        for layer in point_layers:
+        for layer in offered_layers:
             name = layer.name()
+            is_fold = (name == 'fold_map')
             act = QAction(name, self, checkable=True)
-            act.setStatusTip('Select/Delete/Move/List in Edit act on the %s layer' % name)
+            if is_fold:
+                act.setStatusTip("Fold Map is a polygon (bin) layer -- listed here for reference only; "
+                    "Select/Delete/Move/List are point-only and don't work on it")
+            else:
+                act.setStatusTip('Select/Delete/Move/List in Edit act on the %s layer' % name)
             act.setChecked(name == self.editActiveLayer)
             act.triggered.connect(lambda checked, k=name: self.setEditActiveLayer(k))
             self.editActiveLayerGroup.addAction(act)
@@ -3650,6 +3708,19 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Select",
                 "'%s' is not loaded -- pick a loaded layer first in Edit > Active Layer."
                 % self.editActiveLayer)
+            self.editSelectAction.setChecked(False)
+            return
+        if layer.geometryType() != QgsWkbTypes.PointGeometry:
+            # Fold Map is offered in Active Layer for consistency with the
+            # Select Area toolbar combo (see _rebuildEditActiveLayerMenu),
+            # but every step from here on (Point/Rectangle/Circle select,
+            # Delete, Move, List) assumes point geometry -- guard it here
+            # rather than let it silently misbehave on a polygon layer.
+            QMessageBox.information(self, "Select",
+                "'%s' e uma camada de poligonos -- Select/Delete/Move/List "
+                "so funcionam em camadas de pontos (nodes/shots/sail/etc). "
+                "Pra inspecionar bins de Fold Map, use Select Area na barra "
+                "de ferramentas." % self.editActiveLayer)
             self.editSelectAction.setChecked(False)
             return
 
@@ -4932,6 +5003,7 @@ class MainWindow(QMainWindow):
         self.shotsAzimuth = azimuth
         self.shotsDx = dx
         self.shotsDy = dy
+        self.shotsNSources = n_sources
 
         n_lines_out = len(set(r[3] for r in rows))
         extra_note = ""
@@ -5332,6 +5404,7 @@ class MainWindow(QMainWindow):
             theta = math.radians(azimuth)
             u = (math.sin(theta), math.cos(theta))
             azimuth_source = 'informado'
+            azimuth_deg = azimuth % 360.0
         else:
             # bootstrap only: estimate direction from the file's own 'l'
             # grouping's longest line. Final line count/stats below are
@@ -5352,6 +5425,10 @@ class MainWindow(QMainWindow):
                     best_len = length
                     u = (dx_e / length, dy_e / length) if length > 0 else (1.0, 0.0)
             azimuth_source = 'estimado'
+            # u = (sin(theta), cos(theta)) by construction (see the
+            # 'informado' branch above) -- recover theta (degrees, 0 =
+            # Norte, sentido horario) the same way, from the estimated u.
+            azimuth_deg = math.degrees(math.atan2(u[0], u[1])) % 360.0
         v = (u[1], -u[0])   # perpendicular to u
 
         # --- group points into physical lines GEOMETRICALLY: project
@@ -5439,6 +5516,7 @@ class MainWindow(QMainWindow):
             'n_points': n_points, 'n_lines': n_lines, 'total_km': total_km,
             'avg_length_km': avg_length_km, 'avg_dx': avg_dx, 'avg_dy': avg_dy,
             'max_pts_line': max_pts_line, 'min_pts_line': min_pts_line,
+            'azimuth_deg': azimuth_deg,
             'azimuth_source': azimuth_source, 'dx_source': dx_source, 'dy_source': dy_source,
             # per-line lengths (km), one per physical line, in spatial
             # (perpendicular-projection) order -- i.e. already in a
@@ -5567,6 +5645,15 @@ class MainWindow(QMainWindow):
             dys = "Y given" if stats.get('dy_source') == 'informado' else "Y measured"
             return " (%s; %s; %s)" % (az, dxs, dys)
 
+        def fmt_direction(stats):
+            # "Direcao da linha (azimute, 0 = Norte, sentido horario)",
+            # informed (entered via _askLineGeometry / Design generation)
+            # or estimated geometrically from the loaded layer.
+            if stats is None or stats.get('azimuth_deg') is None:
+                return "N/A"
+            src = "informado" if stats.get('azimuth_source') == 'informado' else "estimado"
+            return "%.1f&deg; (%s)" % (stats['azimuth_deg'], src)
+
         html = []
         if os.path.exists(self.logo_path):
             html.append(
@@ -5610,6 +5697,7 @@ class MainWindow(QMainWindow):
                 "<li>Nodes polygon area: %s km&sup2;</li>"
                 "<li>Number of nodes: %d</li>"
                 "<li>Node density: %s nodes/km&sup2;</li>"
+                "<li>Receiver line direction (azimuth): %s</li>"
                 "<li>Node spacing -- X axis (along line): %s m</li>"
                 "<li>Node spacing -- Y axis (between lines): %s m%s</li>"
                 "<li>Number of node lines: %d</li>"
@@ -5618,6 +5706,7 @@ class MainWindow(QMainWindow):
                 "<li>Average line length: %s km</li>"
                 "</ul>" % (fmt(nodes_area), nodes_stats['n_points'],
                            fmt_density(nodes_stats['n_points'], nodes_area),
+                           fmt_direction(nodes_stats),
                            fmt(nodes_stats['avg_dx']), fmt(nodes_stats['avg_dy']), source_note(nodes_stats),
                            nodes_stats['n_lines'],
                            fmt_int(nodes_stats['max_pts_line']), fmt_int(nodes_stats['min_pts_line']),
@@ -5632,10 +5721,24 @@ class MainWindow(QMainWindow):
             # speed), using the actual loaded shots layer's spacing
             contam_s = (shots_stats['avg_dx'] / speed_ms
                         if (shots_stats['avg_dx'] is not None and speed_ms) else None)
+            # Number of sources (flip-flop/flip-flap-flop) actually used
+            # by the loaded shots layer: self.shotsNSources when known
+            # (set when the layer was generated by Design > Generate
+            # Shots, or entered when loaded manually via the Layers
+            # menu), falling back to the Design (Computations) default
+            # otherwise, since that's the best available estimate.
+            if self.shotsNSources:
+                n_sources_used = self.shotsNSources
+                n_sources_note = "informado/gerado"
+            else:
+                n_sources_used = self.shotsDesignNSources
+                n_sources_note = "padrao de Design (Computations)"
             html.append("<ul>"
                 "<li>Shots polygon area: %s km&sup2;</li>"
                 "<li>Number of shots: %d</li>"
                 "<li>Shot density: %s shots/km&sup2;</li>"
+                "<li>Shot line direction (azimuth): %s</li>"
+                "<li>Number of sources (flip-flop/flip-flap-flop): %s (%s)</li>"
                 "<li>Shot spacing -- X axis (shot interval, pop): %s m</li>"
                 "<li>Shot spacing -- Y axis (between shot lines): %s m%s</li>"
                 "<li>Number of shot lines: %d</li>"
@@ -5645,6 +5748,8 @@ class MainWindow(QMainWindow):
                 "<li>Contamination time (pop / vessel speed): %s s</li>"
                 "</ul>" % (fmt(shots_area), shots_stats['n_points'],
                            fmt_density(shots_stats['n_points'], shots_area),
+                           fmt_direction(shots_stats),
+                           fmt_int(n_sources_used), n_sources_note,
                            fmt(shots_stats['avg_dx']), fmt(shots_stats['avg_dy']), source_note(shots_stats),
                            shots_stats['n_lines'],
                            fmt_int(shots_stats['max_pts_line']), fmt_int(shots_stats['min_pts_line']),
