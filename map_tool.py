@@ -5,7 +5,8 @@ from qgis.gui import QgsMapToolIdentify
 
 from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QColor
-from qgis.core import QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes
+from qgis.core import (QgsGeometry, QgsPointXY, QgsRectangle, QgsWkbTypes,
+                       QgsFeatureRequest, QgsSpatialIndex)
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
 import math
 
@@ -200,11 +201,20 @@ class PointPickTool(QgsMapToolEmitPoint):
     point_picked; this tool just reports which feature, if any, was
     close enough to the click).
 
-    Picking is a simple nearest-feature search over the whole layer
-    (same style as this app's other map tools, e.g. RectSelectTool/
-    infoTool above), with a pixel-tolerance cutoff -- converted to map
-    units from the canvas's current scale -- so a click far from any
-    point picks nothing instead of always grabbing the nearest one. """
+    Picking is a nearest-feature search, with a pixel-tolerance cutoff
+    -- converted to map units from the canvas's current scale -- so a
+    click far from any point picks nothing instead of always grabbing
+    the nearest one. The search itself is pre-filtered to the small
+    bounding box around the click (+/- tol) using a QgsSpatialIndex
+    (a real in-memory R-tree, built once per layer and cached -- see
+    setLayer/_spatialIndex) instead of scanning every feature in the
+    layer -- important on a big shots layer (tens of thousands of
+    points), where a full per-click scan was the main reason
+    single-point selection felt slow. A plain QgsFeatureRequest.
+    setFilterRect() alone turned out to still cost roughly O(total
+    features) in practice for this app's delimited-text layers, so the
+    index is built and owned here rather than relied on from the
+    provider. """
 
     # emits (picked feature's fid, or None; whether Ctrl was held) --
     # ctrl_held is used by Edit's Select Pt to know whether to keep the
@@ -217,8 +227,18 @@ class PointPickTool(QgsMapToolEmitPoint):
         self.canvas = canvas
         QgsMapToolEmitPoint.__init__(self, canvas)
         self.layer = None
+        self._index = None
 
     def setLayer(self, layer):
+        # Rebuild the cached index only when the layer object actually
+        # changes (Delete/Move/Undo/reload always hand in a brand-new
+        # QgsVectorLayer even when the name is unchanged, and Edit's
+        # Active Layer switch calls setLayer with a different layer) --
+        # calling setLayer again with the SAME layer object (e.g. Edit's
+        # Select re-picking Point mode without anything having changed)
+        # keeps the existing index instead of rebuilding for nothing.
+        if layer is not self.layer:
+            self._index = None
         self.layer = layer
 
     def canvasReleaseEvent(self, e):
@@ -229,9 +249,25 @@ class PointPickTool(QgsMapToolEmitPoint):
         click_pt = self.toMapCoordinates(e.pos())
         tol = self.PICK_TOLERANCE_PX * self.canvas.mapUnitsPerPixel()
 
+        if self._index is None:
+            index = QgsSpatialIndex()
+            for f in self.layer.getFeatures():
+                geom = f.geometry()
+                if geom and not geom.isEmpty():
+                    index.insertFeature(f)
+            self._index = index
+
+        bbox = QgsRectangle(click_pt.x() - tol, click_pt.y() - tol,
+                             click_pt.x() + tol, click_pt.y() + tol)
+        candidate_ids = self._index.intersects(bbox)
+
         best_fid = None
         best_dist = None
-        for feat in self.layer.getFeatures():
+        if not candidate_ids:
+            self.point_picked.emit(None, ctrl_held)
+            return
+        request = QgsFeatureRequest().setFilterFids(candidate_ids)
+        for feat in self.layer.getFeatures(request):
             geom = feat.geometry()
             if not geom or geom.isEmpty():
                 continue
@@ -283,8 +319,14 @@ class MoveSelectionTool(QgsMapToolEmitPoint):
         dx = current.x() - self.start_point.x()
         dy = current.y() - self.start_point.y()
         self.rubberband.reset(QgsWkbTypes.PointGeometry)
-        for p in self.points:
-            self.rubberband.addPoint(QgsPointXY(p.x() + dx, p.y() + dy), True)
+        # Same batching as the Edit selection highlight (mapMenu.py's
+        # _refreshEditSelectionHighlight): doUpdate=True on every point
+        # forces a repaint per point, which -- called on every mouse-move
+        # while dragging a big selection -- made the drag preview crawl.
+        # Only the last point needs to trigger the repaint.
+        n = len(self.points)
+        for i, p in enumerate(self.points):
+            self.rubberband.addPoint(QgsPointXY(p.x() + dx, p.y() + dy), i == n - 1)
 
     def canvasReleaseEvent(self, e):
         if self.start_point is None:

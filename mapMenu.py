@@ -13,7 +13,7 @@ from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdent
 from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRasterLayer, QgsRaster,
                        QgsDistanceArea,QgsColorRampShader,QgsRasterShader,
                        QgsMarkerSymbol,QgsSingleSymbolRenderer,QgsSingleBandPseudoColorRenderer,
-                       QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,
+                       QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,QgsFeatureRequest,
                        QgsFillSymbol,QgsRendererRange,QgsGraduatedSymbolRenderer,
                        QgsSimpleFillSymbolLayer,
                        QgsWkbTypes)
@@ -70,12 +70,20 @@ azimute (graus) entre eles.</li>
 <li><b>Info tool</b> -- clique numa feicao pra ver seus atributos
 (linha/estacao, X/Y).</li>
 <li><b>Select</b> -- ferramenta interativa de selecao (tambem no menu
-<b>Select</b>; ver secao do menu Edit abaixo): pergunta se e por Point,
-Rectangle ou Circle, e ativa a ferramenta correspondente. Mover a selecao
-arrastando no mapa (<i>Move Selected</i>) fica no menu de botao direito,
-depois de ja ter alguma coisa selecionada.</li>
+<b>Select</b>; ver secao do menu Edit abaixo): pergunta se e por
+<b>Point</b>, <b>Rectangle</b> ou <b>Circle</b>, e ativa a ferramenta
+correspondente pra selecionar pontos da camada ativa (<i>Edit > Active
+Layer</i> -- essa escolha e persistente: uma vez definida, vale pra
+quantos Select forem usados depois, sem perguntar de novo). Mover a
+selecao arrastando no mapa (<i>Move Selected</i>) fica no menu de botao
+direito, depois de ja ter alguma coisa selecionada.</li>
 <li><b>Deselect</b> -- limpa a selecao atual do Edit (mesma coisa que
 Edit > Clear Selection).</li>
+<li><b>Undo</b> (tambem no menu <b>Select</b>) -- desfaz a ultima edicao
+(Delete ou Move) feita pelo Edit, restaurando o arquivo da camada pra
+como estava antes. So um nivel: desfaz so a edicao mais recente. Logo
+apos um Delete/Move, um popup com <b>Save</b>/<b>Discard</b> ja oferece
+essa mesma opcao na hora (ver secao do menu Edit).</li>
 <li><b>Calculate Nodes</b> / <b>Calculate Shots</b> / <b>Shooting
 Diagram</b> / <b>Fold Map</b> / <b>Survey Report</b> -- no canto direito
 da barra, sao atalhos de um clique pros mesmos <i>Design > Generate
@@ -119,13 +127,17 @@ tudo e medido/estimado automaticamente, como antes. Camadas geradas pelo
 usados automaticamente, sem perguntar de novo.</p>
 
 <h3>Menu Edit</h3>
-<p>Selecionar, deletar, mover e listar pontos das camadas <i>nodes</i>,
-<i>shots</i> ou <i>sail</i> -- diretamente no mapa. Fluxo de uso:</p>
+<p>Selecionar, deletar, mover e listar pontos de qualquer camada de
+pontos carregada (<i>nodes</i>, <i>shots</i>, <i>sail</i>, <i>grid</i>,
+etc.) -- diretamente no mapa. Fluxo de uso:</p>
 <ol>
-<li><b>Active Layer</b> (Edit > Active Layer): escolha primeiro em qual
-camada (Nodes, Shots ou Sail) as ferramentas de selecao/Delete/Move/List
-vao atuar. So uma de cada vez -- trocar de camada limpa a selecao
-atual.</li>
+<li><b>Active Layer</b> (Edit > Active Layer): escolhe <b>de qual camada</b>
+Select/Delete/Move/List vao atuar -- a lista e montada na hora, com
+qualquer camada de pontos que estiver carregada naquele momento (nodes,
+shots, sail, grid, etc.), nao so 3 fixas. <b>Essa escolha e
+persistente</b> (fica valendo ate voce trocar aqui de novo) -- e o UNICO
+lugar onde a camada e escolhida; o Select (proximo item) nao pergunta
+mais isso toda vez. Trocar de camada aqui limpa a selecao atual.</li>
 <li><b>Select</b> (barra de ferramentas <b>e</b> menu <b>Select</b>):
 pergunta se a selecao vai ser por <b>Point</b> (clique perto de um ponto,
 alternando ele dentro/fora da selecao), <b>Rectangle</b> (arraste um
@@ -144,15 +156,32 @@ depois de ja ter uma selecao): arraste em qualquer lugar do mapa (nao
 precisa comecar exatamente em cima de um ponto selecionado) -- o
 deslocamento do arrasto e aplicado a <b>todos</b> os pontos selecionados
 ao soltar o botao. Uma previa (marcadores laranja) e mostrada durante o
-arrasto.</li>
+arrasto. Ao soltar, abre o mesmo popup de <b>Save</b>/<b>Discard</b> que o
+Delete Selected (ver abaixo).</li>
 <li><b>Delete Selected</b> (menu Edit): apaga os pontos selecionados,
-depois de confirmar. <b>Nao pode ser desfeito.</b></li>
+depois de confirmar -- e, logo em seguida, abre um popup com
+<b>Save</b>/<b>Discard</b> (ver abaixo) pra manter ou descartar a
+edicao.</li>
 <li><b>List Selected...</b> (menu Edit): abre uma janela com uma tabela
 (Linha, Estacao, X, Y) dos pontos selecionados, ordenada por
 Linha/Estacao.</li>
 <li><b>Clear Selection</b> (menu Edit, menu Select <b>e</b> barra de
 ferramentas -- botao <b>Deselect</b>): limpa a selecao atual sem alterar
 nada nos dados.</li>
+<li><b>Undo</b> (barra de ferramentas <b>e</b> menu <b>Select</b>):
+desfaz o Delete ou Move mais recente, restaurando o arquivo da camada
+afetada pra como estava logo antes -- so um nivel (a proxima edicao
+substitui o que dava pra desfazer). Faz a mesma coisa que clicar em
+<b>Discard</b> no popup de Save/Discard (proximo item), mas pode ser
+usado depois, a qualquer momento antes da proxima edicao -- nao so no
+instante em que o popup aparece.</li>
+<li><b>Save / Discard</b> (popup que aparece logo apos um Delete ou Move
+bem sucedido): <b>Save</b> so fecha o popup e mantem a edicao (o arquivo
+ja foi reescrito); <b>Discard</b> desfaz a edicao na hora, restaurando o
+arquivo da camada pra como estava antes -- e o mesmo que usar o Undo
+logo em seguida. So aparece quando ha um arquivo original pra restaurar
+(veja a nota sobre "Salvar como" no fim desta secao); quando nao ha, o
+popup vira uma mensagem informativa simples, sem Save/Discard.</li>
 <li>Enquanto houver pontos selecionados, <b>clique com o botao direito do
 mouse</b> em <b>qualquer lugar do mapa</b> (nao so nas barras/menus --
 funciona em cima do mapa mesmo, onde a selecao realmente esta) pra abrir
@@ -168,10 +197,12 @@ Nodes/Shots</i>) e recarregam a camada automaticamente -- sem pedir
 confirmacao de "Salvar como", exceto quando esse arquivo de origem nao
 pode ser identificado com seguranca (por exemplo, uma camada carregada de
 um shapefile), caso em que um dialogo normal de "Salvar como" e aberto
-pra nao sobrescrever um arquivo em formato diferente. Depois de qualquer
-Delete/Move bem sucedido a selecao e limpa automaticamente (a camada
-recarregada tem pontos "novos" pro QGIS) -- selecione de novo se precisar
-continuar editando.</p>
+pra nao sobrescrever um arquivo em formato diferente (e nesse caso o
+<b>Undo</b> tambem nao fica disponivel pra essa edicao especifica, ja que
+nao ha um arquivo original pra restaurar). Depois de qualquer Delete/Move
+bem sucedido a selecao e limpa automaticamente (a camada recarregada tem
+pontos "novos" pro QGIS) -- selecione de novo se precisar continuar
+editando.</p>
 
 <h3>Menu View</h3>
 <p>Checkboxes pra mostrar/esconder cada camada carregada: nodes, shots,
@@ -603,6 +634,24 @@ class MainWindow(QMainWindow):
         self.editSelectedFids = set()
         self.editSelectionRubberband = None
         self._editListWindow = None
+        # single-level undo: {'layer_name', 'path', 'content'} snapshot
+        # of a layer's .txt file taken right before the last in-place
+        # Delete/Move rewrite, or None if there's nothing to undo (e.g.
+        # nothing edited yet, or the last edit went through a "Save as"
+        # dialog instead of an in-place rewrite -- see _captureUndoState)
+        self.editUndoState = None
+        # Cache of a QgsSpatialIndex (proper in-memory R-tree, same tool
+        # already used by the CMP/pairs calculation elsewhere in this
+        # app) built over the active layer's features, so Rect/Circle
+        # select on a big layer (shots) don't pay an O(total features)
+        # cost on every single drag -- only once per layer object. Keyed
+        # by object identity (editSpatialIndexLayer), so it stays valid
+        # across repeated selections and is automatically rebuilt (not
+        # reused) whenever the layer is swapped for a new object, which
+        # is exactly what happens on Delete/Move/Undo/reload or when
+        # Active Layer is changed -- see _getEditSpatialIndex.
+        self.editSpatialIndex = None
+        self.editSpatialIndexLayer = None
 
         self._loadParams()
 
@@ -880,18 +929,17 @@ class MainWindow(QMainWindow):
         # that don't need a canvas tool of their own.
         editMenu = menubar.addMenu('&Edit')
 
-        editActiveLayerMenu = QMenu('Active Layer', self)
-        editLayerGroup = QActionGroup(self)
+        # Rebuilt on every aboutToShow (see _rebuildEditActiveLayerMenu)
+        # from whatever point layers are actually loaded at that moment
+        # -- not just a fixed nodes/shots/sail list -- so this is the
+        # ONE place the Edit/Select active layer is chosen; it's sticky
+        # (picked here, stays until changed here again) rather than
+        # being asked on every use of Select.
+        self.editActiveLayerMenu = QMenu('Active Layer', self)
+        self.editActiveLayerGroup = QActionGroup(self)
         self.editActiveLayerActs = {}
-        for layer_key, layer_label in (('nodes', 'Nodes'), ('shots', 'Shots'), ('sail', 'Sail')):
-            act = QAction(layer_label, self, checkable=True)
-            act.setStatusTip('Select/Delete/Move/List in Edit act on the %s layer' % layer_label)
-            act.setChecked(layer_key == self.editActiveLayer)
-            act.triggered.connect(lambda checked, k=layer_key: self.setEditActiveLayer(k))
-            editLayerGroup.addAction(act)
-            editActiveLayerMenu.addAction(act)
-            self.editActiveLayerActs[layer_key] = act
-        editMenu.addMenu(editActiveLayerMenu)
+        self.editActiveLayerMenu.aboutToShow.connect(self._rebuildEditActiveLayerMenu)
+        editMenu.addMenu(self.editActiveLayerMenu)
 
         editMenu.addSeparator()
 
@@ -1485,6 +1533,16 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.actionDeselect)
         self.actionDeselect.triggered.connect(self.clearEditSelection)
 
+        # Undo -- reverts the single most recent Delete/Move (restores
+        # the active layer's file to how it was right before that edit,
+        # and reloads it). No dedicated icon requested for this one yet,
+        # so a plain text button.
+        self.actionUndoEdit = QAction("Undo", self)
+        self.actionUndoEdit.setStatusTip('Undo the last Delete/Move made via Edit '
+            '(restores that layer\'s file to before the edit)')
+        self.toolbar.addAction(self.actionUndoEdit)
+        self.actionUndoEdit.triggered.connect(self.undoLastEdit)
+
         # Populate the "Select" menu (created earlier, right after Edit,
         # so its position in the menu bar comes before View/Preferences/
         # etc.) with these same QAction instances -- same objects as the
@@ -1492,6 +1550,7 @@ class MainWindow(QMainWindow):
         # both in sync.
         self.selectMenu.addAction(self.editSelectAction)
         self.selectMenu.addAction(self.actionDeselect)
+        self.selectMenu.addAction(self.actionUndoEdit)
 
         # Right-aligned shortcuts: one-click Design > Generate Nodes/Shots/
         # Shooting Diagram and Computations > Fold Map/Survey Report,
@@ -2903,32 +2962,77 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def setEditActiveLayer(self, layer_key):
-        """ SLOT. Edit > Active Layer > Nodes/Shots/Sail. """
+        """ SLOT. Edit > Active Layer > (whatever point layers are
+        loaded -- see _rebuildEditActiveLayerMenu). This is the ONE
+        place the active layer is chosen: it's sticky, staying in
+        effect across as many uses of Select as you like until you
+        change it here again. """
         if layer_key == self.editActiveLayer:
             return
         self.editActiveLayer = layer_key
         self.editSelectedFids = set()
+        act = self.editActiveLayerActs.get(layer_key)
+        if act is not None:
+            act.setChecked(True)
         layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
         self.tool_edit_click_select.setLayer(layer)
         self._refreshEditSelectionHighlight()
 
+    def _rebuildEditActiveLayerMenu(self):
+        """ SLOT for editActiveLayerMenu.aboutToShow -- rebuilds the
+        Active Layer submenu right before it's displayed, from whatever
+        point layers (nodes/shots/sail/grid/...) are loaded at that
+        moment, so it always offers exactly what's actually available
+        rather than a fixed nodes/shots/sail list. """
+        self.editActiveLayerMenu.clear()
+        for act in list(self.editActiveLayerGroup.actions()):
+            self.editActiveLayerGroup.removeAction(act)
+        self.editActiveLayerActs = {}
+
+        point_layers = [x for x in lay
+            if isinstance(x, QgsVectorLayer) and x.isValid()
+            and x.geometryType() == QgsWkbTypes.PointGeometry]
+        if not point_layers:
+            none_act = self.editActiveLayerMenu.addAction("(no point layer loaded)")
+            none_act.setEnabled(False)
+            return
+
+        for layer in point_layers:
+            name = layer.name()
+            act = QAction(name, self, checkable=True)
+            act.setStatusTip('Select/Delete/Move/List in Edit act on the %s layer' % name)
+            act.setChecked(name == self.editActiveLayer)
+            act.triggered.connect(lambda checked, k=name: self.setEditActiveLayer(k))
+            self.editActiveLayerGroup.addAction(act)
+            self.editActiveLayerMenu.addAction(act)
+            self.editActiveLayerActs[name] = act
+
     def editSelectMode(self):
         """ SLOT for the "Select" toolbar/menu action -- asks whether to
-        select by Point, Rectangle or Circle, then activates the
-        matching map tool. Canceling the chooser just un-checks the
-        button again (no tool change). """
-        choice, ok = QInputDialog.getItem(self, "Select",
+        select by Point, Rectangle or Circle, for whatever layer is
+        currently the Active Layer (Edit > Active Layer -- sticky, not
+        asked here every time; see setEditActiveLayer). Canceling the
+        chooser, or the active layer not actually being loaded, just
+        un-checks the button again (no tool change). """
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if layer is None or not layer.isValid():
+            QMessageBox.information(self, "Select",
+                "'%s' is not loaded -- pick a loaded layer first in Edit > Active Layer."
+                % self.editActiveLayer)
+            self.editSelectAction.setChecked(False)
+            return
+
+        shape_choice, ok = QInputDialog.getItem(self, "Select",
             "Selecionar pontos de '%s' por:" % self.editActiveLayer,
             ["Point", "Rectangle", "Circle"], 1, False)
         if not ok:
             self.editSelectAction.setChecked(False)
             return
 
-        if choice == "Point":
-            layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        if shape_choice == "Point":
             self.tool_edit_click_select.setLayer(layer)
             self.map_canvas.setMapTool(self.tool_edit_click_select)
-        elif choice == "Circle":
+        elif shape_choice == "Circle":
             self.map_canvas.setMapTool(self.tool_edit_circle_select)
         else:
             self.map_canvas.setMapTool(self.tool_edit_rect_select)
@@ -2947,20 +3051,62 @@ class MainWindow(QMainWindow):
         self._updateMoveToolPoints()
         self.map_canvas.setMapTool(self.tool_edit_move)
 
+    def _getEditSpatialIndex(self, layer):
+        """ Returns a QgsSpatialIndex (in-memory R-tree -- the same tool
+        already used elsewhere in this app for the CMP/pairs
+        calculation) over `layer`'s features, building it once and
+        reusing it across repeated selections.
+
+        This exists because relying on QgsFeatureRequest.setFilterRect()
+        alone turned out to still cost roughly O(total features in the
+        layer) for delimited-text layers in practice -- fine for nodes
+        (fast), but still slow for shots (many more points), even
+        though only a handful end up inside the rectangle/circle. A
+        real R-tree we build and own ourselves doesn't depend on the
+        provider's own filtering actually being fast.
+
+        Cached by object identity (editSpatialIndexLayer) -- Delete/
+        Move/Undo/reload always produce a brand-new QgsVectorLayer
+        object even when the name is unchanged, and switching Active
+        Layer changes which layer object is passed in, so a plain
+        identity check is enough to know the cached index is stale and
+        needs rebuilding; nothing needs to invalidate it by hand. """
+        if layer is self.editSpatialIndexLayer and self.editSpatialIndex is not None:
+            return self.editSpatialIndex
+        index = QgsSpatialIndex()
+        for f in layer.getFeatures():
+            geom = f.geometry()
+            if geom and not geom.isEmpty():
+                index.insertFeature(f)
+        self.editSpatialIndex = index
+        self.editSpatialIndexLayer = layer
+        return index
+
     def onEditRectSelected(self, rect, ctrl_held=False):
         """ SLOT for tool_edit_rect_select.area_selected -- adds every
         point of the active layer inside `rect` to the running
         selection. By default the tool then turns itself off (one
         rectangle = one selection, same idea as Select Area) -- hold
-        Ctrl while dragging to keep it active and accumulate more. """
+        Ctrl while dragging to keep it active and accumulate more.
+
+        Uses a cached QgsSpatialIndex (see _getEditSpatialIndex) to
+        find candidate fids in the rectangle's neighborhood without
+        scanning every feature in the layer, then fetches just those
+        candidates by fid and does the exact containment check --
+        what keeps this fast on a big shots layer (tens of thousands
+        of points) instead of a full linear scan on every drag. """
         layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
         if layer is None or not layer.isValid():
             QMessageBox.information(self, "Edit", "'%s' layer is not loaded." % self.editActiveLayer)
             return
-        for f in layer.getFeatures():
-            geom = f.geometry()
-            if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
-                self.editSelectedFids.add(f.id())
+        index = self._getEditSpatialIndex(layer)
+        candidate_ids = index.intersects(rect)
+        if candidate_ids:
+            request = QgsFeatureRequest().setFilterFids(candidate_ids)
+            for f in layer.getFeatures(request):
+                geom = f.geometry()
+                if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
+                    self.editSelectedFids.add(f.id())
         self._refreshEditSelectionHighlight()
         if not ctrl_held:
             self._disableEditSelectTools()
@@ -2984,21 +3130,33 @@ class MainWindow(QMainWindow):
         """ SLOT for tool_edit_circle_select.circle_selected -- adds
         every point of the active layer within `radius` of `center` to
         the running selection. Same one-shot-unless-Ctrl behavior as
-        onEditRectSelected/onEditPointPicked. """
+        onEditRectSelected/onEditPointPicked.
+
+        Same spatial-index shortcut as onEditRectSelected: first prune
+        to the circle's bounding square using the cached QgsSpatialIndex
+        (_getEditSpatialIndex), then do the exact in-circle distance
+        check only on that much smaller candidate set -- avoids a
+        full-layer scan on every drag. """
         layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
         if layer is None or not layer.isValid():
             QMessageBox.information(self, "Edit", "'%s' layer is not loaded." % self.editActiveLayer)
             return
         r2 = radius * radius
-        for f in layer.getFeatures():
-            geom = f.geometry()
-            if not geom or geom.isEmpty():
-                continue
-            pt = geom.asPoint()
-            dx = pt.x() - center.x()
-            dy = pt.y() - center.y()
-            if dx * dx + dy * dy <= r2:
-                self.editSelectedFids.add(f.id())
+        bbox = QgsRectangle(center.x() - radius, center.y() - radius,
+                             center.x() + radius, center.y() + radius)
+        index = self._getEditSpatialIndex(layer)
+        candidate_ids = index.intersects(bbox)
+        if candidate_ids:
+            request = QgsFeatureRequest().setFilterFids(candidate_ids)
+            for f in layer.getFeatures(request):
+                geom = f.geometry()
+                if not geom or geom.isEmpty():
+                    continue
+                pt = geom.asPoint()
+                dx = pt.x() - center.x()
+                dy = pt.y() - center.y()
+                if dx * dx + dy * dy <= r2:
+                    self.editSelectedFids.add(f.id())
         self._refreshEditSelectionHighlight()
         if not ctrl_held:
             self._disableEditSelectTools()
@@ -3012,6 +3170,27 @@ class MainWindow(QMainWindow):
         self.editSelectAction.setChecked(False)
         self.map_canvas.setMapTool(self.tool_pan)
         self.actionPan.setChecked(True)
+
+    def _selectedFeaturePoints(self):
+        """ Positions (QgsPointXY) of the currently selected features
+        in the active layer -- fetched directly by fid
+        (QgsFeatureRequest.setFilterFids), NOT by scanning every
+        feature in the layer. This is what _refreshEditSelectionHighlight
+        and _updateMoveToolPoints used to do (a full getFeatures() loop
+        checking "is this one selected?" for every point), which was
+        the main reason selecting on a big shots layer felt slow: every
+        selection action was doing multiple full-layer scans. Fetching
+        by fid is O(selected), not O(total), so this stays fast
+        regardless of how many thousands of shots are loaded. """
+        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
+        points = []
+        if layer is not None and self.editSelectedFids:
+            request = QgsFeatureRequest().setFilterFids(list(self.editSelectedFids))
+            for f in layer.getFeatures(request):
+                geom = f.geometry()
+                if geom and not geom.isEmpty():
+                    points.append(geom.asPoint())
+        return points
 
     def _refreshEditSelectionHighlight(self):
         """ Redraw the yellow selection-marker rubber band from
@@ -3027,28 +3206,24 @@ class MainWindow(QMainWindow):
             self.editSelectionRubberband.setIcon(QgsRubberBand.ICON_BOX)
         self.editSelectionRubberband.reset(QgsWkbTypes.PointGeometry)
 
-        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
-        if layer is not None and self.editSelectedFids:
-            for f in layer.getFeatures():
-                if f.id() in self.editSelectedFids:
-                    geom = f.geometry()
-                    if geom and not geom.isEmpty():
-                        self.editSelectionRubberband.addPoint(geom.asPoint(), True)
+        # addPoint's 2nd arg (doUpdate) forces the rubber band to
+        # recompute its geometry AND repaint the canvas right then --
+        # passing True for every point (the default) meant a full
+        # repaint per point, which is what made highlighting a big
+        # selection (thousands of shots) visibly slow on its own, on
+        # top of the feature lookups. Batch with doUpdate=False and
+        # only let the LAST point trigger the one recompute+repaint.
+        points = self._selectedFeaturePoints()
+        n = len(points)
+        for i, pt in enumerate(points):
+            self.editSelectionRubberband.addPoint(pt, i == n - 1)
 
         self.statusbar.showMessage(
             "Edit (%s): %d point(s) selected" % (self.editActiveLayer, len(self.editSelectedFids)))
         self._updateMoveToolPoints()
 
     def _updateMoveToolPoints(self):
-        layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
-        points = []
-        if layer is not None and self.editSelectedFids:
-            for f in layer.getFeatures():
-                if f.id() in self.editSelectedFids:
-                    geom = f.geometry()
-                    if geom and not geom.isEmpty():
-                        points.append(geom.asPoint())
-        self.tool_edit_move.setPoints(points)
+        self.tool_edit_move.setPoints(self._selectedFeaturePoints())
 
     def clearEditSelection(self):
         self.editSelectedFids = set()
@@ -3096,7 +3271,8 @@ class MainWindow(QMainWindow):
         n = len(self.editSelectedFids)
         reply = QMessageBox.question(self, "Delete Selected",
             "Delete %d selected point(s) from '%s'?\n\n"
-            "This rewrites the layer's file and cannot be undone." % (n, self.editActiveLayer),
+            "This rewrites the layer's file -- use Undo right after if you "
+            "change your mind." % (n, self.editActiveLayer),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
@@ -3116,12 +3292,13 @@ class MainWindow(QMainWindow):
             rows.append((pt.x(), pt.y(), int(s_val), int(l_val)))
 
         path = self._layerBackingPath(layer)
+        self._captureUndoState(self.editActiveLayer, path)
         saved = self._saveGridLayer(rows, self.editActiveLayer, self.editActiveLayer, "Edit",
             ask_save=(path is None), save_path=path)
         if saved:
             self.editSelectedFids = set()
             self._refreshEditSelectionHighlight()
-            QMessageBox.information(self, "Edit", "%d point(s) deleted from '%s'." % (n, self.editActiveLayer))
+            self._offerSaveOrDiscard("%d point(s) deleted from '%s'." % (n, self.editActiveLayer))
 
     def applyMoveSelection(self, dx, dy):
         """ SLOT for tool_edit_move.move_complete(dx, dy) -- applies the
@@ -3151,13 +3328,104 @@ class MainWindow(QMainWindow):
             rows.append((x, y, int(s_val), int(l_val)))
 
         path = self._layerBackingPath(layer)
+        self._captureUndoState(self.editActiveLayer, path)
         saved = self._saveGridLayer(rows, self.editActiveLayer, self.editActiveLayer, "Edit",
             ask_save=(path is None), save_path=path)
         if saved:
             self.editSelectedFids = set()
             self._refreshEditSelectionHighlight()
-            QMessageBox.information(self, "Edit",
+            self._offerSaveOrDiscard(
                 "%d point(s) moved by (%.2f, %.2f) m in '%s'." % (n, dx, dy, self.editActiveLayer))
+
+    def _captureUndoState(self, layer_name, path):
+        """ Snapshots path's CURRENT content into editUndoState, right
+        before deleteEditSelection/applyMoveSelection overwrite it --
+        so undoLastEdit can restore it. Single-level undo: capturing
+        again overwrites whatever was captured before, so only the
+        most recent in-place Delete/Move can be undone. If path is None
+        (the edit is instead about to go through a "Save as" dialog,
+        e.g. a layer that wasn't backed by a plain .txt file), there's
+        nothing sensible to restore later, so any previous undo state is
+        cleared instead of left pointing at a now-unrelated edit. """
+        if path is None:
+            self.editUndoState = None
+            return
+        try:
+            with open(path, 'r') as f:
+                content = f.read()
+            self.editUndoState = {'layer_name': layer_name, 'path': path, 'content': content}
+        except Exception:
+            self.editUndoState = None
+
+    def undoLastEdit(self):
+        """ SLOT for the "Undo" toolbar/Select-menu action -- restores
+        the single most recent Delete/Move's snapshot (see
+        _captureUndoState) and reloads that layer. Single-level: this
+        clears editUndoState, so Undo can't be chained further back.
+        Shares its restore logic with the Save/Discard popup's Discard
+        button via _discardLastEdit -- the only difference here is the
+        final confirmation message. """
+        if self.editUndoState is None:
+            QMessageBox.information(self, "Edit", "Nothing to undo.")
+            return
+        layer_name = self.editUndoState['layer_name']
+        if not self._discardLastEdit():
+            return
+        QMessageBox.information(self, "Edit", "Last edit on '%s' undone." % layer_name)
+
+    def _discardLastEdit(self):
+        """ Restores editUndoState's snapshot to disk and reloads the
+        layer -- the shared restore action behind both Undo and the
+        Save/Discard popup's Discard button. Returns True on success,
+        False if there was nothing to discard or the restore failed
+        (a warning is shown in the failure cases; callers should not
+        show their own success/failure message on a False return). """
+        if self.editUndoState is None:
+            return False
+        state = self.editUndoState
+        try:
+            with open(state['path'], 'w') as f:
+                f.write(state['content'])
+        except Exception as e:
+            QMessageBox.warning(self, "Edit", "Erro ao desfazer: %s" % str(e))
+            return False
+
+        new_layer = self._reloadTextLayerFile(state['path'], state['layer_name'])
+        self.editUndoState = None
+        if new_layer is None:
+            QMessageBox.warning(self, "Edit",
+                "'%s' foi restaurado em disco, mas nao foi possivel recarregar a camada."
+                % state['layer_name'])
+            return False
+        if state['layer_name'] == self.editActiveLayer:
+            self.editSelectedFids = set()
+            self._refreshEditSelectionHighlight()
+        return True
+
+    def _offerSaveOrDiscard(self, summary):
+        """ Shown right after Delete/Move completes, in place of a plain
+        confirmation message: summary describes what just happened, and
+        -- if there's an undo snapshot to fall back to -- "Save" and
+        "Discard" buttons let the user keep the change or immediately
+        revert it (Discard reuses the same restore logic as Undo). If
+        there's nothing to discard back to (e.g. the edit went through
+        a "Save as" dialog instead of an in-place rewrite), this just
+        shows summary as a plain informational message, same as before
+        this feature existed. """
+        if self.editUndoState is None:
+            QMessageBox.information(self, "Edit", summary)
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Edit")
+        box.setText(summary + "\n\nManter esta alteracao ou descarta-la e voltar ao estado anterior?")
+        box.setIcon(QMessageBox.Information)
+        save_btn = box.addButton("Save", QMessageBox.AcceptRole)
+        discard_btn = box.addButton("Discard", QMessageBox.DestructiveRole)
+        box.setDefaultButton(save_btn)
+        box.exec_()
+        if box.clickedButton() == discard_btn:
+            if self._discardLastEdit():
+                QMessageBox.information(self, "Edit", "Alteracao descartada.")
 
     def listEditSelection(self):
         layer = next((x for x in lay if x.name() == self.editActiveLayer), None)
@@ -3171,9 +3439,8 @@ class MainWindow(QMainWindow):
         l_idx = self._findFieldIndex(layer, 'l')
         s_idx = self._findFieldIndex(layer, 's')
         rows = []
-        for f in layer.getFeatures():
-            if f.id() not in self.editSelectedFids:
-                continue
+        request = QgsFeatureRequest().setFilterFids(list(self.editSelectedFids))
+        for f in layer.getFeatures(request):
             geom = f.geometry()
             if not geom or geom.isEmpty():
                 continue
@@ -3683,27 +3950,43 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, title, "Erro ao salvar: %s" % str(e))
                 return None
 
-            filename = "file://" + path
-            uri = filename + "?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
-            new_layer = QgsVectorLayer(uri, layer_name, "delimitedtext")
-            if not new_layer.isValid():
+            new_layer = self._reloadTextLayerFile(path, layer_name)
+            if new_layer is None:
                 QMessageBox.warning(self, title,
                     "%s gerados e salvos em:\n%s\n\nmas nao foi possivel carregar automaticamente."
                     % (friendly_name.capitalize(), path))
                 return path
-
-            self.replaceLayerInLay(layer_name, new_layer)
-            view_checkbox = {
-                'nodes': self.actShowNodesLayer,
-                'shots': self.actShowShotsLayer,
-                'sail': self.actShowSailLayer,
-            }.get(layer_name)
-            if view_checkbox is not None:
-                view_checkbox.setChecked(True)
-            self.showVisibleMapLayers()
             return path
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _reloadTextLayerFile(self, path, layer_name):
+        """ (Re)loads `path` as a delimited-text layer named `layer_name`
+        (this app's own "x y s l" / L,S,X,Y format), replacing any
+        existing layer with that name and checking its View entry, same
+        as the tail of _saveGridLayer (which calls this after writing
+        the file) -- also used by undoLastEdit, after restoring a
+        layer's file from its undo snapshot, to reload it the same way.
+
+        Returns the new layer, or None if it didn't load validly (no
+        message box here -- callers show their own, since the right
+        wording differs between "just generated" and "just restored"). """
+        filename = "file://" + path
+        uri = filename + "?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+        new_layer = QgsVectorLayer(uri, layer_name, "delimitedtext")
+        if not new_layer.isValid():
+            return None
+
+        self.replaceLayerInLay(layer_name, new_layer)
+        view_checkbox = {
+            'nodes': self.actShowNodesLayer,
+            'shots': self.actShowShotsLayer,
+            'sail': self.actShowSailLayer,
+        }.get(layer_name)
+        if view_checkbox is not None:
+            view_checkbox.setChecked(True)
+        self.showVisibleMapLayers()
+        return new_layer
 
     def _computeSailLinesFromShots(self, shot_rows, azimuth, n_sources, pop, title):
         """ Derive sail line waypoints directly from the shot rows that
