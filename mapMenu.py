@@ -9,13 +9,15 @@ from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
 from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
-                      QgisInterface,QgsMapToolIdentify, QgsRubberBand)
+                      QgisInterface,QgsMapToolIdentify, QgsRubberBand,
+                      QgsProjectionSelectionDialog)
 from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRasterLayer, QgsRaster,
                        QgsDistanceArea,QgsColorRampShader,QgsRasterShader,
                        QgsMarkerSymbol,QgsSingleSymbolRenderer,QgsSingleBandPseudoColorRenderer,
                        QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,QgsFeatureRequest,
                        QgsFillSymbol,QgsRendererRange,QgsGraduatedSymbolRenderer,
                        QgsSimpleFillSymbolLayer,
+                       QgsCoordinateReferenceSystem,
                        QgsWkbTypes)
 from map_tool import ConnectTool
 from map_tool import infoTool
@@ -118,8 +120,13 @@ Diagram</i>, <i>Computations > Fold Map</i> e <i>Computations > Survey
 Report (PDF)</i> (usam os parametros ja configurados em <i>Nodes Grid
 (Design)</i> / <i>Shots Grid (Design)</i> / <i>Survey Report
 (Parameters)</i>, sem abrir dialogo nenhum -- exceto o Shooting Diagram,
-que continua pedindo os parametros do diagrama a cada vez, ja que nao sao
-persistidos). Logo ao lado do botao <b>Fold Map</b>, um segundo botao
+que continua pedindo os parametros a cada vez (nao ficam gravados quando
+voce muda um valor so ali), mas agora ja vem preenchido com o intervalo de
+tiro, numero de fontes e espacamento entre linhas de <i>Shots Grid
+(Design)</i> -- que, por sua vez, sao atualizados automaticamente sempre
+que uma camada de shots e lida (Layers) ou gerada (Design > Generate
+Shots), entao o diagrama comeca sempre a partir da configuracao real de
+shots em uso. Logo ao lado do botao <b>Fold Map</b>, um segundo botao
 (mesmo icone da barra de cores, atalho <b>Ctrl+Shift+B</b>) liga/desliga
 a legenda de cores do fold com um clique -- ver <i>Layer Preferences >
 Fold Map Layer</i> abaixo.</li>
@@ -127,6 +134,63 @@ Fold Map Layer</i> abaixo.</li>
 <p>As coordenadas X/Y do cursor no mapa aparecem continuamente na
 <b>barra de status</b> (embaixo da janela), arredondadas pra uma casa
 decimal.</p>
+
+<h3>Menu File</h3>
+<ul>
+<li><b>Data directory (input)</b> -- pasta padrao aberta pelos dialogos
+"Open file" do menu <i>Layers</i>, e usada tambem pra carregar
+automaticamente pol2.txt/polshot.txt quando o programa abre.</li>
+<li><b>Output directory (calculated files)</b> -- pasta onde vao os
+arquivos gerados pelo programa: os grids de <i>Design > Generate
+Nodes/Shots</i> (incluindo o sail.txt automatico), o cache <i>CMP
+File</i> e o PDF do <i>Survey Report</i>. Por padrao acompanha a
+<b>Data directory (input)</b> -- ou seja, comeca igual a ela e continua
+mudando junto sempre que voce troca a pasta de entrada -- ate voce
+escolher aqui uma pasta diferente, momento em que as duas passam a ser
+independentes (trocar a entrada nao mexe mais na saida).</li>
+<li><b>Set Project CRS</b> -- escolhe o sistema de referencia de
+coordenadas deste projeto (o padrao e SIRGAS 2000 / UTM 23S,
+EPSG:31983). NAO reprojeta nada -- as coordenadas dos arquivos
+shapefile/txt sao lidas exatamente como estao, so passam a ser
+rotuladas com o CRS escolhido. Vale para as camadas carregadas/geradas
+DAQUI EM DIANTE; uma camada ja carregada mantem o CRS que tinha.</li>
+<li><b>Save Project</b> (<b>Ctrl+Shift+S</b>) / <b>Save Project As...</b> /
+<b>Open Project</b> -- salva (ou recarrega) num arquivo .json os
+parametros deste projeto. <b>Save Project</b> grava direto no arquivo
+do projeto ja aberto, sem perguntar nada -- util pra garantir que
+nada se perde antes de sair (se ainda nao tem projeto aberto, se
+comporta como Save Project As). <b>Save Project As...</b> sempre
+pergunta um arquivo (novo ou outro), sem mexer no projeto atual.
+Ambas salvam:
+CRS, pastas de entrada/saida, os defaults de <i>Nodes/Shots Grid
+(Design)</i>, os parametros de <i>Survey Report</i>, as cores/tamanhos
+de <i>Layer Preferences</i> e o que esta marcado no menu <i>View</i>.
+Util pra manter um arquivo de configuracao por projeto/levantamento,
+em vez de um unico conjunto de preferencias compartilhado entre todos.
+NAO salva as camadas em si (nodes/shots/sail/...) -- carregue-as
+normalmente (menu Layers) depois de abrir o projeto. Depois de abrir um
+projeto, carregar Nodes/Shots pelo Layers usa a direcao/espacamento/
+numero de fontes que ja estao no projeto direto, sem perguntar (ver
+Menu Layers acima). O nome do projeto aberto/salvo aparece sempre no
+canto superior esquerdo do mapa ("Project: nome"); antes de abrir ou
+salvar algum projeto, esse canto mostra "No project loaded". Enquanto
+um projeto estiver aberto, qualquer alteracao feita depois (Design,
+CRS, pastas, Survey Report, Layer Preferences, View) e salva
+automaticamente TAMBEM no arquivo desse projeto -- nao so nas
+preferencias padrao do programa -- para o projeto nunca ficar
+desatualizado.</li>
+<li><b>Show Project Info...</b> -- lista TUDO que esta valendo agora:
+qual arquivo de projeto (se algum) esta aberto, CRS, pastas, os
+defaults de <i>Nodes/Shots Grid (Design)</i>, os parametros de
+<i>Survey Report</i>, as cores/tamanhos de <i>Layer Preferences</i>,
+o que esta marcado em <i>View</i>, e tambem (so pra conferencia --
+isso NAO fica salvo no projeto) a direcao/espacamento/numero de
+fontes de qualquer Nodes/Shots/Sail que estejam carregados no
+momento. Util logo depois de um <b>Open Project</b> pra confirmar que
+tudo veio certo, sem precisar abrir cada dialogo de Design/Preferences
+um por um.</li>
+<li><b>Exit</b> -- fecha o programa.</li>
+</ul>
 
 <h3>Menu Layers</h3>
 <p>Carregar camadas manualmente, por shapefile (<i>Shape_files</i>) ou por
@@ -159,7 +223,14 @@ fontes" na secao Shots do <b>Survey Report</b>; se voce nao informar,
 o relatorio usa o padrao configurado em <i>Shots Grid (Design)</i>.
 Camadas geradas pelo <b>Design > Generate Nodes/Shots</b> ja guardam
 azimute, espacamento e (no caso de Shots) numero de fontes usados
-automaticamente, sem perguntar de novo.</p>
+automaticamente, sem perguntar de novo. O que voce informa aqui pra
+Nodes/Shots tambem fica salvo nos defaults de <i>Nodes/Shots Grid
+(Design)</i> (mesmo lugar que <i>Save Project</i> grava) -- entao, se
+voce ja tiver aberto um projeto nesta sessao (<b>File > Open
+Project</b>), carregar Nodes ou Shots pelo menu Layers <b>nao pergunta
+mais nada</b>: usa direto a direcao/espacamento/numero de fontes que ja
+estao no projeto aberto. Essa pergunta so volta a aparecer numa sessao
+nova, antes de qualquer projeto ser aberto.</p>
 
 <h3>Menu Edit</h3>
 <p>Selecionar, deletar, mover e listar pontos de qualquer camada de
@@ -293,14 +364,10 @@ proxima abertura do programa.</p>
 <h3>Menu Preferences</h3>
 <ul>
 <li><b>Background color</b> -- cor de fundo do canvas.</li>
-<li><b>Data directory (input)</b> -- pasta padrao aberta pelos
-dialogos de "Open file" do menu Layers. Configure aqui a pasta onde estao
-seus arquivos de nodes/shots/etc, pra nao precisar navegar toda vez.</li>
-<li><b>Output directory (calculated files)</b> -- pasta onde vao os arquivos
-gerados pelo programa: os grids de <i>Design > Generate Nodes/Shots</i>
-(incluindo o sail.txt automatico), o cache <i>CMP File</i> e o PDF do
-<i>Survey Report</i>. Pode ser igual ou diferente da pasta de entrada.</li>
 </ul>
+<p><b>Data directory (input)</b> e <b>Output directory (calculated
+files)</b> moraram aqui antes -- agora ficam no <b>menu File</b> (veja
+acima).</p>
 
 <h3>Menu Design</h3>
 <p><b>Generate Nodes</b> e <b>Generate Shots</b> sao acoes de <b>um clique</b>:
@@ -556,8 +623,11 @@ em horas, com os dias equivalentes entre parenteses (1 dia = 24 h).</li>
 
 <h3>Dica de fluxo de trabalho</h3>
 <ol>
-<li>Configure o <b>Data directory (input)</b> e o <b>Output
-directory (calculated files)</b> (Preferences) apontando pras pastas certas.</li>
+<li>Configure o <b>Data directory (input)</b> (menu File) apontando pra
+pasta certa -- o <b>Output directory (calculated files)</b> (tambem no
+menu File, logo abaixo) acompanha automaticamente, a nao ser que voce
+escolha uma pasta diferente ali. Ajuste o <b>Set Project CRS</b> (menu
+File) tambem, se necessario.</li>
 <li>Carregue Nodes, Shots e Sail (ou Grid, se precisar) pelo menu Layers --
 ou ajuste os parametros em <b>Design > Nodes Grid (Design)</b> / <b>Shots
 Grid (Design)</b> uma vez e clique em <b>Generate Nodes</b> / <b>Generate
@@ -940,6 +1010,16 @@ class MainWindow(QMainWindow):
         # change them via the Preferences/Design menus.
         self.input_dir = curr_dir
         self.output_dir = curr_dir
+        # Project CRS -- used for every layer this app creates or reads
+        # as a delimited-text file (nodes/shots/sail/grid/pol2/polshot,
+        # the halo/fold_map/azimuth_map memory layers): the coordinate
+        # system data is assumed to already be in, not a reprojection
+        # target. Change it via File > Set Project CRS; persisted like
+        # input_dir/output_dir above. Stored as an authid string (e.g.
+        # "EPSG:31983") -- see _crsParam() for how it's turned into the
+        # lowercase "epsg:NNNN" text QGIS's delimitedtext/memory
+        # providers expect in their URI/string.
+        self.projectCRS = "EPSG:31983"
         self.nodesIncludeBoundary = True
         self.shotsIncludeBoundary = True
         self.nodesDesignDx = 50.0
@@ -1030,6 +1110,21 @@ class MainWindow(QMainWindow):
         self.viewFoldLayer = False
         self.viewAzimuthLayer = False
 
+        # NOT persisted (session-only): whether File > Open Project has
+        # been used this session. While False, loading nodes/shots via
+        # the Layers menu still asks for azimuth/dx/dy/n_sources as
+        # always (_askLineGeometry); once a project has been opened,
+        # its own Nodes/Shots Grid (Design) defaults are trusted
+        # outright and that question is skipped -- see
+        # _resolveNodesGeometry/_resolveShotsGeometry.
+        self._projectOpened = False
+
+        # NOT persisted (session-only): full path of the project .json
+        # currently open/saved (File > Open Project / Save Project As),
+        # or None if no project has been loaded/saved yet this session.
+        # Shown on the map canvas overlay -- see _updateProjectNameLabel.
+        self.currentProjectPath = None
+
         # Edit tab state -- NOT persisted (session-only): which layer
         # Select/Delete/Move/List act on, and the running selection
         # (feature ids of the active layer). editSelectionRubberband is
@@ -1105,7 +1200,7 @@ class MainWindow(QMainWindow):
 
         pol2path = "/pol2.txt"
         filename = "file://"+curr_d+pol2path
-        uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+        uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
         raw_layer = QgsVectorLayer(uri, "pol2", "delimitedtext")
         pol2_ok = raw_layer.isValid()
         if pol2_ok:
@@ -1118,13 +1213,13 @@ class MainWindow(QMainWindow):
 
         pol3path = "/polshot.txt"
         filename = "file://"+curr_d+pol3path
-        uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+        uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
         raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
         if not raw_layer.isValid():
             # fallback: some setups name this file "pol3.txt" instead of "polshot.txt"
             pol3path_alt = "/pol3.txt"
             filename = "file://"+curr_d+pol3path_alt
-            uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+            uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
             raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
         polshot_ok = raw_layer.isValid()
         if polshot_ok:
@@ -1195,6 +1290,20 @@ class MainWindow(QMainWindow):
         # menu is identical either way.
         self.map_canvas.setContextMenuPolicy(Qt.CustomContextMenu)
         self.map_canvas.customContextMenuRequested.connect(self.showMapContextMenu)
+#
+#
+        # Current project name overlay -- top-left corner of the map
+        # canvas, so it's always visible which project (if any) is
+        # loaded. Updated by openProjectFile/saveProjectAs -- see
+        # _updateProjectNameLabel. Repositioned on resize, same pattern
+        # as the GISIS logo below.
+        self.projectNameLabel = QLabel(self.map_canvas)
+        self.projectNameLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.projectNameLabel.setStyleSheet(
+            "QLabel { background-color: rgba(0, 0, 0, 140); color: white; "
+            "font-weight: bold; padding: 3px 8px; border-radius: 4px; }")
+        self._updateProjectNameLabel()
+        self.projectNameLabel.raise_()
 #
 #
         # GISIS logo overlay -- bottom-left corner of the map canvas,
@@ -1272,17 +1381,70 @@ class MainWindow(QMainWindow):
         #  File
         fileMenu = menubar.addMenu('&File')
 
-        openFile = QAction(QIcon(":/icons/open.png"), 'Open', self)
-        openFile.setShortcut('Ctrl+O')
-        openFile.setStatusTip('Open new File')
-        openFile.triggered.connect(self.showDialog)
+        # Data directory (input) -- moved here from Preferences: default
+        # folder opened by the "Open file" dialogs (Layers menu), and
+        # used to auto-load pol2/polshot when the program starts.
+        dataDirAct = QAction('Data directory (input)...', self)
+        dataDirAct.setStatusTip('Default folder opened by the "Open file" dialogs (Layers), and used '
+            'to auto-load pol2/polshot when the program starts')
+        dataDirAct.triggered.connect(self.setInputDir)
+        fileMenu.addAction(dataDirAct)
+
+        # Output directory -- moved here from Preferences, next to Data
+        # directory (input). Defaults to whatever Data directory (input)
+        # is set to (see setInputDir/setOutputDir) until explicitly set
+        # to something different here, at which point the two stop
+        # following each other.
+        outputDirAct = QAction('Output directory (calculated files)...', self)
+        outputDirAct.setStatusTip('Default folder where generated files are saved (grids, sail, '
+            'CMP, report) -- defaults to Data directory (input) until set explicitly')
+        outputDirAct.triggered.connect(self.setOutputDir)
+        fileMenu.addAction(outputDirAct)
+
+        setCrsAct = QAction('Set Project CRS...', self)
+        setCrsAct.setStatusTip('Choose the coordinate reference system this project\'s layers are in')
+        setCrsAct.triggered.connect(self.setProjectCRS)
+        fileMenu.addAction(setCrsAct)
+
+        fileMenu.addSeparator()
+
+        # NOTE: Ctrl+S is already used by Layers > Shapefiles > Sail
+        # (readAct2, below) -- Ctrl+Shift+S is used here instead to
+        # avoid an ambiguous-shortcut clash between the two.
+        saveProjectAct = QAction('Save Project', self)
+        saveProjectAct.setShortcut('Ctrl+Shift+S')
+        saveProjectAct.setStatusTip('Save the current settings (CRS, folders, Design defaults, '
+            'Survey Report parameters, Layer Preferences) to the open project file -- asks for '
+            'a file first if no project is open yet')
+        saveProjectAct.triggered.connect(self.saveProject)
+        fileMenu.addAction(saveProjectAct)
+
+        saveProjectAsAct = QAction('Save Project As...', self)
+        saveProjectAsAct.setStatusTip('Save the current settings to a new (or different) project '
+            '.json file, without touching the one currently open, if any')
+        saveProjectAsAct.triggered.connect(self.saveProjectAs)
+        fileMenu.addAction(saveProjectAsAct)
+
+        openProjectAct = QAction('Open Project...', self)
+        openProjectAct.setStatusTip('Load settings from a project .json file previously saved with '
+            'Save Project As')
+        openProjectAct.triggered.connect(self.openProjectFile)
+        fileMenu.addAction(openProjectAct)
+
+        showProjectInfoAct = QAction('Show Project Info...', self)
+        showProjectInfoAct.setStatusTip('List every current value: which project file (if any) is '
+            'open, CRS, folders, Nodes/Shots Grid (Design) defaults, Survey Report parameters, '
+            'Layer Preferences and View -- to check everything came through correctly after '
+            'Open Project')
+        showProjectInfoAct.triggered.connect(self.showProjectInfo)
+        fileMenu.addAction(showProjectInfoAct)
+
+        fileMenu.addSeparator()
 
         exitAct = QAction(QIcon(":/icons/quit.png"), '&Exit', self)
         exitAct.setShortcut('Ctrl+Q')
         exitAct.setStatusTip('Exit application')
         exitAct.triggered.connect(qApp.quit)
-
-        fileMenu.addAction(openFile)
         fileMenu.addAction(exitAct)
 
         #  Layers
@@ -1682,17 +1844,8 @@ class MainWindow(QMainWindow):
         preferencesMenu.addAction(colorAct)
         colorAct.triggered.connect(self.colorDialog)
 
-        dataDirAct = QAction('Data directory (input)', self)
-        dataDirAct.setStatusTip('Default folder opened by the "Open file" dialogs (Layers), and used '
-            'to auto-load pol2/polshot when the program starts')
-        preferencesMenu.addAction(dataDirAct)
-        dataDirAct.triggered.connect(self.setInputDir)
-
-        outputDirAct = QAction('Output directory (calculated files)', self)
-        outputDirAct.setStatusTip('Default folder where generated files are saved (grids, sail, '
-            'CMP, report)')
-        preferencesMenu.addAction(outputDirAct)
-        outputDirAct.triggered.connect(self.setOutputDir)
+        # "Data directory (input)" and "Output directory" both moved to
+        # the File menu (see above).
 
         # Nodes/Shots Grid (Design) parameters (dx/dy/azimuth/start line-
         # station/staggered/etc, output filenames) live under the Design
@@ -2181,7 +2334,7 @@ class MainWindow(QMainWindow):
         if pts[0] != pts[-1]:
             pts.append(pts[0])
 
-        poly_layer = QgsVectorLayer("Polygon?crs=epsg:31983", name, "memory")
+        poly_layer = QgsVectorLayer("Polygon?crs=%s" % self._crsParam(), name, "memory")
         prov = poly_layer.dataProvider()
         feat = QgsFeature()
         feat.setGeometry(QgsGeometry.fromPolygonXY([pts]))
@@ -2408,7 +2561,7 @@ class MainWindow(QMainWindow):
              self.replaceLayerInLay('nodes', layer)
              self.actShowNodesLayer.setChecked(True)
              self.showVisibleMapLayers()
-             self.nodesAzimuth, self.nodesDx, self.nodesDy = self._askLineGeometry("nodes", "LAYER LOADED")
+             self._resolveNodesGeometry("LAYER LOADED")
              QMessageBox.about(self, "LAYER LOADED", "Nodes shapefile loaded")
            else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Nodes shapefile NOT loaded")
@@ -2421,8 +2574,7 @@ class MainWindow(QMainWindow):
              self.replaceLayerInLay('shots', layer)
              self.actShowShotsLayer.setChecked(True)
              self.showVisibleMapLayers()
-             self.shotsAzimuth, self.shotsDx, self.shotsDy, self.shotsNSources = self._askLineGeometry(
-                 "shots", "LAYER LOADED!", ask_n_sources=True)
+             self._resolveShotsGeometry("LAYER LOADED!")
              QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile loaded")
            else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Shot shapefile NOT loaded")
@@ -2502,13 +2654,13 @@ class MainWindow(QMainWindow):
        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
          filename = "file://"+path[0]
-         uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+         uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
          layer = QgsVectorLayer(uri, "nodes", "delimitedtext")
          if layer.isValid():
              self.replaceLayerInLay('nodes', layer)
              self.actShowNodesLayer.setChecked(True)
              self.showVisibleMapLayers()
-             self.nodesAzimuth, self.nodesDx, self.nodesDy = self._askLineGeometry("nodes", "LAYER LOADED!")
+             self._resolveNodesGeometry("LAYER LOADED!")
              QMessageBox.about(self, "LAYER LOADED!", "Nodes txt layer  loaded")
          else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Nodes txt-delimited NOT loaded")
@@ -2517,14 +2669,13 @@ class MainWindow(QMainWindow):
        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
-           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
            layer = QgsVectorLayer(uri, "shots", "delimitedtext")
            if layer.isValid():
              self.replaceLayerInLay('shots', layer)
              self.actShowShotsLayer.setChecked(True)
              self.showVisibleMapLayers()
-             self.shotsAzimuth, self.shotsDx, self.shotsDy, self.shotsNSources = self._askLineGeometry(
-                 "shots", "LAYER LOADED!", ask_n_sources=True)
+             self._resolveShotsGeometry("LAYER LOADED!")
              QMessageBox.about(self, "LAYER LOADED!", "Shots txt layer  loaded")
            else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Shots txt-delimited NOT loaded")
@@ -2533,7 +2684,7 @@ class MainWindow(QMainWindow):
        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
-           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
            layer = QgsVectorLayer(uri, "sail", "delimitedtext")
            if layer.isValid():
              self.replaceLayerInLay('sail', layer)
@@ -2548,7 +2699,7 @@ class MainWindow(QMainWindow):
        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
-           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
            layer = QgsVectorLayer(uri, "grid", "delimitedtext")
            if layer.isValid():
              self.replaceLayerInLay('grid', layer)
@@ -2565,7 +2716,7 @@ class MainWindow(QMainWindow):
        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
-           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
            raw_layer = QgsVectorLayer(uri, "pol2", "delimitedtext")
            if raw_layer.isValid():
              poly_layer = self.toPolygonLayer(raw_layer, 'pol2')
@@ -2588,7 +2739,7 @@ class MainWindow(QMainWindow):
        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
-           uri=filename+"?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+           uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
            raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
            if raw_layer.isValid():
              poly_layer = self.toPolygonLayer(raw_layer, 'polshot')
@@ -2720,15 +2871,6 @@ class MainWindow(QMainWindow):
         if e.key() == Qt.Key_Escape:
             self.close()
 
-    def showDialog(self):
-        fname = QFileDialog.getOpenFileName(self, 'Open file', '/home')
-        if fname[0]:
-            f = open(fname[0], 'r')
-
-            with f:
-                data = f.read()
-                self.textEdit.setText(data)    
-
     def colorDialog(self):
 
         col = QColorDialog.getColor()
@@ -2813,7 +2955,16 @@ class MainWindow(QMainWindow):
                 params = json.load(f)
         except Exception:
             return
+        self._applyParams(params)
 
+    def _applyParams(self, params):
+        """ Apply a params dict (this app's own settings JSON, whether
+        loaded from the default file at startup by _loadParams, or from
+        an arbitrary "project" file via File > Open Project) onto self.
+        Shared by both so a saved project's file is read exactly the
+        same way the app's own settings are. Any missing/invalid key
+        just leaves the current value untouched -- best-effort, same as
+        _loadParams' own doc above. """
         in_dir = params.get('input_dir')
         if in_dir and os.path.isdir(in_dir):
             self.input_dir = in_dir
@@ -2821,6 +2972,10 @@ class MainWindow(QMainWindow):
         out_dir = params.get('output_dir')
         if out_dir and os.path.isdir(out_dir):
             self.output_dir = out_dir
+
+        crs = params.get('project_crs')
+        if isinstance(crs, str) and crs and QgsCoordinateReferenceSystem(crs).isValid():
+            self.projectCRS = crs
 
         if isinstance(params.get('nodes_include_boundary'), bool):
             self.nodesIncludeBoundary = params['nodes_include_boundary']
@@ -3027,11 +3182,48 @@ class MainWindow(QMainWindow):
         they survive across app restarts.
         Best-effort: a write failure (e.g. read-only folder) is reported
         but never blocks the setting change itself -- the new value is
-        still used for the rest of this session. """
+        still used for the rest of this session.
+
+        If a project is currently open (File > Open Project / Save
+        Project As -- self.currentProjectPath), that project's own
+        .json is ALSO updated with the same content, so it stays in
+        sync automatically: any change made while a project is open
+        (Design defaults, CRS, directories, Survey Report params,
+        Layer Preferences, View...) used to only reach the app's own
+        default settings file, leaving the open project's file stale
+        until the user remembered to Save Project As again -- which is
+        why, e.g., the Shooting Diagram could show different numbers
+        after reopening a project than what was last set. """
         path = self._paramsFilePath()
+        params = self._buildParamsDict()
+        try:
+            with open(path, 'w') as f:
+                json.dump(params, f, indent=2)
+        except Exception as e:
+            QMessageBox.warning(self, "Parameters",
+                "A opcao foi alterada para esta sessao, mas nao foi possivel "
+                "salvar em disco (%s): %s" % (path, str(e)))
+
+        if getattr(self, 'currentProjectPath', None):
+            try:
+                with open(self.currentProjectPath, 'w') as f:
+                    json.dump(params, f, indent=2)
+            except Exception as e:
+                QMessageBox.warning(self, "Parameters",
+                    "A opcao foi alterada para esta sessao, mas nao foi possivel "
+                    "atualizar o projeto aberto (%s): %s" % (self.currentProjectPath, str(e)))
+
+    def _buildParamsDict(self):
+        """ Build the same params dict _saveParams writes to the app's
+        own settings file -- shared with File > Save Project (As), which
+        writes it to a user-chosen path instead, as a portable snapshot
+        of one project's settings (CRS, input/output folders, Design
+        defaults, Survey Report parameters, Layer Preferences, View
+        checkboxes). """
         params = {
             'input_dir': self.input_dir,
             'output_dir': self.output_dir,
+            'project_crs': self.projectCRS,
             'nodes_include_boundary': self.nodesIncludeBoundary,
             'shots_include_boundary': self.shotsIncludeBoundary,
             'nodes_design_dx': self.nodesDesignDx,
@@ -3095,13 +3287,244 @@ class MainWindow(QMainWindow):
             'view_fold_layer': self.actShowFoldLayer.isChecked(),
             'view_azimuth_layer': self.actShowAzimuthLayer.isChecked(),
         }
+        return params
+
+    def saveProject(self):
+        """ File > Save Project (Ctrl+Shift+S): write the current
+        settings straight to the already-open project file
+        (self.currentProjectPath), with no dialog -- a quick "save now"
+        for whenever you want to be sure nothing is lost (e.g. before
+        stepping away, or if the program has to be closed suddenly).
+        Since _saveParams() already keeps the open project's file in
+        sync automatically after every change, this mostly just gives
+        an explicit, immediate confirmation that it's saved -- it's
+        also what you want after any change made without going through
+        _saveParams (none currently, but kept for safety).
+        If no project is open yet, there is nothing to save straight
+        to, so this behaves exactly like Save Project As (asks for a
+        file first, and that file becomes the open project from then
+        on). """
+        if not self.currentProjectPath:
+            self.saveProjectAs()
+            return
+        params = self._buildParamsDict()
+        try:
+            with open(self.currentProjectPath, 'w') as f:
+                json.dump(params, f, indent=2)
+        except Exception as e:
+            QMessageBox.warning(self, "Save Project",
+                "Could not save project (%s): %s" % (self.currentProjectPath, str(e)))
+            return
+        self.statusbar.showMessage("Project saved: %s" % self.currentProjectPath, 4000)
+
+    def saveProjectAs(self):
+        """ File > Save Project As: write the current settings (CRS,
+        input/output folders, Design defaults, Survey Report parameters,
+        Layer Preferences, View checkboxes -- the same content as the
+        app's own settings file) to a .json file chosen by the user, so
+        different surveys/projects can each keep their own settings file
+        to reopen later with File > Open Project. Does NOT save the
+        actual layers (nodes/shots/sail/...) themselves -- just reload
+        those the usual way (Layers menu) after opening the project. """
+        default_dir = self.output_dir or self.input_dir or curr_dir
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project As",
+            os.path.join(default_dir, "project.json"), "JSON (*.json)",
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        if not path.lower().endswith('.json'):
+            path += '.json'
+        params = self._buildParamsDict()
         try:
             with open(path, 'w') as f:
                 json.dump(params, f, indent=2)
         except Exception as e:
-            QMessageBox.warning(self, "Parameters",
-                "A opcao foi alterada para esta sessao, mas nao foi possivel "
-                "salvar em disco (%s): %s" % (path, str(e)))
+            QMessageBox.warning(self, "Save Project", "Could not save project (%s): %s" % (path, str(e)))
+            return
+        self.currentProjectPath = path
+        self._updateProjectNameLabel()
+        QMessageBox.information(self, "Save Project", "Project saved to:\n%s" % path)
+
+    def openProjectFile(self):
+        """ File > Open Project: load settings from a .json file
+        previously written by Save Project (As) -- applies the same
+        keys _loadParams reads from the app's own settings file (see
+        _applyParams), then syncs the View menu's checkboxes and
+        redraws so the change is visible immediately, since (unlike
+        startup) the UI already exists at this point. As with Save
+        Project, this does NOT load the layers themselves -- load
+        nodes/shots/sail/etc. the usual way (Layers menu) after
+        opening the project. """
+        default_dir = self.output_dir or self.input_dir or curr_dir
+        path, _ = QFileDialog.getOpenFileName(self, "Open Project", default_dir,
+            "JSON (*.json)", options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+        try:
+            with open(path, 'r') as f:
+                params = json.load(f)
+        except Exception as e:
+            QMessageBox.warning(self, "Open Project", "Could not read project (%s): %s" % (path, str(e)))
+            return
+
+        self._applyParams(params)
+
+        # From now on this session, reading nodes/shots via the Layers
+        # menu trusts this project's own Nodes/Shots Grid (Design)
+        # defaults (direction, spacing, number of sources) outright
+        # instead of asking -- see _resolveNodesGeometry/
+        # _resolveShotsGeometry.
+        self._projectOpened = True
+        self.currentProjectPath = path
+        self._updateProjectNameLabel()
+
+        # sync the View menu's checkboxes (and the statusbar) to the
+        # just-loaded shadow attributes -- _applyParams only sets
+        # self.view*/viewStatusbar, which is all _loadParams needs at
+        # startup (initUI reads them when building each checkable
+        # QAction), but the actions already exist at this point and are
+        # themselves the source of truth from here on (see _saveParams).
+        self.viewStatAct.setChecked(self.viewStatusbar)
+        if self.viewStatusbar:
+            self.statusbar.show()
+        else:
+            self.statusbar.hide()
+        view_actions = {
+            'viewNodesLayer': self.actShowNodesLayer,
+            'viewShotsLayer': self.actShowShotsLayer,
+            'viewSailLayer': self.actShowSailLayer,
+            'viewGridLayer': self.actShowGridLayer,
+            'viewPolNodeLayer': self.actShowPolNodeLayer,
+            'viewPolShotLayer': self.actShowPolShotLayer,
+            'viewHaloLayer': self.actShowHaloLayer,
+            'viewRasterBathyLayer': self.actShowRasterBathyLayer,
+            'viewFoldLayer': self.actShowFoldLayer,
+            'viewAzimuthLayer': self.actShowAzimuthLayer,
+        }
+        for attr_name, action in view_actions.items():
+            action.setChecked(getattr(self, attr_name))
+        self.showVisibleMapLayers()
+        self._saveParams()
+        QMessageBox.information(self, "Open Project", "Project loaded from:\n%s" % path)
+
+    def showProjectInfo(self):
+        """ File > Show Project Info: a read-only dump of every current
+        value -- which project file (if any) is open, CRS, folders, the
+        Nodes/Shots Grid (Design) defaults (the ones a fresh Layers >
+        Nodes/Shots load or the Shooting Diagram pre-fill from), Survey
+        Report parameters, Layer Preferences and View -- plus, for
+        troubleshooting, the actual session-only azimuth/dx/dy/n_sources
+        of whatever nodes/shots/sail layer is currently loaded (these
+        are NOT part of the project file; see _resolveNodesGeometry/
+        _resolveShotsGeometry). Meant as a quick way to confirm
+        everything came through correctly right after Open Project,
+        without having to open each Design/Preferences dialog one by
+        one. """
+        p = self._buildParamsDict()
+
+        def onoff(b):
+            return "yes" if b else "no"
+
+        def fmt_val(v):
+            return "(not set)" if v is None else str(v)
+
+        lines = []
+        lines.append("<h3>Project file</h3>")
+        if self.currentProjectPath:
+            lines.append("<p><b>%s</b><br>(project opened this session: %s)</p>" %
+                (self.currentProjectPath, onoff(self._projectOpened)))
+        else:
+            lines.append("<p>(none -- using the app's own default settings; "
+                "File &gt; Save Project As / Open Project not used yet this session)</p>")
+
+        lines.append("<h3>Folders / CRS</h3>")
+        lines.append("<p>Input directory: %s<br>Output directory: %s<br>"
+            "Project CRS: %s</p>" % (p['input_dir'] or '(not set)', p['output_dir'] or '(not set)',
+            p['project_crs']))
+
+        lines.append("<h3>Nodes Grid (Design)</h3>")
+        lines.append("<p>dx: %.2f m &nbsp; dy: %.2f m &nbsp; azimuth: %.1f&deg;<br>"
+            "start line: %d &nbsp; start station: %d &nbsp; stagger: %s<br>"
+            "include boundary: %s &nbsp; output filename: %s</p>" % (
+            p['nodes_design_dx'], p['nodes_design_dy'], p['nodes_design_azimuth'],
+            p['nodes_design_start_line'], p['nodes_design_start_station'],
+            onoff(p['nodes_design_stagger']), onoff(p['nodes_include_boundary']),
+            p['nodes_output_filename']))
+
+        lines.append("<h3>Shots Grid (Design)</h3>")
+        lines.append("<p>dx: %.2f m &nbsp; dy: %.2f m &nbsp; azimuth: %.1f&deg; &nbsp; "
+            "n. sources: %d<br>start line: %d &nbsp; start station: %d &nbsp; "
+            "use halo boundary: %s<br>include boundary: %s &nbsp; output filename: %s</p>" % (
+            p['shots_design_dx'], p['shots_design_dy'], p['shots_design_azimuth'],
+            p['shots_design_n_sources'], p['shots_design_start_line'], p['shots_design_start_station'],
+            onoff(p['shots_design_use_halo']), onoff(p['shots_include_boundary']),
+            p['shots_output_filename']))
+
+        lines.append("<h3>Survey Report</h3>")
+        lines.append("<p>Vessel speed: %.2f kt &nbsp; Turn time: %.2f min<br>"
+            "Max offset: %.1f m &nbsp; Record length: %.2f s &nbsp; Sample rate: %.2f ms<br>"
+            "Output filename: %s</p>" % (p['survey_vessel_speed'], p['survey_turn_time'],
+            p['survey_max_offset'], p['survey_record_length'], p['survey_sample_rate'],
+            p['survey_report_filename']))
+
+        lines.append("<h3>Currently loaded layers (session-only -- NOT part of the project "
+            "file)</h3>")
+        lines.append("<p>Nodes: azimuth %s &nbsp; dx %s &nbsp; dy %s<br>"
+            "Shots: azimuth %s &nbsp; dx %s &nbsp; dy %s &nbsp; n. sources %s<br>"
+            "Sail: azimuth %s &nbsp; dx %s &nbsp; dy %s</p>" % (
+            fmt_val(getattr(self, 'nodesAzimuth', None)), fmt_val(getattr(self, 'nodesDx', None)),
+            fmt_val(getattr(self, 'nodesDy', None)),
+            fmt_val(getattr(self, 'shotsAzimuth', None)), fmt_val(getattr(self, 'shotsDx', None)),
+            fmt_val(getattr(self, 'shotsDy', None)), fmt_val(getattr(self, 'shotsNSources', None)),
+            fmt_val(getattr(self, 'sailAzimuth', None)), fmt_val(getattr(self, 'sailDx', None)),
+            fmt_val(getattr(self, 'sailDy', None))))
+
+        lines.append("<h3>Layer Preferences</h3>")
+        lines.append("<p>Nodes: %s, size %.1f, opacity %.2f<br>"
+            "Shots: %s, size %.1f, opacity %.2f<br>"
+            "Sail: %s, size %.1f, opacity %.2f<br>"
+            "Node polygon: %s, width %.1f, opacity %.2f<br>"
+            "Shot polygon: %s, width %.1f, opacity %.2f<br>"
+            "Halo: %s, width %.1f, opacity %.2f<br>"
+            "Fold map opacity %.2f (legend: %s, grid: %s)<br>"
+            "Azimuth map opacity %.2f (legend: %s)</p>" % (
+            p['nodes_color'], p['nodes_size'], p['nodes_opacity'],
+            p['shots_color'], p['shots_size'], p['shots_opacity'],
+            p['sail_color'], p['sail_size'], p['sail_opacity'],
+            p['pol_node_color'], p['pol_node_outline_width'], p['pol_node_opacity'],
+            p['pol_shot_color'], p['pol_shot_outline_width'], p['pol_shot_opacity'],
+            p['halo_color'], p['halo_outline_width'], p['halo_opacity'],
+            p['fold_opacity'], onoff(p['fold_legend_visible']), onoff(p['fold_show_grid']),
+            p['azimuth_opacity'], onoff(p['azimuth_legend_visible'])))
+
+        lines.append("<h3>View</h3>")
+        view_labels = [
+            ('view_statusbar', 'Statusbar'), ('view_nodes_layer', 'Nodes'),
+            ('view_shots_layer', 'Shots'), ('view_sail_layer', 'Sail'),
+            ('view_grid_layer', 'Grid'), ('view_pol_node_layer', 'Node polygon'),
+            ('view_pol_shot_layer', 'Shot polygon'), ('view_halo_layer', 'Halo'),
+            ('view_raster_bathy_layer', 'Raster bathymetry'), ('view_fold_layer', 'Fold map'),
+            ('view_azimuth_layer', 'Azimuth map'),
+        ]
+        lines.append("<p>" + " &nbsp;|&nbsp; ".join(
+            "%s: %s" % (label, onoff(p[key])) for key, label in view_labels) + "</p>")
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Project Info")
+        dialog.resize(650, 600)
+        layout = QVBoxLayout(dialog)
+
+        text = QTextEdit()
+        text.setReadOnly(True)
+        text.setHtml("".join(lines))
+        layout.addWidget(text)
+
+        close_btn = QPushButton("Fechar")
+        close_btn.clicked.connect(dialog.close)
+        layout.addWidget(close_btn)
+
+        dialog.setLayout(layout)
+        dialog.exec_()
 
     def _tryAutoLoadCMPCache(self, notify=False):
         """ If <output_dir>/cmp_cache.cmp exists, adopt it as the current
@@ -3131,19 +3554,67 @@ class MainWindow(QMainWindow):
     def setInputDir(self):
         """ Folder used as the default location for the "Open file"
         dialogs (Layers menu): nodes/shots/sail/grid/pol2/pol3, and for
-        auto-loading pol2.txt/polshot.txt at startup. """
+        auto-loading pol2.txt/polshot.txt at startup.
+
+        Output directory defaults to (and keeps following) whatever
+        this is set to, for as long as the two are still in sync -- see
+        setOutputDir. That's checked BEFORE input_dir is updated below
+        (comparing output_dir against the OLD input_dir), since after
+        the update they'd trivially differ. """
         new_dir = QFileDialog.getExistingDirectory(self,
             "Escolha a pasta com seus arquivos de entrada (nodes, shots, sail, pol2, pol3, etc.)",
             self.input_dir, options=QFileDialog.DontUseNativeDialog)
         if new_dir:
+            output_was_following_input = (self.output_dir == self.input_dir)
             self.input_dir = new_dir
+            if output_was_following_input:
+                self.output_dir = new_dir
             self._saveParams()
+
+    def _crsParam(self):
+        """ self.projectCRS (an authid like "EPSG:31983"), in the
+        lowercase "epsg:NNNN" form QGIS's delimitedtext URIs and memory-
+        provider connection strings expect wherever this app builds one
+        (nodes/shots/sail/grid/pol2/polshot txt loaders, and the
+        pol2/halo/fold_map/azimuth_map memory layers). """
+        return self.projectCRS.lower()
+
+    def setProjectCRS(self):
+        """ File > Set Project CRS: choose the coordinate system all of
+        this project's layers are assumed to already be in (NOT a
+        reprojection -- txt/shapefile coordinates are read as-is and
+        just labeled with this CRS). Takes effect for layers loaded/
+        created AFTER this is changed; anything already loaded keeps
+        whatever CRS it was given when it was read. Persisted like
+        input_dir/output_dir. """
+        dlg = QgsProjectionSelectionDialog(self)
+        current = QgsCoordinateReferenceSystem(self.projectCRS)
+        if current.isValid():
+            dlg.setCrs(current)
+        if dlg.exec_():
+            new_crs = dlg.crs()
+            if new_crs.isValid() and new_crs.authid():
+                self.projectCRS = new_crs.authid()
+                self._saveParams()
+                QMessageBox.information(self, "Project CRS",
+                    "Project CRS set to %s.\n\n"
+                    "Applies to layers loaded/generated from now on -- "
+                    "layers already loaded keep their current CRS."
+                    % self.projectCRS)
+            else:
+                QMessageBox.warning(self, "Project CRS",
+                    "Invalid or unknown CRS -- keeping %s." % self.projectCRS)
 
     def setOutputDir(self):
         """ Folder used as the default save location for generated/
         computed files: design grids (nodes/shots), sail.txt,
         cmp_cache.cmp and survey_report.pdf. Changing it also checks for
-        (and offers to reuse) a cmp_cache.cmp already sitting there. """
+        (and offers to reuse) a cmp_cache.cmp already sitting there.
+
+        Defaults to (and keeps following) Data directory (input) until
+        set here to something DIFFERENT from it -- see setInputDir,
+        which only re-syncs output_dir when the two still match at the
+        time input_dir changes. """
         new_dir = QFileDialog.getExistingDirectory(self,
             "Escolha a pasta onde salvar os arquivos calculados (grids, sail, CMP, relatorio)",
             self.output_dir, options=QFileDialog.DontUseNativeDialog)
@@ -3502,9 +3973,36 @@ class MainWindow(QMainWindow):
         y = max(self.map_canvas.height() - self.logoLabel.height() - margin, 0)
         self.logoLabel.move(x, y)
 
+    def _updateProjectNameLabel(self):
+        """ Refresh the top-left canvas overlay with the name of the
+        currently open/saved project (self.currentProjectPath), or a
+        neutral placeholder when no project has been loaded/saved this
+        session -- called from openProjectFile/saveProjectAs whenever
+        that path changes. """
+        if not getattr(self, 'projectNameLabel', None):
+            return
+        if self.currentProjectPath:
+            name = os.path.splitext(os.path.basename(self.currentProjectPath))[0]
+            self.projectNameLabel.setText("Project: %s" % name)
+            self.projectNameLabel.setToolTip(self.currentProjectPath)
+        else:
+            self.projectNameLabel.setText("No project loaded")
+            self.projectNameLabel.setToolTip('')
+        self.projectNameLabel.adjustSize()
+        self._positionProjectNameLabel()
+
+    def _positionProjectNameLabel(self):
+        """ Keep the project-name overlay pinned to the top-left corner
+        of the map canvas, with a small margin. """
+        if not getattr(self, 'projectNameLabel', None):
+            return
+        margin = 10
+        self.projectNameLabel.move(margin, margin)
+
     def resizeEvent(self, event):
         QMainWindow.resizeEvent(self, event)
         self._positionLogo()
+        self._positionProjectNameLabel()
 
     def _askLineGeometry(self, friendly_name, title, ask_n_sources=False):
         """ Ask, right after a nodes/shots/sail layer is loaded manually
@@ -3559,6 +4057,87 @@ class MainWindow(QMainWindow):
         n_sources = n_sources if ok4 else None
 
         return azimuth, dx, dy, n_sources
+
+    def _syncShotsDesignDefaults(self):
+        """ Copy whichever of self.shotsAzimuth/shotsDx/shotsDy/
+        shotsNSources are currently known (not None) -- for the shots
+        layer just loaded (via _askLineGeometry, Layers menu) or
+        generated (Design > Generate Shots) -- into the persisted
+        Shots Grid (Design) defaults (shotsDesignAzimuth/Dx/Dy/
+        NSources). That way "direcao da linha", "intervalo de fonte"
+        (shot interval, dx) and "numero de fontes" always reflect the
+        shots actually in use, and show up as the pre-filled defaults
+        the next time they're needed -- e.g. Shooting Diagram's
+        dialogs -- instead of always resetting to whatever was last
+        set under Design > Shots Grid (Design), or a fixed hardcoded
+        default. Called after every read/generate of 'shots'; a value
+        that's still None (e.g. the user declined to inform it, or
+        canceled that one field) simply leaves the existing default
+        untouched. """
+        if self.shotsAzimuth is not None:
+            self.shotsDesignAzimuth = self.shotsAzimuth
+        if self.shotsDx is not None:
+            self.shotsDesignDx = self.shotsDx
+        if self.shotsDy is not None:
+            self.shotsDesignDy = self.shotsDy
+        if self.shotsNSources is not None:
+            self.shotsDesignNSources = self.shotsNSources
+        self._saveParams()
+
+    def _syncNodesDesignDefaults(self):
+        """ Nodes equivalent of _syncShotsDesignDefaults() above: copy
+        whichever of self.nodesAzimuth/nodesDx/nodesDy are currently
+        known (not None) -- for the nodes layer just loaded via
+        _askLineGeometry (Layers menu), or generated (Design > Generate
+        Nodes) -- into the persisted Nodes Grid (Design) defaults
+        (nodesDesignAzimuth/Dx/Dy), so "direcao da linha" and
+        "intervalo de nodes" (dx) always reflect the nodes actually in
+        use, and are what gets saved/reloaded by Save/Open Project. """
+        if self.nodesAzimuth is not None:
+            self.nodesDesignAzimuth = self.nodesAzimuth
+        if self.nodesDx is not None:
+            self.nodesDesignDx = self.nodesDx
+        if self.nodesDy is not None:
+            self.nodesDesignDy = self.nodesDy
+        self._saveParams()
+
+    def _resolveNodesGeometry(self, title):
+        """ Sets self.nodesAzimuth/nodesDx/nodesDy for a nodes layer
+        just loaded via the Layers menu (ogrNodesInput/txtNodesInput).
+
+        If a project has been opened this session (File > Open
+        Project), these are already known -- the project's own Nodes
+        Grid (Design) defaults are used directly, with NO dialog asked,
+        since a loaded project already states the survey's real
+        geometry. Otherwise, falls back to asking via _askLineGeometry
+        as always, and syncs the answer into those Design defaults
+        afterwards (_syncNodesDesignDefaults) so it's available as a
+        default from here on -- including if the user then does Save
+        Project. """
+        if self._projectOpened:
+            self.nodesAzimuth = self.nodesDesignAzimuth
+            self.nodesDx = self.nodesDesignDx
+            self.nodesDy = self.nodesDesignDy
+        else:
+            self.nodesAzimuth, self.nodesDx, self.nodesDy = self._askLineGeometry("nodes", title)
+            self._syncNodesDesignDefaults()
+
+    def _resolveShotsGeometry(self, title):
+        """ Shots equivalent of _resolveNodesGeometry() above -- sets
+        self.shotsAzimuth/shotsDx/shotsDy/shotsNSources for a shots
+        layer just loaded via the Layers menu (ogrShotsInput/
+        txtShotsInput), taking them straight from Shots Grid (Design)
+        with no dialog when a project is already open this session, or
+        asking (and syncing the answer back) otherwise. """
+        if self._projectOpened:
+            self.shotsAzimuth = self.shotsDesignAzimuth
+            self.shotsDx = self.shotsDesignDx
+            self.shotsDy = self.shotsDesignDy
+            self.shotsNSources = self.shotsDesignNSources
+        else:
+            self.shotsAzimuth, self.shotsDx, self.shotsDy, self.shotsNSources = self._askLineGeometry(
+                "shots", title, ask_n_sources=True)
+            self._syncShotsDesignDefaults()
 
     def showXY( self, p ):
        """ SLOT. Show coordinates, rounded to 1 decimal place """
@@ -4517,7 +5096,7 @@ class MainWindow(QMainWindow):
                 "Nao foi possivel calcular o halo (poligono invalido ou distancia invalida).")
             return
 
-        halo_layer = QgsVectorLayer("Polygon?crs=epsg:31983", 'halo', "memory")
+        halo_layer = QgsVectorLayer("Polygon?crs=%s" % self._crsParam(), 'halo', "memory")
         prov = halo_layer.dataProvider()
         feat = QgsFeature()
         feat.setGeometry(halo_geom)
@@ -4715,7 +5294,7 @@ class MainWindow(QMainWindow):
         message box here -- callers show their own, since the right
         wording differs between "just generated" and "just restored"). """
         filename = "file://" + path
-        uri = filename + "?delimiter=%s&crs=epsg:31983&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", "L", "S", "X", "Y")
+        uri = filename + "?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
         new_layer = QgsVectorLayer(uri, layer_name, "delimitedtext")
         if not new_layer.isValid():
             return None
@@ -4861,6 +5440,7 @@ class MainWindow(QMainWindow):
         self.nodesAzimuth = azimuth
         self.nodesDx = dx
         self.nodesDy = dy
+        self._syncNodesDesignDefaults()
 
         n_lines_out = len(set(r[3] for r in rows))
         QMessageBox.information(self, title,
@@ -5004,6 +5584,7 @@ class MainWindow(QMainWindow):
         self.shotsDx = dx
         self.shotsDy = dy
         self.shotsNSources = n_sources
+        self._syncShotsDesignDefaults()
 
         n_lines_out = len(set(r[3] for r in rows))
         extra_note = ""
@@ -5080,21 +5661,27 @@ class MainWindow(QMainWindow):
                 "Install it with: pip install matplotlib (in the same Python used by QGIS).")
             return
 
+        # Defaults below come from the Shots Grid (Design) parameters --
+        # kept in sync with whatever shots were actually last read
+        # (Layers menu) or generated (Design > Generate Shots), via
+        # _syncShotsDesignDefaults() -- instead of a fixed hardcoded
+        # value, so the diagram starts from the real current shots
+        # setup and the user only needs to change what's different.
         n_sources, okN = QInputDialog.getInt(self, title,
             "Number of vessel sources:\n"
             "1 = no flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop -- up to 6",
-            2, 1, 6, 1)
+            self.shotsDesignNSources, 1, 6, 1)
         if not okN:
             return
 
         dx, ok1 = QInputDialog.getDouble(self, title,
             "Shot interval - spacing between shots of the same source, along the line (m):",
-            50.0, 0.1, 100000.0, 1)
+            self.shotsDesignDx, 0.1, 100000.0, 1)
         if not ok1:
             return
 
         dy, ok2 = QInputDialog.getDouble(self, title,
-            "Spacing between shot lines (m):", 50.0, 0.1, 100000.0, 1)
+            "Spacing between shot lines (m):", self.shotsDesignDy, 0.1, 100000.0, 1)
         if not ok2:
             return
 
@@ -5931,7 +6518,7 @@ class MainWindow(QMainWindow):
             return
 
         fold_layer = QgsVectorLayer(
-            "Polygon?crs=epsg:31983&field=fold:integer", "fold_map", "memory")
+            "Polygon?crs=%s&field=fold:integer" % self._crsParam(), "fold_map", "memory")
         prov = fold_layer.dataProvider()
         feats = []
         for (col, row), count in fold_grid.items():
@@ -6027,7 +6614,7 @@ class MainWindow(QMainWindow):
             return
 
         azimuth_layer = QgsVectorLayer(
-            "Polygon?crs=epsg:31983&field=azimuth:double", "azimuth_map", "memory")
+            "Polygon?crs=%s&field=azimuth:double" % self._crsParam(), "azimuth_map", "memory")
         prov = azimuth_layer.dataProvider()
         feats = []
         mean_azimuths = []
