@@ -5071,8 +5071,8 @@ class MainWindow(QMainWindow):
 
         try:
             import matplotlib
-            matplotlib.use('Qt5Agg')
-            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+            matplotlib.use('QtAgg')
+            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
             from matplotlib.figure import Figure
         except ImportError:
             QMessageBox.warning(self, title,
@@ -5196,7 +5196,7 @@ class MainWindow(QMainWindow):
         # Navigation toolbar so the diagram window can be zoomed/panned,
         # not just viewed static.
         try:
-            from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+            from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
             toolbar = NavigationToolbar(canvas, dialog)
             layout.addWidget(toolbar)
         except Exception:
@@ -6126,8 +6126,8 @@ class MainWindow(QMainWindow):
 
         try:
             import matplotlib
-            matplotlib.use('Qt5Agg')
-            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+            matplotlib.use('QtAgg')
+            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
             from matplotlib.figure import Figure
             import numpy as np
         except ImportError:
