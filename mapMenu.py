@@ -7,8 +7,9 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QTableWidget, QTableWidgetItem, QProgressBar, QComboBox,
                              QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
                              QFormLayout, QDoubleSpinBox, QSpinBox, QCheckBox, QLineEdit)
-from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
-from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize
+from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap,
+                          QPainter, QPen, QBrush, QPolygonF)
+from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand,
@@ -29,6 +30,7 @@ from map_tool import PointPickTool
 from map_tool import MoveSelectionTool
 from map_tool import CircleSelectTool
 import math
+import bisect
 import time
 import urllib.parse
 import json
@@ -1024,6 +1026,1130 @@ class ShotsSailGenWorker(QThread):
         except Exception as e:
             self.failed.emit(str(e))
 
+KNOTS_TO_MS = 0.514444
+
+class VesselSimEngine(object):
+    """ Computations > Vessel Operations Simulation... -- precomputes a
+    full deterministic timeline for the OBN deployment/recovery vessel
+    and the source (shooting) vessel, given the already-loaded 'nodes'
+    and 'sail' line geometry (see MainWindow._extractSimLines), so the
+    animation dialog (VesselSimulationDialog) only has to interpolate
+    positions/marker visibility at a given simulated time `t` -- no
+    per-tick decision logic while playing. The source vessel follows
+    the Sail Lines, not the raw shot lines: Sail Lines already fold in
+    the vessel's number of sources (e.g. 3 sources -> each sail covers
+    3 shot lines), so a sail line IS the source vessel's real path --
+    the underlying shot lines are a derived product, not something it
+    physically sails.
+
+    Rules modeled (from the original request):
+    - The OBN vessel lays each nodes LINE in station order, one
+      straight leg per station-to-station segment, dropping an OBN
+      marker at every station. Between lines it repositions in a
+      straight line at the same speed (a "simple turn": no separate
+      turn time/radius modeled).
+    - Once `lines_before_shoot` nodes lines are fully laid AND the OBN
+      vessel is farther than max_offset from the source vessel's
+      starting point (found by sampling the OBN vessel's own
+      precomputed deploy timeline -- see _findShootStart, the mirror
+      of _findRecoveryStart below), the source vessel starts shooting
+      along its own sail lines, at its own (usually faster) speed.
+      The OBN vessel keeps laying its remaining lines at the same
+      time.
+    - Once ALL nodes lines are laid, the OBN vessel starts RECOVERING
+      them, in the order they were laid (oldest first): for each line
+      it can only start recovering once the source vessel's position
+      is farther than max_offset from EVERY point of that line (found
+      by sampling the source vessel's own precomputed timeline -- see
+      _findRecoveryStart) -- otherwise it waits in place. Recovery of
+      a line starts from whichever end (first or last station) is
+      closer to the OBN vessel's current position, to minimize transit.
+    - Total simulated duration is whichever of the two vessels
+      finishes last.
+
+    This is a simplified operational model built for VISUALIZATION,
+    not a certified ops plan: inter-line turns are a plain straight-
+    line leg at cruise speed, and the recovery-clearance check samples
+    the source vessel's path at a fixed resolution (400 steps) rather
+    than solving it in closed form -- both are reasonable
+    approximations for what this is (a "movie" of how the two vessels
+    coordinate), not exact enough for real planning. """
+
+    def __init__(self, obn_lines, source_lines, obn_speed_kn, source_speed_kn,
+                 max_offset_m, lines_before_shoot, max_soak_hours=None,
+                 obn_lines_per_pass=1):
+        self.obn_lines = obn_lines
+        self.source_lines = source_lines
+        self.obn_speed = max(obn_speed_kn, 0.01) * KNOTS_TO_MS
+        self.source_speed = max(source_speed_kn, 0.01) * KNOTS_TO_MS
+        self.max_offset = max_offset_m
+        self.lines_before_shoot = max(1, int(lines_before_shoot))
+        self.max_soak_hours = max_soak_hours
+        # how many adjacent nodes lines the OBN vessel lays in a single
+        # pass (1 or 2, typically -- the vessel can run more than one
+        # deployment line at once, the same way the source vessel runs
+        # n_sources at once for its sail lines): grouped into blocks of
+        # this size, in order, each block laid together along one
+        # combined (centerline) pass instead of line by line
+        self.obn_lines_per_pass = max(1, int(obn_lines_per_pass))
+
+        self.obn_legs = []          # [{t0,t1,x0,y0,x1,y1,kind,line}]
+        self.source_legs = []
+        self.obn_points = []        # [{x,y,line,station,deposit_t,pickup_t}]
+        self.shot_points = []       # [{x,y,line,station,fired_t}]
+        self.shoot_start_t = 0.0
+        self.deploy_end_t = 0.0
+        self.source_end_t = 0.0
+        self.recovery_end_t = 0.0
+        self.total_t = 0.0
+        self.soak_warnings = []     # [(line, station, hours)] over max_soak_hours
+        self.error = None
+        self._obn_deploy_end_pos = None
+
+        # per-line completion times, for the "lines laid/shot/recovered"
+        # counters in VesselSimulationDialog -- a line counts as done
+        # once the simulated time reaches the value recorded here
+        self.obn_line_deploy_end = {}    # {line_num: t}
+        self.obn_line_recover_end = {}   # {line_num: t}
+        self.source_line_end = {}        # {line_num: t}
+
+        self._progress_cb = None
+        self._obn_starts = []      # bisect-able sorted leg-start times, see _posAtLegsIndexed
+        self._source_starts = []
+
+    def _progress(self, stage, frac):
+        if self._progress_cb is not None:
+            self._progress_cb(stage, frac)
+
+    def build(self, progress_cb=None):
+        """ progress_cb(stage, frac), if given, is called periodically
+        during each of the three build stages (frac in [0.0, 1.0]) so
+        a caller can show real progress instead of freezing with no
+        feedback -- see VesselSimulationDialog._rebuildEngine, which
+        runs this BEFORE Play is ever enabled, so the entire timeline
+        (including every offset-clearance check) is fully precomputed
+        up front: nothing is calculated during playback itself, and
+        the two vessels' speeds during the movie only ever change
+        because of a genuine wait leg (offset rule), never because of
+        the app doing work in the background. """
+        if not self.obn_lines:
+            self.error = "Nenhuma linha de Nodes encontrada (campos 'l'/'s')."
+            return False
+        if not self.source_lines:
+            self.error = "Nenhuma Sail Line encontrada (campos 'l'/'s')."
+            return False
+
+        self._progress_cb = progress_cb
+        self._progress("obn", 0.0)
+        self._buildObnDeployLegs()   # also builds self._obn_starts, see there
+        self._progress("obn", 1.0)
+
+        self._progress("source", 0.0)
+        self._buildSourceLegs()   # also builds self._source_starts, see there
+        self._progress("source", 1.0)
+
+        self._progress("recovery", 0.0)
+        self._buildRecoveryLegs()
+        self._progress("recovery", 1.0)
+
+        self.total_t = max(self.recovery_end_t, self.source_end_t)
+
+        if self.max_soak_hours:
+            for p in self.obn_points:
+                if p['pickup_t'] is not None:
+                    soak_h = (p['pickup_t'] - p['deposit_t']) / 3600.0
+                    if soak_h > self.max_soak_hours:
+                        self.soak_warnings.append((p['line'], p['station'], soak_h))
+        return True
+
+    # ---- deployment (OBN vessel, lines 1..N) ----
+
+    def _buildObnDeployLegs(self):
+        t = 0.0
+        pos = self.obn_lines[0][1][0]
+        block_size = self.obn_lines_per_pass
+        blocks = [self.obn_lines[i:i + block_size]
+                  for i in range(0, len(self.obn_lines), block_size)]
+
+        n_blocks = max(1, len(blocks))
+        for bi, block in enumerate(blocks):
+            if bi % 20 == 0:
+                self._progress("obn", bi / n_blocks)
+            block_label = "+".join(str(ln) for ln, _ in block)
+            max_len = max(len(pts) for _, pts in block)
+            # centerline: at each station index, the average position
+            # across every line in the block that reaches that index --
+            # this is the OBN vessel's own track for a multi-line pass,
+            # same idea as the sail-line centerline for multiple sources
+            center = []
+            for i in range(max_len):
+                xs = [pts[i][0] for _, pts in block if i < len(pts)]
+                ys = [pts[i][1] for _, pts in block if i < len(pts)]
+                center.append((sum(xs) / len(xs), sum(ys) / len(ys)))
+
+            if (pos[0], pos[1]) != (center[0][0], center[0][1]):
+                dist = math.hypot(center[0][0] - pos[0], center[0][1] - pos[1])
+                dur = dist / self.obn_speed
+                self.obn_legs.append({'t0': t, 't1': t + dur,
+                    'x0': pos[0], 'y0': pos[1], 'x1': center[0][0], 'y1': center[0][1],
+                    'kind': 'reposition', 'line': block_label})
+                t += dur
+                pos = center[0]
+
+            for line_num, pts in block:
+                if len(pts) > 0:
+                    self.obn_points.append({'x': pts[0][0], 'y': pts[0][1],
+                        'line': line_num, 'station': 0, 'deposit_t': t, 'pickup_t': None})
+
+            for i in range(1, max_len):
+                x0, y0 = center[i - 1]
+                x1, y1 = center[i]
+                dist = math.hypot(x1 - x0, y1 - y0)
+                dur = dist / self.obn_speed if dist > 0 else 0.0
+                self.obn_legs.append({'t0': t, 't1': t + dur,
+                    'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+                    'kind': 'deploy', 'line': block_label})
+                t += dur
+                for line_num, pts in block:
+                    if i < len(pts):
+                        self.obn_points.append({'x': pts[i][0], 'y': pts[i][1],
+                            'line': line_num, 'station': i, 'deposit_t': t, 'pickup_t': None})
+
+            pos = center[-1]
+            for line_num, _ in block:
+                self.obn_line_deploy_end[line_num] = t
+
+        self.deploy_end_t = t
+        self._obn_deploy_end_pos = pos
+        # bisect-able index of obn_legs' start times, built now (deploy
+        # legs are complete) so _waitForObnClearance below, and every
+        # later call to it from _buildSourceLegs, can look up the OBN
+        # vessel's position in O(log n) instead of a linear scan -- see
+        # _posAtLegsIndexed
+        self._obn_starts = [leg['t0'] for leg in self.obn_legs]
+
+        # shoot_start_t from lines_before_shoot: the time the N-th
+        # nodes line (in original line order, not pass/block order) is
+        # done -- a block lays >=1 lines at the same instant, so this
+        # just looks up whichever line's deploy-end time that is
+        if self.lines_before_shoot > len(self.obn_lines):
+            # asked for more lines than exist -- shooting only starts
+            # once every nodes line is actually laid
+            self.shoot_start_t = self.deploy_end_t
+        else:
+            target_line = self.obn_lines[self.lines_before_shoot - 1][0]
+            self.shoot_start_t = self.obn_line_deploy_end[target_line]
+
+        # lines_before_shoot alone only counts completed lines -- the
+        # source vessel also can't start shooting from its parked
+        # starting point while it's within max_offset of the OBN
+        # vessel (the same max-offset rule that gates recovery,
+        # applied here to the start of shooting instead): push
+        # shoot_start_t later, if needed, until the OBN vessel has
+        # moved far enough away, up to (at latest) the end of
+        # deployment. See _waitForObnClearance -- the source vessel
+        # keeps re-checking this same rule for as long as it's
+        # shooting, not just at this first start (see _buildSourceLegs).
+        source_start_pt = self.source_lines[0][1][0] if self.source_lines else None
+        if source_start_pt is not None:
+            self.shoot_start_t = self._waitForObnClearance(source_start_pt, self.shoot_start_t)
+
+    def _waitForObnClearance(self, pos, lower_bound):
+        """ Earliest time >= lower_bound at which the OBN vessel's
+        interpolated position is farther than max_offset from `pos` (a
+        fixed point -- the source vessel's position while it waits) --
+        same 400-step sampling approach as _findRecoveryStart, applied
+        the other way around: the source vessel must never be inside
+        the OBN vessel's max-offset circle, so it re-checks this at
+        every leg of its own run (see _buildSourceLegs), not just once
+        at the very start of shooting. Never returns later than
+        self.deploy_end_t -- honoring lines_before_shoot takes
+        priority over an offset that never clears (e.g. a starting
+        point placed inside the survey). """
+        def _clear(t):
+            if t >= self.deploy_end_t:
+                return True
+            ox, oy = self._posAtLegsIndexed(self.obn_legs, self._obn_starts, t)
+            return math.hypot(ox - pos[0], oy - pos[1]) >= self.max_offset
+
+        if _clear(lower_bound):
+            return lower_bound
+        span = max(self.deploy_end_t - lower_bound, 1.0)
+        n_steps = 400
+        step = span / n_steps
+        t = lower_bound
+        for _ in range(n_steps):
+            t += step
+            if t >= self.deploy_end_t:
+                return self.deploy_end_t
+            if _clear(t):
+                return t
+        return self.deploy_end_t
+
+    # ---- shooting (source vessel, starts at shoot_start_t) ----
+
+    def _appendSourceWait(self, pos, t, line_num):
+        """ If the OBN vessel's max-offset circle currently covers
+        `pos`, appends an idle leg there until it clears (see
+        _waitForObnClearance) and returns the new (possibly later)
+        time; otherwise returns t unchanged. Called before every leg
+        of the source vessel's run so it can never end up sailing
+        inside that circle, only ever waiting at its own edge. """
+        wait_t = self._waitForObnClearance(pos, t)
+        if wait_t > t:
+            self.source_legs.append({'t0': t, 't1': wait_t,
+                'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
+                'kind': 'idle_wait_offset', 'line': line_num})
+        return wait_t
+
+    def _buildSourceLegs(self):
+        t = self.shoot_start_t
+        pos = self.source_lines[0][1][0]
+        n_lines = max(1, len(self.source_lines))
+        for li, (line_num, pts) in enumerate(self.source_lines):
+            if li % 10 == 0:
+                self._progress("source", li / n_lines)
+            if (pos[0], pos[1]) != (pts[0][0], pts[0][1]):
+                t = self._appendSourceWait(pos, t, line_num)
+                dist = math.hypot(pts[0][0] - pos[0], pts[0][1] - pos[1])
+                dur = dist / self.source_speed
+                self.source_legs.append({'t0': t, 't1': t + dur,
+                    'x0': pos[0], 'y0': pos[1], 'x1': pts[0][0], 'y1': pts[0][1],
+                    'kind': 'reposition', 'line': line_num})
+                t += dur
+                pos = pts[0]
+
+            self.shot_points.append({'x': pts[0][0], 'y': pts[0][1],
+                'line': line_num, 'station': 0, 'fired_t': t})
+            for si in range(1, len(pts)):
+                x0, y0 = pts[si - 1]
+                x1, y1 = pts[si]
+                t = self._appendSourceWait((x0, y0), t, line_num)
+                dist = math.hypot(x1 - x0, y1 - y0)
+                dur = dist / self.source_speed if dist > 0 else 0.0
+                self.source_legs.append({'t0': t, 't1': t + dur,
+                    'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+                    'kind': 'shoot', 'line': line_num})
+                t += dur
+                self.shot_points.append({'x': x1, 'y': y1,
+                    'line': line_num, 'station': si, 'fired_t': t})
+            pos = pts[-1]
+            self.source_line_end[line_num] = t
+
+        self.source_end_t = t
+        # leading idle leg so pos_at()/status text before shoot_start_t
+        # resolve to the source vessel's starting point/state, instead
+        # of nothing being there yet
+        start_pt = self.source_lines[0][1][0]
+        self.source_legs.insert(0, {'t0': 0.0, 't1': self.shoot_start_t,
+            'x0': start_pt[0], 'y0': start_pt[1], 'x1': start_pt[0], 'y1': start_pt[1],
+            'kind': 'idle_wait_shoot_start', 'line': None})
+
+        # bisect-able index of source_legs' start times -- source_legs
+        # is now complete and won't change again, used by
+        # _clearOfLine/_clearOfSourcePos during _buildRecoveryLegs
+        # (see _posAtLegsIndexed)
+        self._source_starts = [leg['t0'] for leg in self.source_legs]
+
+    # ---- recovery (OBN vessel, after ALL nodes lines are laid) ----
+
+    @staticmethod
+    def _posAtLegs(legs, t):
+        if not legs:
+            return (0.0, 0.0)
+        if t <= legs[0]['t0']:
+            return (legs[0]['x0'], legs[0]['y0'])
+        for leg in legs:
+            if leg['t0'] <= t <= leg['t1']:
+                if leg['t1'] <= leg['t0']:
+                    frac = 0.0
+                else:
+                    frac = (t - leg['t0']) / (leg['t1'] - leg['t0'])
+                return (leg['x0'] + frac * (leg['x1'] - leg['x0']),
+                        leg['y0'] + frac * (leg['y1'] - leg['y0']))
+        last = legs[-1]
+        return (last['x1'], last['y1'])
+
+    @staticmethod
+    def _posAtLegsIndexed(legs, starts, t):
+        """ Same result as _posAtLegs, but using `starts` (legs' own
+        't0' values, already sorted -- see e.g. self._obn_starts) to
+        bisect straight to the right leg instead of scanning the whole
+        list. build()'s offset-clearance checks call this (through
+        _waitForObnClearance/_clearOfLine/_clearOfSourcePos) up to a
+        few hundred times PER STATION of a real survey, so this turns
+        what would be an O(n^2)-ish build() into something that scales
+        to a real, large survey without taking noticeably long -- the
+        whole point of finishing the build before Play is ever
+        enabled (see VesselSimulationDialog._rebuildEngine) is that a
+        slow build must not become a slow, freeze-prone UI. `legs`
+        must be exactly the list `starts` was built from (not a copy,
+        not appended to since), or the two get out of sync. """
+        if not legs:
+            return (0.0, 0.0)
+        if t <= legs[0]['t0']:
+            return (legs[0]['x0'], legs[0]['y0'])
+        idx = bisect.bisect_right(starts, t) - 1
+        if idx < 0:
+            idx = 0
+        elif idx >= len(legs):
+            idx = len(legs) - 1
+        leg = legs[idx]
+        if not (leg['t0'] <= t <= leg['t1']) and idx + 1 < len(legs):
+            nxt = legs[idx + 1]
+            if nxt['t0'] <= t <= nxt['t1']:
+                leg = nxt
+        if leg['t1'] <= leg['t0']:
+            frac = 0.0
+        else:
+            frac = max(0.0, min(1.0, (t - leg['t0']) / (leg['t1'] - leg['t0'])))
+        return (leg['x0'] + frac * (leg['x1'] - leg['x0']),
+                leg['y0'] + frac * (leg['y1'] - leg['y0']))
+
+    def _clearOfLine(self, line_pts, t):
+        """ True if the source vessel's position at time t is farther
+        than max_offset from EVERY point of line_pts -- t at or beyond
+        the source vessel's own last leg always counts as clear (it's
+        done shooting by then). """
+        if t >= self.source_end_t:
+            return True
+        sx, sy = self._posAtLegsIndexed(self.source_legs, self._source_starts, t)
+        for (x, y) in line_pts:
+            if math.hypot(x - sx, y - sy) < self.max_offset:
+                return False
+        return True
+
+    def _findRecoveryStart(self, line_pts, lower_bound):
+        """ Earliest time >= lower_bound at which the source vessel is
+        clear of line_pts (see _clearOfLine) -- found by sampling (400
+        steps across the remaining source-vessel schedule), not solved
+        in closed form; fine for a visualization. """
+        if self._clearOfLine(line_pts, lower_bound):
+            return lower_bound
+        span = max(self.source_end_t - lower_bound, 1.0)
+        n_steps = 400
+        step = span / n_steps
+        t = lower_bound
+        for _ in range(n_steps):
+            t += step
+            if t >= self.source_end_t:
+                return self.source_end_t
+            if self._clearOfLine(line_pts, t):
+                return t
+        return self.source_end_t
+
+    def _clearOfSourcePos(self, pos, t):
+        """ True if the source vessel's interpolated position at time t
+        is farther than max_offset from `pos` (a fixed point) -- the
+        mirror of _clearOfLine, but vessel-to-vessel: used while the
+        OBN vessel is actively recovering, so it never physically
+        drives itself into the source vessel's own max-offset circle,
+        on top of the (stricter) _clearOfLine/_findRecoveryStart check
+        already gating when each line is allowed to start recovering. """
+        if t >= self.source_end_t:
+            return True
+        sx, sy = self._posAtLegsIndexed(self.source_legs, self._source_starts, t)
+        return math.hypot(sx - pos[0], sy - pos[1]) >= self.max_offset
+
+    def _waitForSourceClearance(self, pos, lower_bound):
+        """ Earliest time >= lower_bound at which the source vessel is
+        farther than max_offset from `pos` -- same 400-step sampling as
+        _waitForObnClearance, used the other way around during
+        recovery. Never returns later than self.source_end_t. """
+        if self._clearOfSourcePos(pos, lower_bound):
+            return lower_bound
+        span = max(self.source_end_t - lower_bound, 1.0)
+        n_steps = 400
+        step = span / n_steps
+        t = lower_bound
+        for _ in range(n_steps):
+            t += step
+            if t >= self.source_end_t:
+                return self.source_end_t
+            if self._clearOfSourcePos(pos, t):
+                return t
+        return self.source_end_t
+
+    def _appendObnWait(self, pos, t, line_num):
+        """ If the source vessel's max-offset circle currently covers
+        `pos`, appends an idle leg there until it clears and returns
+        the new (possibly later) time; otherwise returns t unchanged.
+        Called before every leg of the OBN vessel's recovery run, the
+        mirror of _appendSourceWait. """
+        wait_t = self._waitForSourceClearance(pos, t)
+        if wait_t > t:
+            self.obn_legs.append({'t0': t, 't1': wait_t,
+                'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
+                'kind': 'idle_wait_recovery', 'line': line_num})
+        return wait_t
+
+    def _buildRecoveryLegs(self):
+        t = self.deploy_end_t
+        pos = self._obn_deploy_end_pos
+
+        points_by_line = {}
+        for p in self.obn_points:
+            points_by_line.setdefault(p['line'], []).append(p)
+        for p_list in points_by_line.values():
+            p_list.sort(key=lambda p: p['station'])
+
+        n_lines = max(1, len(self.obn_lines))
+        for li, (line_num, pts) in enumerate(self.obn_lines):
+            if li % 10 == 0:
+                self._progress("recovery", li / n_lines)
+            start_t = self._findRecoveryStart(pts, t)
+            if start_t > t:
+                # idle leg -- OBN vessel waits in place for the source
+                # vessel to clear max_offset of this line
+                self.obn_legs.append({'t0': t, 't1': start_t,
+                    'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
+                    'kind': 'idle_wait_recovery', 'line': line_num})
+                t = start_t
+
+            # pick up from whichever end is closer, to minimize transit
+            d_first = math.hypot(pts[0][0] - pos[0], pts[0][1] - pos[1])
+            d_last = math.hypot(pts[-1][0] - pos[0], pts[-1][1] - pos[1])
+            reverse = d_last < d_first
+            ordered = list(reversed(pts)) if reverse else pts
+            ordered_info = list(reversed(points_by_line[line_num])) if reverse else points_by_line[line_num]
+
+            if (pos[0], pos[1]) != (ordered[0][0], ordered[0][1]):
+                t = self._appendObnWait(pos, t, line_num)
+                dist = math.hypot(ordered[0][0] - pos[0], ordered[0][1] - pos[1])
+                dur = dist / self.obn_speed
+                self.obn_legs.append({'t0': t, 't1': t + dur,
+                    'x0': pos[0], 'y0': pos[1], 'x1': ordered[0][0], 'y1': ordered[0][1],
+                    'kind': 'reposition', 'line': line_num})
+                t += dur
+                pos = ordered[0]
+
+            ordered_info[0]['pickup_t'] = t
+            for si in range(1, len(ordered)):
+                x0, y0 = ordered[si - 1]
+                x1, y1 = ordered[si]
+                t = self._appendObnWait((x0, y0), t, line_num)
+                dist = math.hypot(x1 - x0, y1 - y0)
+                dur = dist / self.obn_speed if dist > 0 else 0.0
+                self.obn_legs.append({'t0': t, 't1': t + dur,
+                    'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+                    'kind': 'recover', 'line': line_num})
+                t += dur
+                ordered_info[si]['pickup_t'] = t
+            pos = ordered[-1]
+            self.obn_line_recover_end[line_num] = t
+
+        self.recovery_end_t = t
+
+
+class VesselSimCanvas(QWidget):
+    """ Custom-painted mini-map for VesselSimulationDialog -- draws the
+    background polygons (pol2/polshot/halo, if loaded), the OBN lines
+    as a thin reference network, the deposited OBN markers, the fired
+    sail lines as faint dotted lines (not solid dots -- they'd pile up
+    and obstruct the view), the max-offset exclusion circle (around
+    the OBN vessel while deploying/shooting, around the source vessel
+    once recovery starts -- see setState's recovery_mode), and the two
+    ship icons, all in one QPainter pass per frame. Uses a simple fit-
+    to-widget linear transform (survey X/Y -> pixels, north up,
+    aspect-ratio preserved/letterboxed) instead of a real QgsMapCanvas
+    -- this needs to redraw fast and often (animation) and never needs
+    panning/zooming/real basemap layers. """
+
+    def __init__(self, obn_lines, source_lines, polygons, max_offset, parent=None):
+        super().__init__(parent)
+        self.obn_lines = obn_lines
+        self.source_lines = source_lines
+        self.polygons = polygons
+        self.max_offset = max_offset
+        self.setMinimumSize(500, 420)
+        self.setStyleSheet("background-color: #dce9f0;")
+
+        self.obn_pos = None
+        self.source_pos = None
+        self.obn_visible_points = []
+        self.shot_visible_lines = []   # [[(x,y), ...], ...] -- one list per sail line fired so far
+        self.recovery_mode = False     # True once the OBN vessel is recovering -- moves the offset circle to the source vessel
+
+        self._computeExtent()
+
+    def _computeExtent(self):
+        xs, ys = [], []
+        for _, pts in self.obn_lines:
+            for (x, y) in pts:
+                xs.append(x); ys.append(y)
+        for _, pts in self.source_lines:
+            for (x, y) in pts:
+                xs.append(x); ys.append(y)
+        for ring, _ in self.polygons:
+            for (x, y) in ring:
+                xs.append(x); ys.append(y)
+        if not xs:
+            xs, ys = [0.0, 1.0], [0.0, 1.0]
+        xmin, xmax = min(xs), max(xs)
+        ymin, ymax = min(ys), max(ys)
+        pad = max((xmax - xmin), (ymax - ymin), 1.0) * 0.08
+        pad = max(pad, self.max_offset * 0.15)
+        self.xmin, self.xmax = xmin - pad, xmax + pad
+        self.ymin, self.ymax = ymin - pad, ymax + pad
+
+    def _toPx(self, x, y):
+        w, h = self.width(), self.height()
+        dx = max(self.xmax - self.xmin, 1e-6)
+        dy = max(self.ymax - self.ymin, 1e-6)
+        scale = min(w / dx, h / dy)
+        ox = (w - dx * scale) / 2.0
+        oy = (h - dy * scale) / 2.0
+        px = ox + (x - self.xmin) * scale
+        py = h - (oy + (y - self.ymin) * scale)   # flip Y (north up)
+        return px, py, scale
+
+    def setState(self, obn_pos, source_pos, obn_visible_points, shot_visible_lines, recovery_mode):
+        self.obn_pos = obn_pos
+        self.source_pos = source_pos
+        self.obn_visible_points = obn_visible_points
+        self.shot_visible_lines = shot_visible_lines
+        self.recovery_mode = recovery_mode
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        for ring, color in self.polygons:
+            if len(ring) < 3:
+                continue
+            poly = QPolygonF()
+            for (x, y) in ring:
+                px, py, _ = self._toPx(x, y)
+                poly.append(QPointF(px, py))
+            # outline only -- no fill, so it never covers the ships/
+            # points moving inside it
+            painter.setPen(QPen(color, 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPolygon(poly)
+
+        # only the OBN lines are drawn as a faint reference network --
+        # the sail lines are dense enough (every source pass) that
+        # drawing all of them at once just paints the whole survey
+        # area blue; the fired-shot dots and the polygon outline
+        # already show where the source vessel has been/is going
+        painter.setBrush(Qt.NoBrush)
+        for _, pts in self.obn_lines:
+            self._drawPath(painter, pts, QColor(255, 140, 0, 70))
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(255, 140, 0)))
+        for (x, y) in self.obn_visible_points:
+            px, py, _ = self._toPx(x, y)
+            painter.drawEllipse(QPointF(px, py), 3.0, 3.0)
+
+        # sails already fired: a very faint, thin, DOTTED line per sail
+        # line instead of accumulating filled dots -- opaque/semi-
+        # opaque dots pile up over the whole run and end up burying the
+        # OBN vessel/offset circle right when recovery is happening,
+        # which is exactly when they matter most to see clearly
+        painter.setBrush(Qt.NoBrush)
+        dot_pen = QPen(QColor(0, 90, 255, 55), 1, Qt.DotLine)
+        for line_pts in self.shot_visible_lines:
+            if len(line_pts) < 2:
+                continue
+            painter.setPen(dot_pen)
+            path_pts = [QPointF(*self._toPx(x, y)[:2]) for (x, y) in line_pts]
+            for i in range(1, len(path_pts)):
+                painter.drawLine(path_pts[i - 1], path_pts[i])
+
+        # offset circle drawn AFTER the sail lines (and before the
+        # ships) so it always stays visible on top of them instead of
+        # getting painted over -- around the OBN vessel while it's
+        # still deploying/shooting hasn't started recovering yet, and
+        # around the SOURCE vessel once recovery begins (that's the
+        # vessel the OBN vessel itself must then stay clear of, see
+        # VesselSimEngine._waitForSourceClearance)
+        circle_pos = self.source_pos if self.recovery_mode else self.obn_pos
+        if circle_pos is not None:
+            cx, cy, scale = self._toPx(*circle_pos)
+            r = self.max_offset * scale
+            painter.setPen(QPen(QColor(220, 30, 30, 230), 2, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(QPointF(cx, cy), r, r)
+
+        if self.obn_pos is not None:
+            self._drawShip(painter, self.obn_pos, QColor(200, 90, 0))
+        if self.source_pos is not None:
+            self._drawShip(painter, self.source_pos, QColor(0, 60, 200))
+
+        painter.end()
+
+    def _drawPath(self, painter, pts, color):
+        if len(pts) < 2:
+            return
+        painter.setPen(QPen(color, 1))
+        path_pts = [QPointF(self._toPx(x, y)[0], self._toPx(x, y)[1]) for (x, y) in pts]
+        for i in range(1, len(path_pts)):
+            painter.drawLine(path_pts[i - 1], path_pts[i])
+
+    def _drawShip(self, painter, pos, color):
+        px, py, _ = self._toPx(*pos)
+        size = 8.0
+        tri = QPolygonF([QPointF(px, py - size), QPointF(px - size * 0.7, py + size * 0.6),
+                          QPointF(px + size * 0.7, py + size * 0.6)])
+        painter.setPen(QPen(Qt.black, 1))
+        painter.setBrush(QBrush(color))
+        painter.drawPolygon(tri)
+
+
+class VesselSimulationDialog(QDialog):
+    """ Computations > Vessel Operations Simulation... -- animated,
+    play/pause/speed/scrub-controlled visualization of the OBN
+    deployment/recovery vessel and the source (shooting) vessel
+    operating together, built from a VesselSimEngine timeline (see its
+    docstring for the rules modeled). OBN/Source vessel speed, the
+    number of lines before shooting starts, how many nodes lines the
+    OBN vessel lays per pass, and the max offset are all live-editable
+    here (Recalcular button) -- e.g. if the source vessel looks too
+    slow relative to the OBN vessel, bump "Fonte (nos)" up and
+    recalculate, without having to close this and dig through the
+    Computations menus. """
+
+    TICK_MS = 50   # ~20 fps
+
+    def __init__(self, parent, obn_lines, source_lines, polygons,
+                 obn_speed_kn, source_speed_kn, max_offset_m,
+                 lines_before_shoot, max_soak_hours, obn_lines_per_pass=1):
+        super().__init__(parent)
+        self.obn_lines = obn_lines
+        self.source_lines = source_lines
+        self.max_soak_hours = max_soak_hours
+        self.engine = None
+        self.setWindowTitle("Vessel Operations Simulation")
+        self.resize(860, 720)
+
+        self.simTime = 0.0
+        self.playing = False
+        self._speedSpinInitialized = False
+
+        vbox = QVBoxLayout(self)
+
+        legendLabel = QLabel(
+            '<span style="color: rgb(200,90,0);">&#9650;</span> Navio OBN &nbsp;&nbsp; '
+            '<span style="color: rgb(0,60,200);">&#9650;</span> Navio Fonte &nbsp;&nbsp; '
+            '<span style="color: rgb(255,140,0);">&#9679;</span> OBN lancado &nbsp;&nbsp; '
+            '<span style="color: rgb(0,90,255);">&#9679;</span> Sail (tiro) &nbsp;&nbsp; '
+            'Circulo tracejado = offset maximo (no navio OBN ate iniciar o recolhimento, '
+            'depois no navio Fonte)')
+        vbox.addWidget(legendLabel)
+
+        self.canvas = VesselSimCanvas(obn_lines, source_lines, polygons, max_offset_m, self)
+        vbox.addWidget(self.canvas, 1)
+
+        self.statusLabel = QLabel()
+        self.statusLabel.setTextFormat(Qt.RichText)
+        self.statusLabel.setStyleSheet("font-weight: bold;")
+        vbox.addWidget(self.statusLabel)
+
+        self.countersLabel = QLabel()
+        self.countersLabel.setTextFormat(Qt.RichText)
+        vbox.addWidget(self.countersLabel)
+
+        self.warnLabel = QLabel()
+        self.warnLabel.setStyleSheet("color: #a04000;")
+        self.warnLabel.hide()
+        vbox.addWidget(self.warnLabel)
+
+        self.progressSlider = QSlider(Qt.Horizontal)
+        self.progressSlider.setRange(0, 1000)
+        self.progressSlider.sliderMoved.connect(self._onScrub)
+        vbox.addWidget(self.progressSlider)
+
+        # Live simulation parameters -- rebuild the engine (Recalcular)
+        # instead of reopening this dialog from the Computations menu
+        paramRow = QHBoxLayout()
+        paramRow.addWidget(QLabel("OBN (nos):"))
+        self.obnSpeedSpin = QDoubleSpinBox()
+        self.obnSpeedSpin.setRange(0.1, 30.0)
+        self.obnSpeedSpin.setDecimals(2)
+        self.obnSpeedSpin.setValue(obn_speed_kn)
+        paramRow.addWidget(self.obnSpeedSpin)
+
+        paramRow.addWidget(QLabel("Fonte (nos):"))
+        self.sourceSpeedSpin = QDoubleSpinBox()
+        self.sourceSpeedSpin.setRange(0.1, 60.0)
+        self.sourceSpeedSpin.setDecimals(2)
+        self.sourceSpeedSpin.setValue(source_speed_kn)
+        paramRow.addWidget(self.sourceSpeedSpin)
+
+        paramRow.addWidget(QLabel("Linhas antes do tiro:"))
+        self.linesBeforeSpin = QSpinBox()
+        self.linesBeforeSpin.setRange(1, 1000)
+        self.linesBeforeSpin.setValue(lines_before_shoot)
+        paramRow.addWidget(self.linesBeforeSpin)
+
+        paramRow.addWidget(QLabel("Linhas de nodes/passada:"))
+        self.linesPerPassSpin = QSpinBox()
+        self.linesPerPassSpin.setRange(1, 10)
+        self.linesPerPassSpin.setValue(obn_lines_per_pass)
+        paramRow.addWidget(self.linesPerPassSpin)
+
+        paramRow.addWidget(QLabel("Offset max (m):"))
+        self.maxOffsetSpin = QDoubleSpinBox()
+        self.maxOffsetSpin.setRange(1.0, 1000000.0)
+        self.maxOffsetSpin.setDecimals(0)
+        self.maxOffsetSpin.setValue(max_offset_m)
+        paramRow.addWidget(self.maxOffsetSpin)
+
+        recalcBtn = QPushButton("Recalcular")
+        recalcBtn.clicked.connect(self._rebuildEngine)
+        paramRow.addWidget(recalcBtn)
+        paramRow.addStretch()
+        vbox.addLayout(paramRow)
+
+        # live readout of the source (Fonte) vessel's own instantaneous
+        # speed -- computed straight from the current leg's real
+        # distance/duration (see _render), so it's a direct check on
+        # whether the vessel is actually moving at a constant speed or
+        # not, not just an assumption
+        speedDisplayRow = QHBoxLayout()
+        speedDisplayRow.addWidget(QLabel("Velocidade atual do navio Fonte:"))
+        self.sourceSpeedDisplay = QLabel("-- nos")
+        self.sourceSpeedDisplay.setStyleSheet("font-weight: bold;")
+        speedDisplayRow.addWidget(self.sourceSpeedDisplay)
+        speedDisplayRow.addWidget(QLabel("  Navio OBN:"))
+        self.obnSpeedDisplay = QLabel("-- nos")
+        self.obnSpeedDisplay.setStyleSheet("font-weight: bold;")
+        speedDisplayRow.addWidget(self.obnSpeedDisplay)
+        # live distance between the two vessels vs. the max-offset in
+        # use -- lets you check directly, in numbers, whenever the
+        # speed above drops to 0 that it's really the offset rule
+        # pausing the vessel (distance <= offset) and not some other
+        # bug, instead of having to judge it by eye on the small map
+        speedDisplayRow.addWidget(QLabel("  Distancia OBN-Fonte:"))
+        self.vesselDistanceDisplay = QLabel("--")
+        speedDisplayRow.addWidget(self.vesselDistanceDisplay)
+        speedDisplayRow.addStretch()
+        vbox.addLayout(speedDisplayRow)
+
+        controlRow = QHBoxLayout()
+        self.playBtn = QPushButton("Play")
+        self.playBtn.clicked.connect(self._togglePlay)
+        controlRow.addWidget(self.playBtn)
+
+        resetBtn = QPushButton("Reset")
+        resetBtn.clicked.connect(self._reset)
+        controlRow.addWidget(resetBtn)
+
+        # velocidade do levantamento -- how fast simulated time advances
+        # per real second (playback speed, NOT any vessel's own speed);
+        # slider + spinbox kept in sync both ways, slider just faster
+        # to drag
+        controlRow.addWidget(QLabel("Velocidade do levantamento:"))
+        self.speedSlider = QSlider(Qt.Horizontal)
+        self.speedSlider.setRange(1, 200000)
+        self.speedSlider.setFixedWidth(160)
+        controlRow.addWidget(self.speedSlider)
+        self.speedSpin = QDoubleSpinBox()
+        self.speedSpin.setRange(1.0, 200000.0)
+        self.speedSpin.setDecimals(0)
+        self.speedSpin.setSuffix(" x")
+        controlRow.addWidget(self.speedSpin)
+        controlRow.addStretch()
+
+        self.speedSlider.valueChanged.connect(self._onPlaybackSpeedSliderChanged)
+        self.speedSpin.valueChanged.connect(self._onPlaybackSpeedSpinChanged)
+
+        closeBtn = QPushButton("Fechar")
+        closeBtn.clicked.connect(self.close)
+        controlRow.addWidget(closeBtn)
+
+        vbox.addLayout(controlRow)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(self.TICK_MS)
+        self.timer.timeout.connect(self._tick)
+
+        self._rebuildEngine()
+
+    def _onPlaybackSpeedSliderChanged(self, v):
+        if abs(self.speedSpin.value() - v) > 1e-6:
+            self.speedSpin.blockSignals(True)
+            self.speedSpin.setValue(v)
+            self.speedSpin.blockSignals(False)
+
+    def _onPlaybackSpeedSpinChanged(self, val):
+        v = int(round(val))
+        if self.speedSlider.value() != v:
+            self.speedSlider.blockSignals(True)
+            self.speedSlider.setValue(v)
+            self.speedSlider.blockSignals(False)
+
+    def _rebuildEngine(self):
+        """ (Re)builds the VesselSimEngine from whatever is currently
+        in the parameter spinboxes above, resets playback to t=0, and
+        refreshes the canvas' extent/max-offset circle (geometry
+        itself -- obn_lines/source_lines -- never changes here, only
+        speeds/offset/lines-before-shoot). Also runs once at startup,
+        with the values this dialog was opened with. """
+        self.playing = False
+        self.timer.stop()
+        self.playBtn.setText("Play")
+
+        engine = VesselSimEngine(self.obn_lines, self.source_lines,
+            self.obnSpeedSpin.value(), self.sourceSpeedSpin.value(),
+            self.maxOffsetSpin.value(), self.linesBeforeSpin.value(),
+            self.max_soak_hours, self.linesPerPassSpin.value())
+
+        # the ENTIRE timeline (every leg, every offset-clearance check)
+        # is computed here, in full, before Play is ever enabled --
+        # nothing is calculated during playback itself, so once the
+        # movie starts the two vessels' speeds only ever change because
+        # of a genuine offset wait, never because the app is busy
+        # computing. This can take a moment for a large survey, so it
+        # shows real progress instead of freezing with no feedback.
+        progress = QProgressDialog("Calculando o levantamento completo...", None, 0, 300, self)
+        progress.setWindowTitle("Vessel Operations Simulation")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+        stage_base = {"obn": 0, "source": 100, "recovery": 200}
+        stage_label = {"obn": "Lancamento dos Nodes (navio OBN)...",
+            "source": "Tiro (navio Fonte)...", "recovery": "Recolhimento dos OBNs..."}
+
+        def _onProgress(stage, frac):
+            progress.setLabelText(stage_label.get(stage, "Calculando..."))
+            progress.setValue(stage_base.get(stage, 0) + int(100 * frac))
+            QApplication.processEvents()
+
+        try:
+            ok = engine.build(progress_cb=_onProgress)
+        finally:
+            progress.setValue(300)
+            progress.close()
+
+        if not ok:
+            QMessageBox.warning(self, "Vessel Operations Simulation",
+                engine.error or "Falha ao montar a simulacao.")
+            return
+
+        self.engine = engine
+        self.simTime = 0.0
+        self.canvas.max_offset = engine.max_offset
+        self.canvas._computeExtent()
+
+        # shot_points is built in strictly non-decreasing fired_t order
+        # (t only ever advances while _buildSourceLegs runs) -- caching
+        # that as a plain list here lets _render bisect straight to
+        # "everything fired so far" every frame, instead of scanning
+        # every shot point in the whole survey on every single frame
+        # regardless of where playback is (see _render)
+        self._shot_fired_ts = [p['fired_t'] for p in engine.shot_points]
+        self._obn_deposit_ts = [p['deposit_t'] for p in engine.obn_points]
+
+        if engine.soak_warnings:
+            n = len(engine.soak_warnings)
+            self.warnLabel.setText("Aviso: %d OBN(s) ficariam na agua mais tempo que o "
+                "maximo configurado (%.0f h)." % (n, engine.max_soak_hours))
+            self.warnLabel.show()
+        else:
+            self.warnLabel.hide()
+
+        # only set the PLAYBACK speed's default the first time (so it
+        # finishes in ~45 real seconds) -- afterward, Recalcular never
+        # overrides whatever playback speed the user already chose
+        if not self._speedSpinInitialized:
+            default_speed = max(engine.total_t / 45.0, 1.0) if engine.total_t > 0 else 1.0
+            self.speedSpin.setValue(default_speed)
+            self._speedSpinInitialized = True
+
+        self._render()
+
+    def _togglePlay(self):
+        self.playing = not self.playing
+        if self.playing:
+            if self.simTime >= self.engine.total_t:
+                self.simTime = 0.0
+            self.playBtn.setText("Pause")
+            self.timer.start()
+        else:
+            self.playBtn.setText("Play")
+            self.timer.stop()
+
+    def _reset(self):
+        self.playing = False
+        self.timer.stop()
+        self.playBtn.setText("Play")
+        self.simTime = 0.0
+        self._render()
+
+    def _onScrub(self, value):
+        self.playing = False
+        self.timer.stop()
+        self.playBtn.setText("Play")
+        total = max(self.engine.total_t, 1e-6)
+        self.simTime = (value / 1000.0) * total
+        self._render()
+
+    def _tick(self):
+        dt = (self.TICK_MS / 1000.0) * self.speedSpin.value()
+        self.simTime += dt
+        if self.simTime >= self.engine.total_t:
+            self.simTime = self.engine.total_t
+            self.playing = False
+            self.timer.stop()
+            self.playBtn.setText("Play")
+        self._render()
+
+    def _render(self):
+        if self.engine is None:
+            return
+        t = self.simTime
+        engine = self.engine
+
+        obn_pos = VesselSimEngine._posAtLegs(engine.obn_legs, t)
+        source_pos = VesselSimEngine._posAtLegs(engine.source_legs, t)
+
+        obn_cutoff = bisect.bisect_right(self._obn_deposit_ts, t)
+        obn_visible = [(p['x'], p['y']) for p in engine.obn_points[:obn_cutoff]
+            if p['pickup_t'] is None or t < p['pickup_t']]
+
+        # group fired shot points into one polyline per sail line, in
+        # firing order, so the canvas can draw a faint dotted line per
+        # line instead of a pile of dots (see VesselSimCanvas.paintEvent).
+        # bisect straight to "everything fired so far" (self._shot_fired_ts
+        # is sorted, see _rebuildEngine) instead of scanning every shot
+        # point in the whole survey every single frame -- and cap how
+        # many points actually get grouped/drawn, so painting the trail
+        # stays a constant, bounded cost per frame no matter how far
+        # into a large survey the movie has progressed (otherwise the
+        # ever-growing trail redraw is real per-frame work that piles
+        # up over the run and can visibly slow the movie down, which
+        # looks like the ships themselves are losing speed)
+        cutoff = bisect.bisect_right(self._shot_fired_ts, t)
+        visible_pts = engine.shot_points[:cutoff]
+        MAX_TRAIL_PTS = 4000
+        if len(visible_pts) > MAX_TRAIL_PTS:
+            stride = max(1, len(visible_pts) // MAX_TRAIL_PTS)
+            visible_pts = visible_pts[::stride]
+        shot_lines = {}
+        for p in visible_pts:
+            shot_lines.setdefault(p['line'], []).append((p['x'], p['y']))
+        shot_visible_lines = list(shot_lines.values())
+
+        recovery_mode = t >= engine.deploy_end_t
+
+        self.canvas.setState(obn_pos, source_pos, obn_visible, shot_visible_lines, recovery_mode)
+
+        if engine.total_t > 0:
+            self.progressSlider.blockSignals(True)
+            self.progressSlider.setValue(int(1000 * t / engine.total_t))
+            self.progressSlider.blockSignals(False)
+
+        self.statusLabel.setText(self._statusText(t))
+        self.countersLabel.setText(self._countersText(t))
+
+        source_leg = self._legAt(engine.source_legs, t)
+        obn_leg = self._legAt(engine.obn_legs, t)
+        source_kn = self._legSpeedFromLeg(source_leg)
+        obn_kn = self._legSpeedFromLeg(obn_leg)
+
+        source_waiting = source_leg is not None and source_leg['kind'].startswith('idle_wait')
+        self.sourceSpeedDisplay.setText(
+            ("%.2f nos (PARADO -- offset)" % source_kn) if (source_waiting and source_kn == 0.0)
+            else ("%.2f nos" % source_kn) if source_kn is not None else "-- nos")
+        self.sourceSpeedDisplay.setStyleSheet(
+            "font-weight: bold; color: #a04000;" if source_waiting else "font-weight: bold;")
+
+        obn_waiting = obn_leg is not None and obn_leg['kind'].startswith('idle_wait')
+        self.obnSpeedDisplay.setText(
+            ("%.2f nos (PARADO -- offset)" % obn_kn) if (obn_waiting and obn_kn == 0.0)
+            else ("%.2f nos" % obn_kn) if obn_kn is not None else "-- nos")
+        self.obnSpeedDisplay.setStyleSheet(
+            "font-weight: bold; color: #a04000;" if obn_waiting else "font-weight: bold;")
+
+        if obn_pos is not None and source_pos is not None:
+            d = math.hypot(obn_pos[0] - source_pos[0], obn_pos[1] - source_pos[1])
+            self.vesselDistanceDisplay.setText("%.0f m (offset max: %.0f m)" % (d, engine.max_offset))
+        else:
+            self.vesselDistanceDisplay.setText("--")
+
+    @staticmethod
+    def _legSpeedFromLeg(leg):
+        """ A given leg's own actual speed (knots), straight from its
+        real distance/duration (dist/(t1-t0)), not the configured
+        speed parameter -- a direct check on whether the vessel is
+        really moving at a constant speed while underway (every
+        'deploy'/'shoot'/'recover'/'reposition' leg is built at a
+        single constant speed by construction; only idle/wait legs are
+        genuinely 0). Returns None if there's no leg (nothing built
+        yet, or t is out of range). """
+        if leg is None:
+            return None
+        dur = leg['t1'] - leg['t0']
+        if dur <= 0:
+            return 0.0
+        dist = math.hypot(leg['x1'] - leg['x0'], leg['y1'] - leg['y0'])
+        return (dist / dur) / KNOTS_TO_MS
+
+    def _countersText(self, t):
+        engine = self.engine
+        n_obn = len(self.obn_lines)
+        n_source = len(self.source_lines)
+        laid = sum(1 for lt in engine.obn_line_deploy_end.values() if lt <= t)
+        recovered = sum(1 for lt in engine.obn_line_recover_end.values() if lt <= t)
+        shot = sum(1 for lt in engine.source_line_end.values() if lt <= t)
+        return ("Linhas de Nodes lancadas: <b>%d/%d</b> (recolhidas: <b>%d/%d</b>) "
+            "&nbsp;&nbsp;|&nbsp;&nbsp; Sail Lines: <b>%d/%d</b>"
+            % (laid, n_obn, recovered, n_obn, shot, n_source))
+
+    def _statusText(self, t):
+        engine = self.engine
+        obn_leg = self._legAt(engine.obn_legs, t)
+        source_leg = self._legAt(engine.source_legs, t)
+
+        obn_desc = {
+            'reposition': "OBN: deslocando",
+            'deploy': "OBN: lancando linha %s",
+            'idle_wait_recovery': "OBN: aguardando offset liberar (linha %s)",
+            'recover': "OBN: recolhendo linha %s",
+        }
+        source_desc = {
+            'idle_wait_shoot_start': "Fonte: aguardando inicio",
+            'idle_wait_offset': "Fonte: aguardando offset liberar (circulo do OBN)",
+            'reposition': "Fonte: deslocando",
+            'shoot': "Fonte: atirando linha %s",
+        }
+
+        obn_txt = "OBN: --"
+        if obn_leg is not None:
+            template = obn_desc.get(obn_leg['kind'], "OBN: %s")
+            obn_txt = (template % obn_leg['line']) if '%s' in template else template
+        elif t >= engine.total_t:
+            obn_txt = "OBN: concluido"
+
+        source_txt = "Fonte: --"
+        if source_leg is not None:
+            template = source_desc.get(source_leg['kind'], "Fonte: %s")
+            source_txt = (template % source_leg['line']) if '%s' in template else template
+        elif t >= engine.source_end_t:
+            source_txt = "Fonte: concluido"
+
+        elapsed_h = t / 3600.0
+        return ("%s &nbsp;&nbsp;|&nbsp;&nbsp; %s &nbsp;&nbsp;|&nbsp;&nbsp; "
+            "Tempo simulado: %.1f h (%.1f dias)" % (obn_txt, source_txt, elapsed_h, elapsed_h / 24.0))
+
+    @staticmethod
+    def _legAt(legs, t):
+        for leg in legs:
+            if leg['t0'] <= t <= leg['t1']:
+                return leg
+        return None
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         QMainWindow.__init__(self)
@@ -1144,6 +2270,21 @@ class MainWindow(QMainWindow):
         self.surveyRecordLength = 6.0       # s, tempo de registro
         self.surveySampleRate = 2.0         # ms, intervalo de amostragem
         self.surveyReportFilename = "survey_report.pdf"
+
+        # Vessel Operations Simulation (Computations > Vessel Operations
+        # Simulation..., see VesselSimEngine/VesselSimulationDialog) --
+        # simObnSpeed: OBN deployment/recovery vessel speed (source
+        # vessel speed reuses self.surveyVesselSpeed above, same
+        # real-world quantity). simLinesBeforeShoot: how many OBN lines
+        # must be laid before the source vessel starts shooting.
+        # simMaxSoakHours: informational only -- the simulation flags
+        # (doesn't prevent) any node recovered later than this after
+        # being deployed. simObnLinesPerPass: how many adjacent nodes
+        # lines the OBN vessel lays in a single pass (1 or 2).
+        self.simObnSpeed = 5.0          # nos
+        self.simLinesBeforeShoot = 4
+        self.simMaxSoakHours = 240.0    # h (10 dias)
+        self.simObnLinesPerPass = 1
 
         # default layer styling (color/size/transparency/legend
         # visibility), can be changed via Layer Preferences menu -- also
@@ -2258,6 +3399,49 @@ class MainWindow(QMainWindow):
         computationsMenu.addAction(haloAct)
         haloAct.triggered.connect(self.computeNodesHalo)
 
+        computationsMenu.addSeparator()
+
+        vesselSimAct = QAction(QIcon(":/icons/polygon.png"), 'Vessel Operations Simulation...', self)
+        vesselSimAct.setStatusTip('Animated simulation: OBN vessel laying/recovering nodes and '
+            'source vessel shooting, with the max-offset recovery rule (see Simulation Parameters below)')
+        computationsMenu.addAction(vesselSimAct)
+        vesselSimAct.triggered.connect(self.showVesselSimulation)
+
+        # Vessel Operations Simulation parameters -- OBN deployment
+        # vessel speed, how many OBN lines must be laid before the
+        # source vessel starts, and max OBN soak time (informational
+        # warning only, see VesselSimEngine.build). Source vessel speed
+        # and max offset are NOT duplicated here -- they reuse
+        # self.surveyVesselSpeed/self.surveyMaxOffset from Survey
+        # Report (Parameters) above, since they're the same real-world
+        # quantities.
+        simParamsMenu = QMenu('Simulation Parameters', self)
+
+        actSimObnSpeed = QAction('OBN vessel speed (knots)', self)
+        actSimObnSpeed.setStatusTip('Speed of the OBN deployment/recovery vessel')
+        simParamsMenu.addAction(actSimObnSpeed)
+        actSimObnSpeed.triggered.connect(self.setSimObnSpeed)
+
+        actSimLinesBeforeShoot = QAction('Nodes lines before shooting starts', self)
+        actSimLinesBeforeShoot.setStatusTip('How many OBN lines the deployment vessel must finish '
+            'laying before the source vessel starts shooting')
+        simParamsMenu.addAction(actSimLinesBeforeShoot)
+        actSimLinesBeforeShoot.triggered.connect(self.setSimLinesBeforeShoot)
+
+        actSimMaxSoak = QAction('Max OBN soak time (hours)', self)
+        actSimMaxSoak.setStatusTip('Maximum time an OBN may stay in the water -- the simulation '
+            'warns (does not block) if any node would be recovered later than this')
+        simParamsMenu.addAction(actSimMaxSoak)
+        actSimMaxSoak.triggered.connect(self.setSimMaxSoak)
+
+        actSimObnLinesPerPass = QAction('OBN lines per pass', self)
+        actSimObnLinesPerPass.setStatusTip('How many adjacent nodes lines the OBN vessel lays '
+            'in a single pass (1 or 2)')
+        simParamsMenu.addAction(actSimObnLinesPerPass)
+        actSimObnLinesPerPass.triggered.connect(self.setSimObnLinesPerPass)
+
+        computationsMenu.addMenu(simParamsMenu)
+
         # Design
         designMenu = menubar.addMenu('&Design')
         self.designMenu = designMenu
@@ -2403,6 +3587,14 @@ class MainWindow(QMainWindow):
         # (Layers > GeoPackage) -- avoids the app's existing Ctrl+key
         # collisions.
         loadDesignMenu = QMenu('Load Design Layer (GPKG)', self)
+
+        loadAllGpkgAct = QAction('All (Nodes + Shots + Sail)', self)
+        loadAllGpkgAct.setStatusTip('Load Nodes, Shots and Sail Lines together from their auto-saved '
+            'GPKG copies (output_dir/GPKG) -- no file dialogs, no azimuth/spacing questions, geometry '
+            'taken directly from the survey\'s own Design parameters')
+        loadDesignMenu.addAction(loadAllGpkgAct)
+        loadAllGpkgAct.triggered.connect(self.loadAllDesignLayersFromGpkg)
+        loadDesignMenu.addSeparator()
 
         loadNodesGpkgAct = QAction('Nodes...', self)
         loadNodesGpkgAct.setStatusTip('Load a previously generated Nodes Grid from its GPKG copy (output_dir/GPKG)')
@@ -3681,6 +4873,23 @@ class MainWindow(QMainWindow):
         if name:
             self.surveyReportFilename = name
 
+        # Vessel Operations Simulation parameters
+        val = self._paramNumber(params, 'sim_obn_speed')
+        if val is not None and val > 0:
+            self.simObnSpeed = val
+
+        val = self._paramNumber(params, 'sim_lines_before_shoot')
+        if val is not None and val >= 1:
+            self.simLinesBeforeShoot = int(val)
+
+        val = self._paramNumber(params, 'sim_max_soak_hours')
+        if val is not None and val > 0:
+            self.simMaxSoakHours = val
+
+        val = self._paramNumber(params, 'sim_obn_lines_per_pass')
+        if val is not None and val >= 1:
+            self.simObnLinesPerPass = int(val)
+
         # Layer Preferences: nodes/shots/sail color+size, pol2/polshot/
         # halo polygon outline color+width, fold/azimuth map opacity and
         # color-legend visibility
@@ -3913,6 +5122,10 @@ class MainWindow(QMainWindow):
             'survey_record_length': self.surveyRecordLength,
             'survey_sample_rate': self.surveySampleRate,
             'survey_report_filename': self.surveyReportFilename,
+            'sim_obn_speed': self.simObnSpeed,
+            'sim_lines_before_shoot': self.simLinesBeforeShoot,
+            'sim_max_soak_hours': self.simMaxSoakHours,
+            'sim_obn_lines_per_pass': self.simObnLinesPerPass,
             'nodes_color': self.nodesColor.name(),
             'nodes_size': self.nodesSize,
             'nodes_opacity': self.nodesOpacity,
@@ -4704,6 +5917,37 @@ class MainWindow(QMainWindow):
             if not name.lower().endswith('.pdf'):
                 name += '.pdf'
             self.surveyReportFilename = name
+            self._saveParams()
+
+    def setSimObnSpeed(self):
+        val, ok = QInputDialog.getDouble(self, "Simulation Parameters",
+            "OBN vessel speed (knots):", self.simObnSpeed, 0.1, 30.0, 2)
+        if ok:
+            self.simObnSpeed = val
+            self._saveParams()
+
+    def setSimLinesBeforeShoot(self):
+        val, ok = QInputDialog.getInt(self, "Simulation Parameters",
+            "Numero de linhas de OBN a lancar antes do navio fonte comecar a atirar:",
+            self.simLinesBeforeShoot, 1, 1000, 1)
+        if ok:
+            self.simLinesBeforeShoot = val
+            self._saveParams()
+
+    def setSimMaxSoak(self):
+        val, ok = QInputDialog.getDouble(self, "Simulation Parameters",
+            "Tempo maximo que um OBN pode ficar na agua (horas):",
+            self.simMaxSoakHours, 0.1, 100000.0, 1)
+        if ok:
+            self.simMaxSoakHours = val
+            self._saveParams()
+
+    def setSimObnLinesPerPass(self):
+        val, ok = QInputDialog.getInt(self, "Simulation Parameters",
+            "Linhas de nodes lancadas por passada do navio OBN (1 ou 2):",
+            self.simObnLinesPerPass, 1, 10, 1)
+        if ok:
+            self.simObnLinesPerPass = val
             self._saveParams()
 
     def showHelp(self):
@@ -6197,6 +7441,98 @@ class MainWindow(QMainWindow):
             "Halo calculado: poligono de nodes expandido em {:.1f} m.\n"
             "Extensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
                 halo_dist, ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
+
+    def _extractSimLines(self, layer):
+        """ Group `layer`'s features by their 'l' (line) field, each
+        group's points ordered by 's' (station) -- used by the Vessel
+        Operations Simulation (see showVesselSimulation/VesselSimEngine)
+        to turn an already-loaded nodes/shots layer into an ordered
+        vessel path, the same L/S convention this app's own "x y s l"
+        files use everywhere else (see _saveGridLayer). Returns a list
+        of (line_num, [(x,y), ...]) sorted by line_num ascending, each
+        line's points sorted by station ascending -- or [] if the layer
+        has no usable 'l'/'s' fields. """
+        if layer is None or not layer.isValid():
+            return []
+        l_idx = self._findFieldIndex(layer, 'l')
+        s_idx = self._findFieldIndex(layer, 's')
+        if l_idx < 0 or s_idx < 0:
+            return []
+        by_line = {}
+        for f in layer.getFeatures():
+            geom = f.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            pt = geom.asPoint()
+            try:
+                l_val = float(f.attributes()[l_idx])
+                s_val = float(f.attributes()[s_idx])
+            except (TypeError, ValueError):
+                continue
+            by_line.setdefault(l_val, []).append((s_val, pt.x(), pt.y()))
+        lines = []
+        for l_val in sorted(by_line.keys()):
+            pts = sorted(by_line[l_val], key=lambda r: r[0])
+            lines.append((l_val, [(x, y) for (_, x, y) in pts]))
+        return lines
+
+    def showVesselSimulation(self):
+        """ Computations > Vessel Operations Simulation... -- builds a
+        VesselSimEngine from the currently loaded 'nodes' and 'sail'
+        layers (grouped into lines via their 'l'/'s' fields, see
+        _extractSimLines) and opens the animated
+        VesselSimulationDialog. The source vessel follows the Sail
+        Lines, not the raw Shots -- Sail Lines already fold in the
+        number of sources the vessel carries (e.g. 3 sources -> each
+        sail covers 3 shot lines), so they're the vessel's actual
+        trajectory; the individual shot lines are a derived product,
+        not something the source vessel physically sails.  Both layers
+        have to already be loaded (Design > Generate Nodes/Shots+Sail,
+        or Layers) -- this reuses whatever geometry is already on the
+        map instead of asking for parameters that would just duplicate
+        it. """
+        title = "Vessel Operations Simulation"
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        sail_layer = next((x for x in lay if x.name() == 'sail'), None)
+        if nodes_layer is None or sail_layer is None:
+            QMessageBox.warning(self, title,
+                "Carregue (ou gere via Design) as camadas Nodes e Sail Lines antes de simular.")
+            return
+
+        obn_lines = self._extractSimLines(nodes_layer)
+        source_lines = self._extractSimLines(sail_layer)
+        if not obn_lines or not source_lines:
+            QMessageBox.warning(self, title,
+                "Nao foi possivel agrupar Nodes/Sail em linhas (campos 'l'/'s' "
+                "nao encontrados ou vazios).")
+            return
+
+        # background context polygons, if loaded -- purely visual, no
+        # effect on the simulation itself
+        pol2_layer = next((x for x in lay if x.name() == 'pol2'), None)
+        polshot_layer = next((x for x in lay if x.name() == 'polshot'), None)
+        halo_layer = next((x for x in lay if x.name() == 'halo'), None)
+        polygons = []
+        for lyr, color in ((pol2_layer, QColor(255, 0, 0)), (polshot_layer, QColor(0, 0, 255)),
+                            (halo_layer, QColor(150, 150, 150))):
+            if lyr is None or not lyr.isValid():
+                continue
+            for f in lyr.getFeatures():
+                geom = f.geometry()
+                if geom is None or geom.isEmpty():
+                    continue
+                try:
+                    ring = [(pt.x(), pt.y()) for pt in geom.asPolygon()[0]]
+                except Exception:
+                    continue
+                polygons.append((ring, color))
+
+        dlg = VesselSimulationDialog(self, obn_lines, source_lines, polygons,
+            self.simObnSpeed, self.surveyVesselSpeed, self.surveyMaxOffset,
+            self.simLinesBeforeShoot, self.simMaxSoakHours, self.simObnLinesPerPass)
+        if dlg.engine is None:
+            return   # engine build failed -- dlg already showed the warning
+        dlg.exec_()
 
     def _computeGridPoints(self, poly_geom, dx, dy, azimuth, start_line, start_station,
                             include_boundary, title, progress_label,
@@ -7902,6 +9238,71 @@ class MainWindow(QMainWindow):
             pass
         return None
 
+    def loadAllDesignLayersFromGpkg(self):
+        """ Design > Load Design Layer (GPKG) > All (Nodes + Shots +
+        Sail) -- loads all three Design-generated layers at once from
+        their auto-saved GPKG copies in output_dir/GPKG (nodes.gpkg,
+        shots.gpkg, sail.gpkg), with NO file dialog and NO azimuth/dx/
+        dy/n_sources questions: since these are already-generated
+        Design layers, their real geometry is exactly known from the
+        survey's own stored Design parameters (Nodes Grid / Shots Grid
+        (Design)) -- so it's taken from there directly instead of
+        asking, same idea as _resolveNodesGeometry/_resolveShotsGeometry
+        but unconditional (not only when a project is open). Sail
+        Lines' azimuth/dx/dy are derived from the Shots Grid (Design)
+        parameters the same way Design > Generate Shots derives them
+        when it computes Sail Lines itself (see _computeSailLinesFromShots):
+        azimuth = shots azimuth, dx = pop (shots point spacing), dy =
+        n_sources * shots line spacing. Any layer whose GPKG file isn't
+        there yet is just skipped (reported at the end), the other(s)
+        still load normally. """
+        title = "Load Design Layers (GPKG)"
+        gpkg_dir = self._gpkgDir()
+        specs = [
+            ('nodes', 'Nodes', self.actShowNodesLayer),
+            ('shots', 'Shots', self.actShowShotsLayer),
+            ('sail', 'Sail Lines', self.actShowSailLayer),
+        ]
+        loaded = []
+        missing = []
+        for layer_name, friendly_name, view_checkbox in specs:
+            path = os.path.join(gpkg_dir, "%s.gpkg" % layer_name)
+            layer = QgsVectorLayer(path, layer_name, 'ogr') if os.path.exists(path) else None
+            if layer is None or not layer.isValid():
+                missing.append(friendly_name)
+                continue
+            self.replaceLayerInLay(layer_name, layer)
+            if view_checkbox is not None:
+                view_checkbox.setChecked(True)
+            loaded.append(friendly_name)
+
+        self.showVisibleMapLayers()
+
+        if 'Nodes' in loaded:
+            self.nodesAzimuth = self.nodesDesignAzimuth
+            self.nodesDx = self.nodesDesignDx
+            self.nodesDy = self.nodesDesignDy
+        if 'Shots' in loaded:
+            self.shotsAzimuth = self.shotsDesignAzimuth
+            self.shotsDx = self.shotsDesignDx
+            self.shotsDy = self.shotsDesignDy
+            self.shotsNSources = self.shotsDesignNSources
+        if 'Sail Lines' in loaded:
+            self.sailAzimuth = self.shotsDesignAzimuth
+            self.sailDx = self.shotsDesignDx
+            self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
+
+        msg = []
+        if loaded:
+            msg.append("Carregado(s) de %s:\n%s" % (gpkg_dir, ", ".join(loaded)))
+        if missing:
+            msg.append("Nao encontrado(s) (gere via Design antes):\n%s" % ", ".join(missing))
+        if msg:
+            (QMessageBox.information if loaded else QMessageBox.warning)(
+                self, title, "\n\n".join(msg))
+        else:
+            QMessageBox.warning(self, title, "Nenhum arquivo GPKG encontrado em:\n%s" % gpkg_dir)
+
     def loadDesignLayerFromGpkg(self, layer_name, friendly_name):
         """ Design > Load Design Layer (GPKG) > Nodes/Shots/Sail Lines...
         -- reload a Design-generated layer from its auto-saved
@@ -7937,11 +9338,31 @@ class MainWindow(QMainWindow):
         self.showVisibleMapLayers()
 
         if layer_name == 'nodes':
-            self._resolveNodesGeometry(friendly_name)
+            # a GPKG reload of an already-generated Design layer always
+            # has exactly known geometry -- taken straight from Nodes
+            # Grid (Design)'s stored parameters, unconditionally (not
+            # only when a project is open, unlike _resolveNodesGeometry),
+            # so this never asks
+            self.nodesAzimuth = self.nodesDesignAzimuth
+            self.nodesDx = self.nodesDesignDx
+            self.nodesDy = self.nodesDesignDy
         elif layer_name == 'shots':
-            self._resolveShotsGeometry(friendly_name)
+            self.shotsAzimuth = self.shotsDesignAzimuth
+            self.shotsDx = self.shotsDesignDx
+            self.shotsDy = self.shotsDesignDy
+            self.shotsNSources = self.shotsDesignNSources
         elif layer_name == 'sail':
-            self.sailAzimuth, self.sailDx, self.sailDy = self._askLineGeometry("sail lines", friendly_name)
+            # same as _resolveNodesGeometry/_resolveShotsGeometry, but
+            # unconditional -- a GPKG reload of an already-generated
+            # Design layer always has exactly known geometry, so it's
+            # taken straight from Shots Grid (Design)'s stored
+            # parameters (azimuth = shots azimuth, dx = pop, dy =
+            # n_sources * shots line spacing -- the same relationship
+            # Design > Generate Shots itself uses, see
+            # _computeSailLinesFromShots) instead of ever asking
+            self.sailAzimuth = self.shotsDesignAzimuth
+            self.sailDx = self.shotsDesignDx
+            self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
 
         QMessageBox.information(self, friendly_name, "%s carregado de:\n%s" % (friendly_name, path))
 
