@@ -4,9 +4,11 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
                              QMessageBox, QColorDialog, QStatusBar, QInputDialog,
                              QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy,
-                             QTableWidget, QTableWidgetItem, QProgressBar, QComboBox)
+                             QTableWidget, QTableWidgetItem, QProgressBar, QComboBox,
+                             QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
+                             QFormLayout, QDoubleSpinBox, QSpinBox, QCheckBox, QLineEdit)
 from PyQt5.QtGui import QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap
-from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer
+from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand,
@@ -16,8 +18,9 @@ from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRast
                        QgsMarkerSymbol,QgsSingleSymbolRenderer,QgsSingleBandPseudoColorRenderer,
                        QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,QgsFeatureRequest,
                        QgsFillSymbol,QgsRendererRange,QgsGraduatedSymbolRenderer,
-                       QgsSimpleFillSymbolLayer,
+                       QgsSimpleFillSymbolLayer,QgsLineSymbol,
                        QgsCoordinateReferenceSystem,
+                       QgsVectorFileWriter,
                        QgsWkbTypes)
 from map_tool import ConnectTool
 from map_tool import infoTool
@@ -44,6 +47,69 @@ CMP_RECORD_SIZE = struct.calcsize(CMP_RECORD_FMT)
 
 APP_VERSION = "2.6"
 APP_PROJECT = "UFF / SHELL"
+
+# Layers > GeoPackage (was "Shapefiles") -- file dialog filter shared by
+# every ogr*Input loader below. GeoPackage is a single-file OGR format
+# (.gpkg) that replaces the old multi-file Shapefile (.shp/.dbf/.shx/...)
+# as the vector format this app reads via QgsVectorLayer(path, name, 'ogr')
+# -- that call is format-agnostic, so only the filter/labels change here.
+GEOPACKAGE_FILE_FILTER = "GeoPackage (*.gpkg);;All files (*)"
+ASCII_FILE_FILTER = "ASCII / txt (*.txt);;All files (*)"
+
+# Layers > ascii files (was "txtfiles") -- default filename suggested in
+# the Open dialog for each loader, matching this app's own on-disk
+# convention (see the pol2.txt/polshot.txt startup auto-load above, and
+# nodes.txt/shots.txt as typically named by the user).
+ASCII_DEFAULT_FILENAMES = {
+    'nodes': 'nodes.txt',
+    'shots': 'shot.txt',
+    'pol2': 'pol2.txt',
+    'polshot': 'pol3.txt',
+}
+
+# View > Layer Order... -- every layer key this app can load, in the
+# default top-to-bottom drawing order (topmost/first = drawn on top of
+# the others on the map, matching QgsMapCanvas.setLayers' own
+# convention). self.layerOrder (persisted, see _applyParams/
+# _buildParamsDict) starts as a copy of this list and can be reordered
+# by the user via the dialog; LAYER_ORDER_LABELS is the friendly name
+# shown there, and LAYER_ORDER_VIEW_ACTIONS maps each key to the
+# attribute name of its View-menu checkable QAction (self.actShowXLayer),
+# used by both the "remove from map view" checkbox and Delete button in
+# that same dialog.
+LAYER_ORDER_KEYS = ['nodes', 'shots', 'sail', 'grid', 'pol2', 'polshot', 'halo',
+                     'ringfence', 'obs_surf', 'obs_subsurf',
+                     'bathymetry', 'fold_map', 'azimuth_map']
+LAYER_ORDER_LABELS = {
+    'nodes': 'Nodes',
+    'shots': 'Shots',
+    'sail': 'Sail',
+    'grid': 'Grid',
+    'pol2': 'Node Polygon',
+    'polshot': 'Shot Polygon',
+    'halo': 'Halo',
+    'ringfence': 'Ring Fence',
+    'obs_surf': 'Obstrucoes Superficie',
+    'obs_subsurf': 'Obstrucoes Subsuperficie',
+    'bathymetry': 'Bathymetry (raster)',
+    'fold_map': 'Fold Map',
+    'azimuth_map': 'Azimuth Map',
+}
+LAYER_ORDER_VIEW_ACTIONS = {
+    'nodes': 'actShowNodesLayer',
+    'shots': 'actShowShotsLayer',
+    'sail': 'actShowSailLayer',
+    'grid': 'actShowGridLayer',
+    'pol2': 'actShowPolNodeLayer',
+    'polshot': 'actShowPolShotLayer',
+    'halo': 'actShowHaloLayer',
+    'ringfence': 'actShowRingFenceLayer',
+    'obs_surf': 'actShowObsSurfLayer',
+    'obs_subsurf': 'actShowObsSubsurfLayer',
+    'bathymetry': 'actShowRasterBathyLayer',
+    'fold_map': 'actShowFoldLayer',
+    'azimuth_map': 'actShowAzimuthLayer',
+}
 
 # Named color ramps offered for the Fold Map (Layer Preferences > Fold Map
 # Layer > Color scale). Each is a low-to-high list of QColor -- the fold
@@ -93,8 +159,11 @@ janela ou a legenda do fold/azimuth map muda de tamanho.</p>
 <li><b>Connect</b> -- clique em dois pontos no mapa; mostra distancia (km) e
 azimute (graus) entre eles.</li>
 <li><b>Select Area</b> -- arraste um retangulo no mapa; mostra a contagem
-(ou, para Fold Map, o minimo/maximo/medio) da camada escolhida no
-combo ao lado do botao: <i>Nodes</i>, <i>Shots</i> ou <i>Fold Map</i>.</li>
+(ou, para Fold Map, o minimo/maximo/medio) da camada que estiver
+DESENHADA NO TOPO no momento -- ou seja, a primeira da lista em
+<i>View > Layer Order...</i> entre as que estao carregadas/visiveis.
+Sem combo pra escolher: mude qual camada e analisada subindo-a no
+Layer Order.</li>
 <li><b>Info tool</b> -- clique numa feicao pra ver seus atributos
 (linha/estacao, X/Y).</li>
 <li><b>Select</b> -- ferramenta interativa de selecao (tambem no menu
@@ -137,17 +206,16 @@ decimal.</p>
 
 <h3>Menu File</h3>
 <ul>
-<li><b>Data directory (input)</b> -- pasta padrao aberta pelos dialogos
-"Open file" do menu <i>Layers</i>, e usada tambem pra carregar
-automaticamente pol2.txt/polshot.txt quando o programa abre.</li>
-<li><b>Output directory (calculated files)</b> -- pasta onde vao os
-arquivos gerados pelo programa: os grids de <i>Design > Generate
-Nodes/Shots</i> (incluindo o sail.txt automatico), o cache <i>CMP
-File</i> e o PDF do <i>Survey Report</i>. Por padrao acompanha a
-<b>Data directory (input)</b> -- ou seja, comeca igual a ela e continua
-mudando junto sempre que voce troca a pasta de entrada -- ate voce
-escolher aqui uma pasta diferente, momento em que as duas passam a ser
-independentes (trocar a entrada nao mexe mais na saida).</li>
+<li><b>Working directory</b> -- UMA unica pasta usada tanto pra
+entrada quanto pra saida de arquivos: e a pasta padrao aberta pelos
+dialogos "Open file" do menu <i>Layers</i>, usada pra carregar
+automaticamente pol2.txt/polshot.txt quando o programa abre, E TAMBEM
+onde vao os arquivos gerados pelo programa -- os grids de <i>Design >
+Generate Nodes/Shots</i> (incluindo o sail.txt automatico e as copias
+GeoPackage em GPKG/), o cache <i>CMP File</i>, o PDF do <i>Survey
+Report</i> e as subpastas RASTER/SNAPS/GPKG. E perguntada (ou
+confirmada) toda vez que o programa abre, alem de poder ser trocada
+aqui a qualquer momento.</li>
 <li><b>Set Project CRS</b> -- escolhe o sistema de referencia de
 coordenadas deste projeto (o padrao e SIRGAS 2000 / UTM 23S,
 EPSG:31983). NAO reprojeta nada -- as coordenadas dos arquivos
@@ -193,12 +261,17 @@ um por um.</li>
 </ul>
 
 <h3>Menu Layers</h3>
-<p>Carregar camadas manualmente, por shapefile (<i>Shape_files</i>) ou por
-arquivo texto delimitado (<i>txtfiles</i>): Nodes, Shots, Sail, Grid, Node
-Polygon, Shot Polygon. Os poligonos (pol2/polshot) sao montados
+<p>Carregar camadas manualmente, por GeoPackage (<i>GeoPackage</i>, .gpkg --
+antigo <i>Shape_files</i>/shapefile) ou por arquivo texto delimitado
+(<i>ascii files</i>, .txt -- antigo <i>txtfiles</i>): Nodes, Shots, Sail,
+Grid, Node Polygon, Shot Polygon. Os poligonos (pol2/polshot) sao montados
 automaticamente a partir de uma lista ordenada de vertices. Recarregar
 qualquer uma dessas camadas <b>substitui</b> a anterior (nao fica a antiga
 "escondida" por baixo) e ja exibe a nova automaticamente.</p>
+<p>No submenu <i>ascii files</i>, o dialogo de abrir arquivo ja vem com um
+nome de arquivo sugerido por camada: <i>nodes.txt</i> (Nodes), <i>shot.txt</i>
+(Shots), <i>pol2.txt</i> (Node Polygon) e <i>pol3.txt</i> (Shot Polygon) --
+basta trocar de pasta/nome se o seu arquivo for diferente.</p>
 <p><i>pol2.txt</i> e <i>polshot.txt</i>/<i>pol3.txt</i> sao carregados e
 exibidos automaticamente ao abrir o programa, se estiverem na pasta de
 dados (se algum desses arquivos nao existir ou for invalido, o programa
@@ -244,11 +317,11 @@ shots, sail, grid, etc.), nao so 3 fixas. <b>Essa escolha e
 persistente</b> (fica valendo ate voce trocar aqui de novo) -- e o UNICO
 lugar onde a camada e escolhida; o Select (proximo item) nao pergunta
 mais isso toda vez. Trocar de camada aqui limpa a selecao atual.
-<b>Fold Map</b> tambem aparece nessa lista quando esta carregado, so pra
-consistencia com o combo do <i>Select Area</i> (barra de ferramentas) --
-mas e uma camada de poligonos, entao Select/Delete/Move/List (que so
-entendem pontos) mostram um aviso e nao fazem nada se voce escolhe-lo
-aqui; pra inspecionar bins de fold, use o <i>Select Area</i>.</li>
+<b>Fold Map</b> tambem aparece nessa lista quando esta carregado, mas e
+uma camada de poligonos, entao Select/Delete/Move/List (que so entendem
+pontos) mostram um aviso e nao fazem nada se voce escolhe-lo aqui; pra
+inspecionar bins de fold, use o <i>Select Area</i> (com o Fold Map no
+topo do Layer Order).</li>
 <li><b>Select</b> (barra de ferramentas <b>e</b> menu <b>Select</b>):
 pergunta se a selecao vai ser por <b>Point</b> (clique perto de um ponto,
 alternando ele dentro/fora da selecao), <b>Rectangle</b> (arraste um
@@ -326,6 +399,15 @@ checkbox <i>Statusbar</i>. <b>O estado de todos esses checkboxes fica
 gravado no arquivo de parametros</b> (veja "Arquivo de parametros" mais
 abaixo) e e restaurado automaticamente na proxima vez que o programa
 abrir -- nao precisa reconfigurar toda vez quais camadas ficam visiveis.</p>
+<p><b>Layer Order...</b> (Ctrl+Shift+L, tambem na toolbar) -- abre uma lista
+com todas as camadas que o programa sabe carregar. Nela voce pode: arrastar
+para reordenar (o item no topo da lista fica desenhado por cima dos demais
+no mapa); marcar/desmarcar cada camada carregada para mostrar/esconder no
+mapa (mesmo efeito do checkbox dela aqui no menu View); e selecionar uma
+camada e clicar em <i>Delete (descarregar)</i> para remove-la da memoria --
+o arquivo original no disco nao e apagado, so precisa ser recarregado (ou
+recalculado, no caso de Fold Map/Azimuth Map) se for usar de novo. A ordem
+tambem fica gravada no arquivo de parametros.</p>
 
 <h3>Menu Layer Preferences</h3>
 <ul>
@@ -366,8 +448,9 @@ proxima abertura do programa.</p>
 <li><b>Background color</b> -- cor de fundo do canvas.</li>
 </ul>
 <p><b>Data directory (input)</b> e <b>Output directory (calculated
-files)</b> moraram aqui antes -- agora ficam no <b>menu File</b> (veja
-acima).</p>
+files)</b> moraram aqui antes -- depois viraram dois itens separados no
+<b>menu File</b>, e agora sao um unico <b>Working directory</b>, tambem
+no <b>menu File</b> (veja acima).</p>
 
 <h3>Menu Design</h3>
 <p><b>Generate Nodes</b> e <b>Generate Shots</b> sao acoes de <b>um clique</b>:
@@ -531,13 +614,14 @@ submenu de cor/espessura em Layer Preferences), util como area de
 cobertura extra pra gerar shots alem da borda dos nodes -- veja o checkbox
 <i>Use expanded polygon (halo)</i> em <i>Design > Shots Grid
 (Design)</i>.</li>
-<li><b>Survey Report (PDF)</b> -- gera um relatorio (com o logo do GISIS
-no topo) resumindo as camadas <i>nodes</i>, <i>shots</i> e <i>sail</i> que
-estiverem carregadas no momento (cada secao e pulada, com um aviso, se a
-camada correspondente nao estiver carregada). E uma acao de <b>um
-clique</b> -- os parametros usados (velocidade do navio, tempo de mudanca
-de linha, offset maximo do levantamento, tempo de registro e amostragem)
-vem direto do submenu <b>Survey Report (Parameters)</b>, logo abaixo, sem
+<li><b>Survey Report (PDF)</b> (Ctrl+R, tambem na toolbar) -- gera um
+relatorio (com o logo do GISIS no topo) resumindo as camadas <i>nodes</i>,
+<i>shots</i> e <i>sail</i> que estiverem carregadas no momento (cada secao
+e pulada, com um aviso, se a camada correspondente nao estiver carregada).
+E uma acao de <b>um clique</b> -- os parametros usados (velocidade do
+navio, tempo de mudanca de linha, offset maximo do levantamento, tempo de
+registro e amostragem) vem direto do submenu <b>Survey Report
+(Parameters)</b>, logo abaixo, sem
 nenhum dialogo perguntado na hora de gerar -- inclusive o PDF e salvo
 direto no arquivo configurado, sem pedir onde salvar. Abre numa
 <b>janela</b> assim que e calculado, alem de ser salvo em <b>PDF</b> (a
@@ -623,11 +707,10 @@ em horas, com os dias equivalentes entre parenteses (1 dia = 24 h).</li>
 
 <h3>Dica de fluxo de trabalho</h3>
 <ol>
-<li>Configure o <b>Data directory (input)</b> (menu File) apontando pra
-pasta certa -- o <b>Output directory (calculated files)</b> (tambem no
-menu File, logo abaixo) acompanha automaticamente, a nao ser que voce
-escolha uma pasta diferente ali. Ajuste o <b>Set Project CRS</b> (menu
-File) tambem, se necessario.</li>
+<li>Confirme (ou troque) o <b>Working directory</b> quando o programa
+perguntar ao abrir -- ou ajuste depois pelo menu File a qualquer
+momento. Ajuste o <b>Set Project CRS</b> (menu File) tambem, se
+necessario.</li>
 <li>Carregue Nodes, Shots e Sail (ou Grid, se precisar) pelo menu Layers --
 ou ajuste os parametros em <b>Design > Nodes Grid (Design)</b> / <b>Shots
 Grid (Design)</b> uma vez e clique em <b>Generate Nodes</b> / <b>Generate
@@ -1010,6 +1093,17 @@ class MainWindow(QMainWindow):
         # change them via the Preferences/Design menus.
         self.input_dir = curr_dir
         self.output_dir = curr_dir
+        # snapsDir: <output_dir>/SNAPS, recomputed fresh from output_dir
+        # every time by _snapsDir() -- same convention as RASTER for the
+        # calculated Fold Map (see _rasterDir). Just tracks the last
+        # resolved value so it can be written out to the project JSON
+        # (_buildParamsDict) -- it is NOT read back in as an override on
+        # load (see _applyParams), on purpose: an earlier version did
+        # that, and it meant snapshots kept going to a stale folder from
+        # a previous session no matter what output_dir was changed to
+        # afterward, since the app's own auto-saved settings file
+        # round-trips every param, including this one.
+        self.snapsDir = None
         # Project CRS -- used for every layer this app creates or reads
         # as a delimited-text file (nodes/shots/sail/grid/pol2/polshot,
         # the halo/fold_map/azimuth_map memory layers): the coordinate
@@ -1075,6 +1169,16 @@ class MainWindow(QMainWindow):
         self.haloColor = QColor(255, 140, 0)
         self.haloOutlineWidth = 0.5
         self.haloOpacity = 1.0
+        self.ringFenceColor = QColor(200, 0, 0)
+        self.ringFenceOutlineWidth = 0.8
+        self.ringFenceOpacity = 1.0
+        self.obsSurfColor = QColor(255, 165, 0)
+        self.obsSurfSize = 3
+        self.obsSurfOpacity = 1.0
+        self.obsSubsurfColor = QColor(139, 69, 19)
+        self.obsSubsurfSize = 3
+        self.obsSubsurfWidth = 0.8
+        self.obsSubsurfOpacity = 1.0
         self.foldOpacity = 0.6
         self.foldRanges = []
         self.foldLegendVisible = False
@@ -1106,9 +1210,20 @@ class MainWindow(QMainWindow):
         self.viewPolNodeLayer = False
         self.viewPolShotLayer = False
         self.viewHaloLayer = False
+        self.viewRingFenceLayer = False
+        self.viewObsSurfLayer = False
+        self.viewObsSubsurfLayer = False
         self.viewRasterBathyLayer = False
         self.viewFoldLayer = False
         self.viewAzimuthLayer = False
+
+        # View > Layer Order... -- top-to-bottom drawing order of every
+        # layer key this app can load (see LAYER_ORDER_KEYS above);
+        # persisted (see _applyParams/_buildParamsDict) so a reordering
+        # survives across restarts and Open Project. Changed only via
+        # that dialog; showVisibleMapLayers reads it to decide the
+        # z-order it hands to QgsMapCanvas.setLayers.
+        self.layerOrder = list(LAYER_ORDER_KEYS)
 
         # NOT persisted (session-only): whether File > Open Project has
         # been used this session. While False, loading nodes/shots via
@@ -1137,11 +1252,10 @@ class MainWindow(QMainWindow):
         # asks every time, but defaults to whichever shape was picked
         # last, instead of always defaulting back to Rectangle.
         self.editSelectShape = 'Rectangle'
-        # Select Area (toolbar) state -- NOT persisted (session-only):
-        # which layer countInArea() reports on -- 'nodes', 'shots' or
-        # 'fold' (fold_map), chosen from the small combo box added next
-        # to the Select Area button on the toolbar (see initUI).
-        self.areaSelectLayer = 'nodes'
+        # Select Area (toolbar) no longer has its own layer combo -- it
+        # just reports on whichever layer is currently drawn on top of
+        # the map (map_canvas.layers()[0], which follows View > Layer
+        # Order...) -- see countInArea.
         self.editSelectionRubberband = None
         self._editListWindow = None
         # single-level undo: {'layer_name', 'path', 'content'} snapshot
@@ -1178,6 +1292,16 @@ class MainWindow(QMainWindow):
 
         self.initUI()
 
+        # Confirm/change the Data (input) / Output directories right
+        # now, BEFORE the pol2.txt/polshot.txt auto-load just below uses
+        # input_dir -- otherwise the app silently reused whatever
+        # folder was persisted from the last session/project, and the
+        # only way to notice a stale one was already having something
+        # go to (or fail to load from) the wrong place. Pre-filled with
+        # those same persisted values, so just clicking OK keeps the
+        # previous behavior exactly.
+        self._askStartupDirectories()
+
 ### ---- READING  the file shots.txt, nodes.txt, sail.txt, pol2.txt, pol3.txt, grid.txt
 
         global lay
@@ -1193,7 +1317,7 @@ class MainWindow(QMainWindow):
 
         # nodes.txt, shots.txt, sail.txt e grid.txt NAO sao carregados
         # automaticamente no startup por escolha do usuario -- use os menus
-        # Layers > Shape_files ou Layers > txtfiles para carrega-los
+        # Layers > GeoPackage ou Layers > ascii files para carrega-los
         # manualmente quando precisar (carregar nodes/shots/sail assim
         # tambem pergunta o azimute/espacamento das linhas, ver
         # _askLineGeometry).
@@ -1306,6 +1430,20 @@ class MainWindow(QMainWindow):
         self.projectNameLabel.raise_()
 #
 #
+        # Active layers legend overlay -- top-left corner of the map
+        # canvas, stacked just below the project-name label above, one
+        # line per layer currently drawn on the map (updated from
+        # showVisibleMapLayers -- see _updateLayersLegend). Hidden
+        # (no text) until something is actually on the map.
+        self.layersLegendLabel = QLabel(self.map_canvas)
+        self.layersLegendLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.layersLegendLabel.setStyleSheet(
+            "QLabel { background-color: rgba(0, 0, 0, 140); color: white; "
+            "padding: 4px 8px; border-radius: 4px; }")
+        self.layersLegendLabel.hide()
+        self.layersLegendLabel.raise_()
+#
+#
         # GISIS logo overlay -- bottom-left corner of the map canvas,
         # repositioned on resize (see resizeEvent/_positionLogo below).
         # Mouse-transparent so it never blocks map interaction.
@@ -1321,14 +1459,20 @@ class MainWindow(QMainWindow):
                 self.logoLabel.raise_()
                 self._positionLogo()
 #
-        # Fold map legend dock (hidden by default)
-        self.foldLegendDock = QDockWidget("Fold Map - Legenda", self)
-        self.foldLegendWidget = QWidget()
+        # Fold map legend -- overlay widget inside the map canvas itself
+        # (top-right corner), not a separate dock, so it stays with the
+        # map wherever the window is arranged; repositioned on resize
+        # (see resizeEvent/_positionFoldLegend below).
+        self.foldLegendWidget = QWidget(self.map_canvas)
+        self.foldLegendWidget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.foldLegendWidget.setStyleSheet(
+            "QWidget { background-color: rgba(0, 0, 0, 140); border-radius: 4px; } "
+            "QLabel { color: white; background: transparent; }")
         self.foldLegendLayout = QVBoxLayout()
+        self.foldLegendLayout.setContentsMargins(6, 6, 6, 6)
         self.foldLegendWidget.setLayout(self.foldLegendLayout)
-        self.foldLegendDock.setWidget(self.foldLegendWidget)
-        self.addDockWidget(Qt.RightDockWidgetArea, self.foldLegendDock)
-        self.foldLegendDock.hide()
+        self.foldLegendWidget.hide()
+        self.foldLegendWidget.raise_()
 
         # Azimuth map legend dock (hidden by default)
         self.azimuthLegendDock = QDockWidget("Azimuth Map - Legenda", self)
@@ -1339,16 +1483,17 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, self.azimuthLegendDock)
         self.azimuthLegendDock.hide()
 
-        # Docking/undocking either legend resizes map_canvas without
+        # Docking/undocking the azimuth legend resizes map_canvas without
         # resizing the main window itself, so our resizeEvent() override
         # (which repositions the GISIS logo overlay) never fires and the
         # logo is left wherever it was. visibilityChanged catches every
-        # way a dock's visibility can change -- the toggle action/toolbar
-        # button, AND the dock's own close button ("x") -- and the actual
-        # layout change only takes effect after that happens, so defer
-        # the reposition to the next event loop tick.
-        self.foldLegendDock.visibilityChanged.connect(
-            lambda _visible: QTimer.singleShot(0, self._positionLogo))
+        # way the dock's visibility can change -- the toggle action/
+        # toolbar button, AND the dock's own close button ("x") -- and
+        # the actual layout change only takes effect after that happens,
+        # so defer the reposition to the next event loop tick. (The fold
+        # legend no longer needs this: it's an overlay inside map_canvas
+        # now, not a separate dock, so showing/hiding it never resizes
+        # the canvas.)
         self.azimuthLegendDock.visibilityChanged.connect(
             lambda _visible: QTimer.singleShot(0, self._positionLogo))
 
@@ -1360,6 +1505,19 @@ class MainWindow(QMainWindow):
         self.statusbar.setSizeGripEnabled( False )
         self.statusbar.addPermanentWidget( self.lblXY, 0)
         self.map_canvas.xyCoordinates.connect(self.showXY)
+
+        # Project CRS -- right next to the X/Y coordinates, so it's
+        # always clear which coordinate system those numbers are in.
+        # Updated by _updateCrsLabel (called here, and again whenever
+        # self.projectCRS changes -- see setProjectCRS/openProjectFile/
+        # _applyParams).
+        self.lblCRS = QLabel()
+        self.lblCRS.setFrameStyle(QFrame.StyledPanel)
+        self.lblCRS.setMinimumWidth(110)
+        self.lblCRS.setAlignment(Qt.AlignCenter)
+        self.lblCRS.setToolTip("Project CRS (File > Set Project CRS...)")
+        self.statusbar.addPermanentWidget(self.lblCRS, 0)
+        self._updateCrsLabel()
 
         # Water depth  bar
         self.lblDep = QLabel()
@@ -1381,25 +1539,24 @@ class MainWindow(QMainWindow):
         #  File
         fileMenu = menubar.addMenu('&File')
 
-        # Data directory (input) -- moved here from Preferences: default
-        # folder opened by the "Open file" dialogs (Layers menu), and
-        # used to auto-load pol2/polshot when the program starts.
-        dataDirAct = QAction('Data directory (input)...', self)
-        dataDirAct.setStatusTip('Default folder opened by the "Open file" dialogs (Layers), and used '
-            'to auto-load pol2/polshot when the program starts')
-        dataDirAct.triggered.connect(self.setInputDir)
-        fileMenu.addAction(dataDirAct)
-
-        # Output directory -- moved here from Preferences, next to Data
-        # directory (input). Defaults to whatever Data directory (input)
-        # is set to (see setInputDir/setOutputDir) until explicitly set
-        # to something different here, at which point the two stop
-        # following each other.
-        outputDirAct = QAction('Output directory (calculated files)...', self)
-        outputDirAct.setStatusTip('Default folder where generated files are saved (grids, sail, '
-            'CMP, report) -- defaults to Data directory (input) until set explicitly')
-        outputDirAct.triggered.connect(self.setOutputDir)
-        fileMenu.addAction(outputDirAct)
+        # Working directory -- single folder used for BOTH input (default
+        # location for the "Open file" dialogs (Layers menu), and used
+        # to auto-load pol2/polshot when the program starts) and output
+        # (generated files: design grids, sail.txt, CMP cache, survey
+        # report, plus the RASTER/SNAPS/GPKG subfolders). Used to be two
+        # separate menu items/folders (Data directory (input) / Output
+        # directory) -- merged into one at the user's request, since
+        # this app always uses the same folder for both anyway.
+        # self.input_dir/self.output_dir are still two separate
+        # attributes internally (used all over the rest of the app),
+        # but from here on are always set together, kept equal -- see
+        # setWorkDir.
+        workDirAct = QAction('Working directory...', self)
+        workDirAct.setStatusTip('Folder used for both input (Open file dialogs, pol2/polshot '
+            'auto-load at startup) and output (generated files: grids, sail, CMP, report, '
+            'RASTER/SNAPS/GPKG)')
+        workDirAct.triggered.connect(self.setWorkDir)
+        fileMenu.addAction(workDirAct)
 
         setCrsAct = QAction('Set Project CRS...', self)
         setCrsAct.setStatusTip('Choose the coordinate reference system this project\'s layers are in')
@@ -1407,6 +1564,12 @@ class MainWindow(QMainWindow):
         fileMenu.addAction(setCrsAct)
 
         fileMenu.addSeparator()
+
+        newProjectAct = QAction('New Project', self)
+        newProjectAct.setStatusTip('Unload every layer on the map and detach from the currently '
+            'open project file, to start a blank project (asks for confirmation first)')
+        newProjectAct.triggered.connect(self.newProject)
+        fileMenu.addAction(newProjectAct)
 
         # NOTE: Ctrl+S is already used by Layers > Shapefiles > Sail
         # (readAct2, below) -- Ctrl+Shift+S is used here instead to
@@ -1451,8 +1614,8 @@ class MainWindow(QMainWindow):
 
         # Shapefiles
         layerMenu = menubar.addMenu('Layers')
-        typeMenu = QMenu('Shape_files', self)
-        typeMenu1 = QMenu('txtfiles', self)
+        typeMenu = QMenu('GeoPackage', self)
+        typeMenu1 = QMenu('ascii files', self)
         typeMenu2 = QMenu('raster files', self)
 
         readAct = QAction(QIcon(":/icons/nodes.png"), 'Nodes', self)
@@ -1474,6 +1637,16 @@ class MainWindow(QMainWindow):
         readAct11.setShortcut('Ctrl+a')
         readAct11.setStatusTip('Read Grid file')
 
+        # No keyboard shortcut on these three -- every Ctrl+letter is
+        # already spoken for elsewhere in this menu/File/View, and
+        # picking one that collides silently disables both actions (see
+        # the Ctrl+Q/Ctrl+K duplicates already in this file).
+        readAct13 = QAction(QIcon(":/icons/polygon.png"), 'Ring Fence', self)
+        readAct13.setStatusTip('Read Ring Fence polygon file (GeoPackage)')
+        readAct14 = QAction(QIcon(":/icons/nodes.png"), 'Obstrucoes Superficie', self)
+        readAct14.setStatusTip('Read surface obstructions file (GeoPackage, points)')
+        readAct15 = QAction(QIcon(":/icons/nodes.png"), 'Obstrucoes Subsuperficie', self)
+        readAct15.setStatusTip('Read subsurface obstructions file (GeoPackage, points or lines)')
 
         typeMenu.addAction(readAct)
         typeMenu.addAction(readAct1)
@@ -1481,6 +1654,10 @@ class MainWindow(QMainWindow):
         typeMenu.addAction(readAct3)
         typeMenu.addAction(readAct4)
         typeMenu.addAction(readAct11)
+        typeMenu.addSeparator()
+        typeMenu.addAction(readAct13)
+        typeMenu.addAction(readAct14)
+        typeMenu.addAction(readAct15)
 
         layerMenu.addMenu(typeMenu)
         readAct.triggered.connect(self.ogrNodesInput)
@@ -1489,6 +1666,9 @@ class MainWindow(QMainWindow):
         readAct3.triggered.connect(self.ogrPol2Input)
         readAct4.triggered.connect(self.ogrPol3Input)
         readAct11.triggered.connect(self.ogrGridInput)
+        readAct13.triggered.connect(self.ogrRingFenceInput)
+        readAct14.triggered.connect(self.ogrObsSurfInput)
+        readAct15.triggered.connect(self.ogrObsSubsurfInput)
 
 
         # txt files
@@ -1533,6 +1713,20 @@ class MainWindow(QMainWindow):
         readAct10.setStatusTip('Read bathymetry raster file')
 
         typeMenu2.addAction(readAct10)
+
+        typeMenu2.addSeparator()
+
+        loadFoldRasterAct = QAction(QIcon(":/icons/polygon.png"), 'Load Fold Raster...', self)
+        loadFoldRasterAct.setStatusTip('Load a previously calculated Fold Map (.gpkg) back onto '
+            'the map, from the project\'s RASTER subfolder (output_dir/RASTER)')
+        typeMenu2.addAction(loadFoldRasterAct)
+        loadFoldRasterAct.triggered.connect(self.loadFoldRaster)
+
+        manageRastersAct = QAction('Manage Rasters...', self)
+        manageRastersAct.setStatusTip('Delete calculated Fold Map files saved to the project\'s '
+            'RASTER subfolder (output_dir/RASTER), so it doesn\'t keep filling up with old ones')
+        typeMenu2.addAction(manageRastersAct)
+        manageRastersAct.triggered.connect(self.manageRasters)
 
         layerMenu.addMenu(typeMenu2)
         readAct10.triggered.connect(self.rasterBathymetry)
@@ -1648,6 +1842,24 @@ class MainWindow(QMainWindow):
         self.actShowHaloLayer.triggered.connect(self.showLayer)
         viewMenu.addAction(self.actShowHaloLayer)
 
+        self.actShowRingFenceLayer = QAction('View Ring Fence layer', self, checkable=True)
+        self.actShowRingFenceLayer.setStatusTip('View Ring Fence (polygon) layer')
+        self.actShowRingFenceLayer.setChecked(self.viewRingFenceLayer)
+        self.actShowRingFenceLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowRingFenceLayer)
+
+        self.actShowObsSurfLayer = QAction('View Obstrucoes Superficie layer', self, checkable=True)
+        self.actShowObsSurfLayer.setStatusTip('View surface obstructions (points) layer')
+        self.actShowObsSurfLayer.setChecked(self.viewObsSurfLayer)
+        self.actShowObsSurfLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowObsSurfLayer)
+
+        self.actShowObsSubsurfLayer = QAction('View Obstrucoes Subsuperficie layer', self, checkable=True)
+        self.actShowObsSubsurfLayer.setStatusTip('View subsurface obstructions (points or lines) layer')
+        self.actShowObsSubsurfLayer.setChecked(self.viewObsSubsurfLayer)
+        self.actShowObsSubsurfLayer.triggered.connect(self.showLayer)
+        viewMenu.addAction(self.actShowObsSubsurfLayer)
+
         self.actShowRasterBathyLayer = QAction('View raster bathymetry layer', self, checkable=True)
         self.actShowRasterBathyLayer.setStatusTip('View raster bathymetry layer')
         self.actShowRasterBathyLayer.setChecked(self.viewRasterBathyLayer)
@@ -1665,6 +1877,35 @@ class MainWindow(QMainWindow):
         self.actShowAzimuthLayer.setChecked(self.viewAzimuthLayer)
         self.actShowAzimuthLayer.triggered.connect(self.showLayer)
         viewMenu.addAction(self.actShowAzimuthLayer)
+
+        viewMenu.addSeparator()
+        self.actLayerOrder = QAction('Layer Order...', self)
+        self.actLayerOrder.setShortcut('Ctrl+Shift+L')
+        self.actLayerOrder.setStatusTip('Reorder loaded layers (drag), hide them from the map, '
+            'or delete (unload) them -- Ctrl+Shift+L')
+        self.actLayerOrder.triggered.connect(self.showLayerOrderDialog)
+        viewMenu.addAction(self.actLayerOrder)
+
+        # Snapshots -- camera.png/rolo.png are loaded as plain files (like
+        # fold.png/report.png elsewhere in this file), not through the
+        # compiled :/icons/ resource -- drop them next to mapMenu.py for
+        # the icons to show up. Same QAction objects are added to the
+        # toolbar further down (right-aligned shortcuts section), same
+        # convention as actLayerOrder/actionCalcSurveyReport above.
+        viewMenu.addSeparator()
+        self.actionTakeSnapshot = QAction(QIcon(os.path.join(curr_dir, 'camera.png')),
+            'Take Snapshot', self)
+        self.actionTakeSnapshot.setStatusTip('Save the current map view as a PNG into the '
+            'project\'s SNAPS subfolder (output_dir/SNAPS)')
+        self.actionTakeSnapshot.triggered.connect(self.takeSnapshot)
+        viewMenu.addAction(self.actionTakeSnapshot)
+
+        self.actionManageSnapshots = QAction(QIcon(os.path.join(curr_dir, 'rolo.png')),
+            'Manage Snapshots...', self)
+        self.actionManageSnapshots.setStatusTip('Browse, delete, and compare (select two, '
+            'press space bar) snapshots saved to SNAPS')
+        self.actionManageSnapshots.triggered.connect(self.manageSnapshots)
+        viewMenu.addAction(self.actionManageSnapshots)
 
         # Layer Preferences
         layerPreferencesMenu = menubar.addMenu('&Layer Preferences')
@@ -1785,6 +2026,71 @@ class MainWindow(QMainWindow):
 
         layerPreferencesMenu.addMenu(haloTypeMenu)
 
+        # Ring Fence polygon: color + line width + transparency
+        ringFenceTypeMenu = QMenu('Ring Fence Layer', self)
+
+        actPreferencesRingFenceColor = QAction('Color', self)
+        actPreferencesRingFenceColor.setStatusTip('Ring fence outline/fill color')
+        ringFenceTypeMenu.addAction(actPreferencesRingFenceColor)
+        actPreferencesRingFenceColor.triggered.connect(self.setRingFenceColor)
+
+        actPreferencesRingFenceWidth = QAction('Line width', self)
+        actPreferencesRingFenceWidth.setStatusTip('Ring fence outline width')
+        ringFenceTypeMenu.addAction(actPreferencesRingFenceWidth)
+        actPreferencesRingFenceWidth.triggered.connect(self.setRingFenceWidth)
+
+        actPreferencesRingFenceTransparency = QAction('Transparency', self)
+        actPreferencesRingFenceTransparency.setStatusTip('Ring fence transparency')
+        ringFenceTypeMenu.addAction(actPreferencesRingFenceTransparency)
+        actPreferencesRingFenceTransparency.triggered.connect(self.setRingFenceTransparency)
+
+        layerPreferencesMenu.addMenu(ringFenceTypeMenu)
+
+        # Obstrucoes Superficie (points): color + size + transparency
+        obsSurfTypeMenu = QMenu('Obstrucoes Superficie Layer', self)
+
+        actPreferencesObsSurfColor = QAction('Color', self)
+        actPreferencesObsSurfColor.setStatusTip('Obstrucoes superficie color')
+        obsSurfTypeMenu.addAction(actPreferencesObsSurfColor)
+        actPreferencesObsSurfColor.triggered.connect(self.setObsSurfColor)
+
+        actPreferencesObsSurfSize = QAction('Size', self)
+        actPreferencesObsSurfSize.setStatusTip('Obstrucoes superficie size')
+        obsSurfTypeMenu.addAction(actPreferencesObsSurfSize)
+        actPreferencesObsSurfSize.triggered.connect(self.setObsSurfSize)
+
+        actPreferencesObsSurfTransparency = QAction('Transparency', self)
+        actPreferencesObsSurfTransparency.setStatusTip('Obstrucoes superficie transparency')
+        obsSurfTypeMenu.addAction(actPreferencesObsSurfTransparency)
+        actPreferencesObsSurfTransparency.triggered.connect(self.setObsSurfTransparency)
+
+        layerPreferencesMenu.addMenu(obsSurfTypeMenu)
+
+        # Obstrucoes Subsuperficie (points or lines): color + size + line width + transparency
+        obsSubsurfTypeMenu = QMenu('Obstrucoes Subsuperficie Layer', self)
+
+        actPreferencesObsSubsurfColor = QAction('Color', self)
+        actPreferencesObsSubsurfColor.setStatusTip('Obstrucoes subsuperficie color')
+        obsSubsurfTypeMenu.addAction(actPreferencesObsSubsurfColor)
+        actPreferencesObsSubsurfColor.triggered.connect(self.setObsSubsurfColor)
+
+        actPreferencesObsSubsurfSize = QAction('Size (points)', self)
+        actPreferencesObsSubsurfSize.setStatusTip('Obstrucoes subsuperficie point size')
+        obsSubsurfTypeMenu.addAction(actPreferencesObsSubsurfSize)
+        actPreferencesObsSubsurfSize.triggered.connect(self.setObsSubsurfSize)
+
+        actPreferencesObsSubsurfWidth = QAction('Line width (lines)', self)
+        actPreferencesObsSubsurfWidth.setStatusTip('Obstrucoes subsuperficie line width')
+        obsSubsurfTypeMenu.addAction(actPreferencesObsSubsurfWidth)
+        actPreferencesObsSubsurfWidth.triggered.connect(self.setObsSubsurfWidth)
+
+        actPreferencesObsSubsurfTransparency = QAction('Transparency', self)
+        actPreferencesObsSubsurfTransparency.setStatusTip('Obstrucoes subsuperficie transparency')
+        obsSubsurfTypeMenu.addAction(actPreferencesObsSubsurfTransparency)
+        actPreferencesObsSubsurfTransparency.triggered.connect(self.setObsSubsurfTransparency)
+
+        layerPreferencesMenu.addMenu(obsSubsurfTypeMenu)
+
         # Fold map: transparency + color scale legend
         foldTypeMenu = QMenu('Fold Map Layer', self)
 
@@ -1860,10 +2166,9 @@ class MainWindow(QMainWindow):
         computationsMenu.addAction(foldAct)
         foldAct.triggered.connect(self.computeFoldMap)
 
-        azimuthAct = QAction(QIcon(":/icons/polygon.png"), 'Azimuth Map', self)
-        azimuthAct.setStatusTip('Compute azimuth map from nodes and shots positions')
-        computationsMenu.addAction(azimuthAct)
-        azimuthAct.triggered.connect(self.computeAzimuthMap)
+        # Azimuth Map removed from Computations -- not needed day to day
+        # (computeAzimuthMap() and the "View azimuth map layer" / Layer
+        # Preferences entries are left in place in case it's wanted back).
 
         foldRoseAct = QAction(QIcon(":/icons/polygon.png"), 'Fold Rose (Azimuth)', self)
         foldRoseAct.setStatusTip('Compute fold distribution by azimuth sector (polar diagram)')
@@ -1889,12 +2194,24 @@ class MainWindow(QMainWindow):
 
         computationsMenu.addMenu(cmpMenu)
 
-        surveyReportAct = QAction(QIcon(":/icons/info.png"), 'Survey Report (PDF)', self)
-        surveyReportAct.setStatusTip('Generate a PDF report summarizing nodes, shots and sail lines '
+        # Single shared QAction (Computations menu here, toolbar further
+        # down once self.toolbar exists -- same convention as
+        # actShowFoldLegend/actLayerOrder above): one QAction added to two
+        # places keeps its checked/enabled state in sync automatically,
+        # and keeps the keyboard shortcut from being registered twice
+        # (which Qt would otherwise flag as an ambiguous shortcut).
+        # report.png is loaded as a plain file (like fold.png/diagram.png
+        # elsewhere in this file), not through the compiled :/icons/
+        # resource -- drop it next to mapMenu.py for the icon to show up
+        # (same file the toolbar button used before this action was
+        # unified with the Computations menu one).
+        self.actionCalcSurveyReport = QAction(QIcon('report.png'), 'Survey Report (PDF)', self)
+        self.actionCalcSurveyReport.setShortcut('Ctrl+R')
+        self.actionCalcSurveyReport.setStatusTip('Generate a PDF report summarizing nodes, shots and sail lines '
             '(area, count, spacing, line count/length, and acquisition time) -- uses the settings '
-            'from Survey Report (Parameters) below, no dialogs asked')
-        computationsMenu.addAction(surveyReportAct)
-        surveyReportAct.triggered.connect(self.generateSurveyReport)
+            'from Survey Report (Parameters) below, no dialogs asked (Ctrl+R)')
+        computationsMenu.addAction(self.actionCalcSurveyReport)
+        self.actionCalcSurveyReport.triggered.connect(self.generateSurveyReport)
 
         # Survey Report (Parameters) -- vessel speed/turn time (used in
         # the time calculations) and max offset/record length/sample
@@ -2075,6 +2392,41 @@ class MainWindow(QMainWindow):
         designMenu.addAction(self.shootingDiagramAct)
         self.shootingDiagramAct.triggered.connect(self.showShootingDiagram)
 
+        designMenu.addSeparator()
+
+        # Load a previously generated Design layer (nodes/shots/sail)
+        # back from its GeoPackage copy in output_dir/GPKG (see
+        # _exportDesignLayerToGpkg/_gpkgDir) -- e.g. after reopening the
+        # project, or to bring back a design whose in-memory layer was
+        # replaced by a newer Design > .../Generate run. No keyboard
+        # shortcuts, same reasoning as the Ring Fence/Obstrucoes items
+        # (Layers > GeoPackage) -- avoids the app's existing Ctrl+key
+        # collisions.
+        loadDesignMenu = QMenu('Load Design Layer (GPKG)', self)
+
+        loadNodesGpkgAct = QAction('Nodes...', self)
+        loadNodesGpkgAct.setStatusTip('Load a previously generated Nodes Grid from its GPKG copy (output_dir/GPKG)')
+        loadDesignMenu.addAction(loadNodesGpkgAct)
+        loadNodesGpkgAct.triggered.connect(lambda: self.loadDesignLayerFromGpkg('nodes', 'Nodes'))
+
+        loadShotsGpkgAct = QAction('Shots...', self)
+        loadShotsGpkgAct.setStatusTip('Load a previously generated Shots Grid from its GPKG copy (output_dir/GPKG)')
+        loadDesignMenu.addAction(loadShotsGpkgAct)
+        loadShotsGpkgAct.triggered.connect(lambda: self.loadDesignLayerFromGpkg('shots', 'Shots'))
+
+        loadSailGpkgAct = QAction('Sail Lines...', self)
+        loadSailGpkgAct.setStatusTip('Load a previously generated Sail Lines from its GPKG copy (output_dir/GPKG)')
+        loadDesignMenu.addAction(loadSailGpkgAct)
+        loadSailGpkgAct.triggered.connect(lambda: self.loadDesignLayerFromGpkg('sail', 'Sail Lines'))
+
+        designMenu.addMenu(loadDesignMenu)
+
+        checkDesignParamsAct = QAction('Check Design Parameters...', self)
+        checkDesignParamsAct.setStatusTip('Show every Nodes/Shots Grid (Design) parameter in '
+            'one editable dialog, instead of opening each Design submenu item one by one')
+        designMenu.addAction(checkDesignParamsAct)
+        checkDesignParamsAct.triggered.connect(self.checkDesignParameters)
+
         # Help
         helpMenu = menubar.addMenu('&Help')
         helpAct = QAction(QIcon(":/icons/info.png"), 'Manual / Help', self)
@@ -2146,25 +2498,19 @@ class MainWindow(QMainWindow):
         self.tool_connect.line_complete.connect(self.connect_complete)
 
         # Select area (count nodes/shots, or fold stats, in a dragged
-        # rectangle) -- the small combo box right after the button picks
-        # which of the three countInArea() reports on; 'nodes' by default.
+        # rectangle) -- reports on whichever layer is currently drawn on
+        # TOP of the map (map_canvas.layers()[0], following View > Layer
+        # Order...) instead of a separately chosen layer -- no combo box
+        # here any more; to analyze a different layer, move it to the
+        # top in Layer Order first. See countInArea.
         self.area_select_action = QAction(QIcon(":/icons/polygon.png"), "Select Area", self)
         self.area_select_action.setCheckable(True)
         self.area_select_action.setStatusTip('Arraste um retangulo no mapa para contar/analisar '
-            'a camada escolhida ao lado (Nodes/Shots/Fold Map) na area')
+            'a camada que estiver no topo do Layer Order (View > Layer Order...) na area')
         self.toolbar.addAction(self.area_select_action)
         self.area_select_action.triggered.connect(self.selectArea)
         self.tool_area_select = RectSelectTool(self.map_canvas)
         self.tool_area_select.area_selected.connect(self.countInArea)
-
-        self.areaSelectLayerCombo = QComboBox()
-        self.areaSelectLayerCombo.addItem('Nodes', 'nodes')
-        self.areaSelectLayerCombo.addItem('Shots', 'shots')
-        self.areaSelectLayerCombo.addItem('Fold Map', 'fold_map')
-        self.areaSelectLayerCombo.setCurrentIndex(0)
-        self.areaSelectLayerCombo.setToolTip('Camada usada pelo Select Area (Nodes/Shots/Fold Map)')
-        self.areaSelectLayerCombo.currentIndexChanged.connect(self._setAreaSelectLayer)
-        self.toolbar.addWidget(self.areaSelectLayerCombo)
 
         # Edit: a single "Select" tool acts on whichever layer is chosen
         # in Edit > Active Layer. Clicking it asks whether to select by
@@ -2202,13 +2548,17 @@ class MainWindow(QMainWindow):
 
         # Undo -- reverts the single most recent Delete/Move (restores
         # the active layer's file to how it was right before that edit,
-        # and reloads it). No dedicated icon requested for this one yet,
-        # so a plain text button.
+        # and reloads it). No toolbar shortcut for this one -- Select
+        # menu only (see self.selectMenu.addAction below).
         self.actionUndoEdit = QAction("Undo", self)
         self.actionUndoEdit.setStatusTip('Undo the last Delete/Move made via Edit '
             '(restores that layer\'s file to before the edit)')
-        self.toolbar.addAction(self.actionUndoEdit)
         self.actionUndoEdit.triggered.connect(self.undoLastEdit)
+
+        # Layer Order -- same QAction as View > Layer Order... (Ctrl+Shift+L),
+        # just also on the toolbar for one-click access. No dedicated icon
+        # requested for this one yet, so a plain text button.
+        self.toolbar.addAction(self.actLayerOrder)
 
         # Populate the "Select" menu (created earlier, right after Edit,
         # so its position in the menu bar comes before View/Preferences/
@@ -2260,11 +2610,15 @@ class MainWindow(QMainWindow):
         # the toolbar too)
         self.toolbar.addAction(self.actShowFoldLegend)
 
-        self.actionCalcSurveyReport = QAction(QIcon('report.png'), 'Survey Report', self)
-        self.actionCalcSurveyReport.setStatusTip('Generate the Survey Report PDF '
-            '(same as Computations > Survey Report (PDF))')
+        # Same QAction as Computations > Survey Report (PDF) (Ctrl+R,
+        # created earlier) -- just also on the toolbar for one-click
+        # access, keeping menu/toolbar/shortcut all in sync.
         self.toolbar.addAction(self.actionCalcSurveyReport)
-        self.actionCalcSurveyReport.triggered.connect(self.generateSurveyReport)
+
+        # Same QAction objects as View > Take Snapshot / Manage
+        # Snapshots... above -- camera.png / rolo.png.
+        self.toolbar.addAction(self.actionTakeSnapshot)
+        self.toolbar.addAction(self.actionManageSnapshots)
 
         # Exit -- a separator sets it visually apart from the Calculate
         # Nodes/Shots/Shooting Diagram/Fold Map/Survey Report shortcuts,
@@ -2343,14 +2697,24 @@ class MainWindow(QMainWindow):
         return poly_layer
 
     def showVisibleMapLayers(self, silent=False):
-     # silent=True: used right after startup, when a checkbox state
-     # restored from a previous session's saved preferences (nodes/shots/
-     # sail/grid/etc "View" checkboxes) may not match what's actually
-     # loaded yet, since none of those layers are auto-loaded at startup.
-     # In that one case we just uncheck the box quietly instead of
-     # popping up a "shapefile NOT loaded" warning the user did nothing
-     # to trigger.
+     # A "View" checkbox can be checked (restored from a previous
+     # session's saved preferences, or toggled by hand) while the
+     # matching layer isn't actually loaded/computed yet -- none of
+     # nodes/shots/sail/grid/pol2/polshot/halo/ringfence/obs_surf/
+     # obs_subsurf/bathymetry/fold_map/azimuth_map are auto-loaded at
+     # startup. In every such case below, the box is just unchecked
+     # quietly -- no popup, no canvas message -- since the user didn't
+     # explicitly ask for anything just now (this same function also
+     # runs after every ordinary preference change). `silent` is kept as
+     # a parameter for callers that still pass it, but no longer changes
+     # anything here.
      lay1=[]
+     # keyed by LAYER_ORDER_KEYS entry -- filled in as each layer type
+     # below is (re)styled, then assembled into lay1 following
+     # self.layerOrder (see View > Layer Order...) right before it's
+     # handed to the canvas, instead of the old fixed nodes/shots/sail/
+     # grid/pol2/polshot/halo/bathymetry/fold_map/azimuth_map order.
+     styled = {}
      self.project.instance().addMapLayers(lay)
 
      if (next((x for x in lay if x.name() == 'nodes'), None)):
@@ -2361,11 +2725,9 @@ class MainWindow(QMainWindow):
          renderer = QgsSingleSymbolRenderer(isymbol)
          layer.setRenderer(renderer)
          layer.setOpacity(self.nodesOpacity)
-         lay1.append(layer)
+         styled['nodes'] = layer
      else:
        if self.actShowNodesLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Nodes shapefile NOT loaded")
          self.actShowNodesLayer.setChecked(False)
 
      if (next((x for x in lay if x.name() == 'shots'), None)):
@@ -2383,12 +2745,10 @@ class MainWindow(QMainWindow):
          renderer = QgsSingleSymbolRenderer(isymbol)
          layer.setRenderer(renderer)
          layer.setOpacity(self.shotsOpacity)
-         lay1.append(layer)
+         styled['shots'] = layer
 
      else:
        if self.actShowShotsLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile NOT loaded")
          self.actShowShotsLayer.setChecked(False)
 
 
@@ -2401,11 +2761,9 @@ class MainWindow(QMainWindow):
           renderer = QgsSingleSymbolRenderer(isymbol)
           layer.setRenderer(renderer)
           layer.setOpacity(self.sailOpacity)
-          lay1.append(layer)
+          styled['sail'] = layer
      else:
        if self.actShowSailLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Sail shapefile NOT loaded")
          self.actShowSailLayer.setChecked(False)
 
 
@@ -2417,11 +2775,9 @@ class MainWindow(QMainWindow):
                   'size' : ".5", 'name' : "circle" })
           renderer = QgsSingleSymbolRenderer(isymbol)
           layer.setRenderer(renderer)
-          lay1.append(layer)
+          styled['grid'] = layer
      else:
        if self.actShowGridLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Grid shapefile NOT loaded")
          self.actShowGridLayer.setChecked(False)
 
 
@@ -2444,11 +2800,9 @@ class MainWindow(QMainWindow):
          layer.setRenderer(renderer)
          layer.setOpacity(self.polNodeOpacity)
          layer.triggerRepaint()
-         lay1.append(layer)
+         styled['pol2'] = layer
      else:
        if self.actShowPolNodeLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Pol2 shapefile NOT loaded")
          self.actShowPolNodeLayer.setChecked(False)
 
      if (next((x for x in lay if x.name() == 'polshot'), None)):
@@ -2466,11 +2820,9 @@ class MainWindow(QMainWindow):
         layer.setRenderer(renderer)
         layer.setOpacity(self.polShotOpacity)
         layer.triggerRepaint()
-        lay1.append(layer)
+        styled['polshot'] = layer
      else:
        if self.actShowPolShotLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Polshot shapefile NOT loaded")
          self.actShowPolShotLayer.setChecked(False)
 
      if (next((x for x in lay if x.name() == 'halo'), None)):
@@ -2488,12 +2840,63 @@ class MainWindow(QMainWindow):
         layer.setRenderer(renderer)
         layer.setOpacity(self.haloOpacity)
         layer.triggerRepaint()
-        lay1.append(layer)
+        styled['halo'] = layer
      else:
        if self.actShowHaloLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Halo layer NOT loaded")
          self.actShowHaloLayer.setChecked(False)
+
+     if (next((x for x in lay if x.name() == 'ringfence'), None)):
+       layer=next((x for x in lay if x.name() == 'ringfence'), None)
+       if self.actShowRingFenceLayer.isChecked():
+        fill_color = QColor(self.ringFenceColor.red(), self.ringFenceColor.green(),
+                    self.ringFenceColor.blue(), 0)
+        symbol_layer = QgsSimpleFillSymbolLayer()
+        symbol_layer.setColor(fill_color)
+        symbol_layer.setStrokeColor(self.ringFenceColor)
+        symbol_layer.setStrokeWidth(self.ringFenceOutlineWidth)
+        isymbol = QgsFillSymbol()
+        isymbol.changeSymbolLayer(0, symbol_layer)
+        renderer = QgsSingleSymbolRenderer(isymbol)
+        layer.setRenderer(renderer)
+        layer.setOpacity(self.ringFenceOpacity)
+        layer.triggerRepaint()
+        styled['ringfence'] = layer
+     else:
+       if self.actShowRingFenceLayer.isChecked():
+         self.actShowRingFenceLayer.setChecked(False)
+
+     if (next((x for x in lay if x.name() == 'obs_surf'), None)):
+       layer=next((x for x in lay if x.name() == 'obs_surf'), None)
+       if self.actShowObsSurfLayer.isChecked():
+         isymbol = QgsMarkerSymbol.createSimple({'color' : self.obsSurfColor.name(),
+                  'size' : str(self.obsSurfSize), 'name' : "triangle" })
+         renderer = QgsSingleSymbolRenderer(isymbol)
+         layer.setRenderer(renderer)
+         layer.setOpacity(self.obsSurfOpacity)
+         styled['obs_surf'] = layer
+     else:
+       if self.actShowObsSurfLayer.isChecked():
+         self.actShowObsSurfLayer.setChecked(False)
+
+     if (next((x for x in lay if x.name() == 'obs_subsurf'), None)):
+       layer=next((x for x in lay if x.name() == 'obs_subsurf'), None)
+       if self.actShowObsSubsurfLayer.isChecked():
+         # This one can be points OR lines depending on what was loaded
+         # (see ogrObsSubsurfInput) -- pick the matching symbol type at
+         # style time instead of assuming one geometry.
+         if layer.geometryType() == QgsWkbTypes.LineGeometry:
+           isymbol = QgsLineSymbol.createSimple({'color' : self.obsSubsurfColor.name(),
+                    'width' : str(self.obsSubsurfWidth)})
+         else:
+           isymbol = QgsMarkerSymbol.createSimple({'color' : self.obsSubsurfColor.name(),
+                    'size' : str(self.obsSubsurfSize), 'name' : "diamond" })
+         renderer = QgsSingleSymbolRenderer(isymbol)
+         layer.setRenderer(renderer)
+         layer.setOpacity(self.obsSubsurfOpacity)
+         styled['obs_subsurf'] = layer
+     else:
+       if self.actShowObsSubsurfLayer.isChecked():
+         self.actShowObsSubsurfLayer.setChecked(False)
 
      # Rasters
      if (next((x for x in lay if x.name() == 'bathymetry'), None)):
@@ -2516,12 +2919,10 @@ class MainWindow(QMainWindow):
          layer.setRenderer(renderer)
          layer.renderer().setOpacity(0.6)
 
-         lay1.append(layer)
+         styled['bathymetry'] = layer
 
      else:
        if self.actShowRasterBathyLayer.isChecked():
-         if not silent:
-           QMessageBox.about(self, "LAYER LOADED!", "Raster BAthymetry  NOT loaded")
          self.actShowRasterBathyLayer.setChecked(False)
 
      # Fold map (computed layer)
@@ -2529,10 +2930,14 @@ class MainWindow(QMainWindow):
        layer=next((x for x in lay if x.name() == 'fold_map'), None)
        if self.actShowFoldLayer.isChecked():
          self.applyFoldRenderer(layer)
-         lay1.append(layer)
+         styled['fold_map'] = layer
      else:
        if self.actShowFoldLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Fold map NOT computed yet")
+         # silently uncheck -- no popup: this fires every time the app
+         # opens with the "show fold layer" preference remembered as
+         # checked from a previous session, even though the fold_map
+         # layer itself (computed in memory, or reloaded via Load Fold
+         # Raster) doesn't exist yet this session
          self.actShowFoldLayer.setChecked(False)
 
      # Azimuth map (computed layer)
@@ -2540,20 +2945,153 @@ class MainWindow(QMainWindow):
        layer=next((x for x in lay if x.name() == 'azimuth_map'), None)
        if self.actShowAzimuthLayer.isChecked():
          self.applyAzimuthRenderer(layer)
-         lay1.append(layer)
+         styled['azimuth_map'] = layer
      else:
        if self.actShowAzimuthLayer.isChecked():
-         QMessageBox.about(self, "LAYER LOADED!", "Azimuth map NOT computed yet")
          self.actShowAzimuthLayer.setChecked(False)
+
+     # Assemble lay1 following self.layerOrder (topmost key first -- see
+     # View > Layer Order...); fall back to the default order for any
+     # styled layer whose key isn't in self.layerOrder for some reason
+     # (should not normally happen, kept only as a safety net).
+     order = list(self.layerOrder) if self.layerOrder else list(LAYER_ORDER_KEYS)
+     lay1 = [styled[key] for key in order if key in styled]
+     for key in styled:
+         if key not in order:
+             lay1.append(styled[key])
 
      self.project.instance().addMapLayers(lay1)
      self.map_canvas.setLayers(lay1)
+     self._updateLayersLegend(lay1)
 
 
      self.map_canvas.zoomToFullExtent()
 ###
+
+    def _unloadLayer(self, key):
+        """ View > Layer Order... > Delete -- fully remove a loaded layer
+        (by its LAYER_ORDER_KEYS key, e.g. 'nodes'/'pol2'/'fold_map') from
+        the global `lay` list and from the QGIS project, and uncheck its
+        View-menu visibility action. Mirrors the cleanup replaceLayerInLay
+        already does before appending a replacement, just without adding
+        one back -- the layer's source file on disk (if any) is untouched;
+        to see it on the map again it has to be reloaded via Layers (or,
+        for fold_map/azimuth_map, recomputed via Computations). """
+        existing = [x for x in lay if x.name() == key]
+        for old in existing:
+            lay.remove(old)
+            try:
+                self.project.instance().removeMapLayer(old.id())
+            except Exception:
+                pass
+        act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+        if act is not None:
+            act.setChecked(False)
+
+    def showLayerOrderDialog(self):
+        """View > Layer Order... (Ctrl+Shift+L) -- lets the user drag
+        layers to change the drawing/stacking order on the map
+        (independent of which layers are checked visible), tick/untick a
+        layer to show/hide it on the map (same effect as its own View
+        menu checkbox), and Delete (unload) a layer from memory
+        altogether. Only layers actually loaded are shown (and are the
+        only ones checkable/deletable) -- a layer not currently loaded
+        is left out of the list entirely, but self.layerOrder still
+        keeps its last known place so reordering the loaded ones never
+        loses that saved position for when it's loaded again. """
+        loaded_keys = set(x.name() for x in lay)
+        full_order = [k for k in self.layerOrder if k in LAYER_ORDER_LABELS]
+        # Make sure every known layer key is present exactly once (covers
+        # a freshly-created project, or a params file from before this
+        # feature existed).
+        for k in LAYER_ORDER_KEYS:
+            if k not in full_order:
+                full_order.append(k)
+        # Only the layers actually loaded are shown in the dialog.
+        order = [k for k in full_order if k in loaded_keys]
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Layer Order")
+        vbox = QVBoxLayout(dlg)
+        vbox.addWidget(QLabel(
+            "Arraste para reordenar. O item no TOPO da lista fica desenhado\n"
+            "por cima dos demais no mapa. Marque/desmarque para mostrar/\n"
+            "esconder no mapa. Selecione uma camada e clique em Delete para\n"
+            "descarrega-la (o arquivo original no disco nao e apagado)."))
+
+        listWidget = QListWidget(dlg)
+        listWidget.setDragDropMode(QAbstractItemView.InternalMove)
+        listWidget.setSelectionMode(QAbstractItemView.SingleSelection)
+
+        def _addRow(key):
+            label = LAYER_ORDER_LABELS.get(key, key)
+            act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, key)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if (act is not None and act.isChecked()) else Qt.Unchecked)
+            listWidget.addItem(item)
+
+        for key in order:
+            _addRow(key)
+        vbox.addWidget(listWidget)
+
+        btnRow = QHBoxLayout()
+        deleteBtn = QPushButton("Delete (descarregar)")
+        deleteBtn.setToolTip("Remove a camada selecionada da memoria -- o arquivo original\n"
+            "no disco nao e apagado, so precisa ser recarregado em Layers\n"
+            "(ou recalculado, no caso de Fold Map/Azimuth Map) se for usar de novo.")
+        btnRow.addWidget(deleteBtn)
+        btnRow.addStretch()
+        vbox.addLayout(btnRow)
+
+        def _deleteSelected():
+            item = listWidget.currentItem()
+            if item is None:
+                return
+            key = item.data(Qt.UserRole)
+            if key not in loaded_keys:
+                return
+            label = LAYER_ORDER_LABELS.get(key, key)
+            reply = QMessageBox.question(dlg, "Delete Layer",
+                "Descarregar a camada '%s' da memoria?\n"
+                "(O arquivo original no disco nao sera apagado.)" % label,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            self._unloadLayer(key)
+            loaded_keys.discard(key)
+            # Unloaded layers aren't shown in this dialog any more -- just
+            # drop the row instead of relabeling it "nao carregada".
+            row = listWidget.row(item)
+            listWidget.takeItem(row)
+        deleteBtn.clicked.connect(_deleteSelected)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        vbox.addWidget(buttons)
+
+        if dlg.exec_() == QDialog.Accepted:
+            shown_order = [listWidget.item(i).data(Qt.UserRole) for i in range(listWidget.count())]
+            # Layers not shown (not loaded) keep their previous relative
+            # position, appended after the ones just reordered, so their
+            # saved slot in self.layerOrder is never lost.
+            leftover = [k for k in full_order if k not in loaded_keys]
+            self.layerOrder = shown_order + leftover
+            for i in range(listWidget.count()):
+                item = listWidget.item(i)
+                key = item.data(Qt.UserRole)
+                if key in loaded_keys and (item.flags() & Qt.ItemIsUserCheckable):
+                    act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+                    if act is not None:
+                        act.setChecked(item.checkState() == Qt.Checked)
+            self._saveParams()
+            self.showVisibleMapLayers()
+
     def ogrNodesInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            (name, ext) = os.path.basename(path[0]).split('.')
            layer = QgsVectorLayer(path[0], 'nodes', 'ogr')
@@ -2562,12 +3100,13 @@ class MainWindow(QMainWindow):
              self.actShowNodesLayer.setChecked(True)
              self.showVisibleMapLayers()
              self._resolveNodesGeometry("LAYER LOADED")
-             QMessageBox.about(self, "LAYER LOADED", "Nodes shapefile loaded")
+             QMessageBox.about(self, "LAYER LOADED", "Nodes GeoPackage loaded")
            else:
-             QMessageBox.about(self, "LAYER NOT LOADED", "Nodes shapefile NOT loaded")
- 
+             QMessageBox.about(self, "LAYER NOT LOADED", "Nodes GeoPackage NOT loaded")
+
     def ogrShotsInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'shots', 'ogr')
            if layer.isValid():
@@ -2575,12 +3114,13 @@ class MainWindow(QMainWindow):
              self.actShowShotsLayer.setChecked(True)
              self.showVisibleMapLayers()
              self._resolveShotsGeometry("LAYER LOADED!")
-             QMessageBox.about(self, "LAYER LOADED!", "Shots shapefile loaded")
+             QMessageBox.about(self, "LAYER LOADED!", "Shots GeoPackage loaded")
            else:
-             QMessageBox.about(self, "LAYER NOT LOADED", "Shot shapefile NOT loaded")
+             QMessageBox.about(self, "LAYER NOT LOADED", "Shot GeoPackage NOT loaded")
 
     def ogrSailInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'sail', 'ogr')
            if layer.isValid():
@@ -2588,28 +3128,30 @@ class MainWindow(QMainWindow):
              self.actShowSailLayer.setChecked(True)
              self.showVisibleMapLayers()
              self.sailAzimuth, self.sailDx, self.sailDy = self._askLineGeometry("sail lines", "LAYER LOADED!")
-             QMessageBox.about(self, "LAYER LOADED!", "Sail shapefile loaded")
+             QMessageBox.about(self, "LAYER LOADED!", "Sail GeoPackage loaded")
            else:
-             QMessageBox.about(self, "LAYER NOT LOADED", "Sail shapefile NOT loaded")
+             QMessageBox.about(self, "LAYER NOT LOADED", "Sail GeoPackage NOT loaded")
 
     def ogrGridInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'grid', 'ogr')
            if layer.isValid():
              self.replaceLayerInLay('grid', layer)
              self.actShowGridLayer.setChecked(True)
              self.showVisibleMapLayers()
-             QMessageBox.about(self, "LAYER LOADED!", "Grid shapefile loaded")
+             QMessageBox.about(self, "LAYER LOADED!", "Grid GeoPackage loaded")
            else:
-             QMessageBox.about(self, "LAYER NOT LOADED", "Grid shapefile NOT loaded")
+             QMessageBox.about(self, "LAYER NOT LOADED", "Grid GeoPackage NOT loaded")
 
 
 
 
 
     def ogrPol2Input(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            raw_layer = QgsVectorLayer(path[0], 'pol2', 'ogr')
            if raw_layer.isValid():
@@ -2620,17 +3162,18 @@ class MainWindow(QMainWindow):
                self.showVisibleMapLayers()
                ext = poly_layer.extent()
                QMessageBox.about(self, "LAYER LOADED!",
-                   "Pol2 shapefile loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                   "Pol2 GeoPackage loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
                        raw_layer.featureCount(),
                        ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
              else:
                QMessageBox.about(self, "LAYER NOT LOADED",
                    "Pol2: menos de 3 pontos validos, nao foi possivel montar o poligono")
            else:
-             QMessageBox.about(self, "LAYER NOT LOADED", "Pol2 shapefile NOT loaded")
+             QMessageBox.about(self, "LAYER NOT LOADED", "Pol2 GeoPackage NOT loaded")
 
     def ogrPol3Input(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            raw_layer = QgsVectorLayer(path[0], 'polshot', 'ogr')
            if raw_layer.isValid():
@@ -2641,17 +3184,76 @@ class MainWindow(QMainWindow):
                self.showVisibleMapLayers()
                ext = poly_layer.extent()
                QMessageBox.about(self, "LAYER LOADED!",
-                   "Polshot shapefile loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
+                   "Polshot GeoPackage loaded\nVertices (entrada): {}\nExtensao X: [{:.1f}, {:.1f}]  Y: [{:.1f}, {:.1f}]".format(
                        raw_layer.featureCount(),
                        ext.xMinimum(), ext.xMaximum(), ext.yMinimum(), ext.yMaximum()))
              else:
                QMessageBox.about(self, "LAYER NOT LOADED",
                    "Polshot: menos de 3 pontos validos, nao foi possivel montar o poligono")
            else:
-             QMessageBox.about(self, "LAYER NOT LOADED", "Polshot shapefile NOT loaded")
+             QMessageBox.about(self, "LAYER NOT LOADED", "Polshot GeoPackage NOT loaded")
+
+    def ogrRingFenceInput(self):
+        """ Layers > GeoPackage > Ring Fence -- a polygon boundary
+        (e.g. an exclusion/safety perimeter around the survey area),
+        same idea as Node Polygon/Shot Polygon: goes through
+        toPolygonLayer so a GeoPackage already holding a closed polygon
+        passes through as-is. """
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           raw_layer = QgsVectorLayer(path[0], 'ringfence', 'ogr')
+           if raw_layer.isValid():
+             poly_layer = self.toPolygonLayer(raw_layer, 'ringfence')
+             if poly_layer:
+               self.replaceLayerInLay('ringfence', poly_layer)
+               self.actShowRingFenceLayer.setChecked(True)
+               self.showVisibleMapLayers()
+               QMessageBox.about(self, "LAYER LOADED!", "Ring Fence GeoPackage loaded")
+             else:
+               QMessageBox.about(self, "LAYER NOT LOADED",
+                   "Ring Fence: menos de 3 pontos validos, nao foi possivel montar o poligono")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Ring Fence GeoPackage NOT loaded")
+
+    def ogrObsSurfInput(self):
+        """ Layers > GeoPackage > Obstrucoes Superficie -- point layer
+        (surface obstructions: platforms, buoys, wrecks, etc.), loaded
+        as-is like Nodes/Shots -- no polygon construction needed. """
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           layer = QgsVectorLayer(path[0], 'obs_surf', 'ogr')
+           if layer.isValid():
+             self.replaceLayerInLay('obs_surf', layer)
+             self.actShowObsSurfLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             QMessageBox.about(self, "LAYER LOADED!", "Obstrucoes Superficie GeoPackage loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Obstrucoes Superficie GeoPackage NOT loaded")
+
+    def ogrObsSubsurfInput(self):
+        """ Layers > GeoPackage > Obstrucoes Subsuperficie -- subsurface
+        obstructions (pipelines, cables, wellheads, etc.), which can be
+        EITHER points or lines depending on the source file -- loaded
+        as-is either way (see showVisibleMapLayers, which picks the
+        matching symbol type at render time). """
+        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if path[0]:
+           layer = QgsVectorLayer(path[0], 'obs_subsurf', 'ogr')
+           if layer.isValid():
+             self.replaceLayerInLay('obs_subsurf', layer)
+             self.actShowObsSubsurfLayer.setChecked(True)
+             self.showVisibleMapLayers()
+             QMessageBox.about(self, "LAYER LOADED!", "Obstrucoes Subsuperficie GeoPackage loaded")
+           else:
+             QMessageBox.about(self, "LAYER NOT LOADED", "Obstrucoes Subsuperficie GeoPackage NOT loaded")
 
     def txtNodesInput(self):
-       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       path = QFileDialog.getOpenFileName(self, 'Open file',
+           os.path.join(self.input_dir, ASCII_DEFAULT_FILENAMES['nodes']),
+           ASCII_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
          filename = "file://"+path[0]
          uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
@@ -2666,7 +3268,9 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Nodes txt-delimited NOT loaded")
 
     def txtShotsInput(self):
-       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       path = QFileDialog.getOpenFileName(self, 'Open file',
+           os.path.join(self.input_dir, ASCII_DEFAULT_FILENAMES['shots']),
+           ASCII_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
            uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
@@ -2713,7 +3317,9 @@ class MainWindow(QMainWindow):
 
 
     def txtPol2Input(self):
-       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       path = QFileDialog.getOpenFileName(self, 'Open file',
+           os.path.join(self.input_dir, ASCII_DEFAULT_FILENAMES['pol2']),
+           ASCII_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
            uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
@@ -2736,7 +3342,9 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Pol2 txt-delimited NOT loaded")
 
     def txtPol3Input(self):
-       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       path = QFileDialog.getOpenFileName(self, 'Open file',
+           os.path.join(self.input_dir, ASCII_DEFAULT_FILENAMES['polshot']),
+           ASCII_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            filename = "file://"+path[0]   
            uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
@@ -2973,6 +3581,11 @@ class MainWindow(QMainWindow):
         if out_dir and os.path.isdir(out_dir):
             self.output_dir = out_dir
 
+        # 'snaps_dir' (if present in an older/other saved params file) is
+        # intentionally NOT read back here -- see the note on
+        # self.snapsDir in __init__. Snapshots always follow output_dir,
+        # set right above.
+
         crs = params.get('project_crs')
         if isinstance(crs, str) and crs and QgsCoordinateReferenceSystem(crs).isValid():
             self.projectCRS = crs
@@ -3131,6 +3744,39 @@ class MainWindow(QMainWindow):
         if val is not None and 0.0 <= val <= 1.0:
             self.haloOpacity = val
 
+        col = self._paramColor(params, 'ringfence_color')
+        if col:
+            self.ringFenceColor = col
+        val = self._paramNumber(params, 'ringfence_outline_width')
+        if val is not None and val > 0:
+            self.ringFenceOutlineWidth = val
+        val = self._paramNumber(params, 'ringfence_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.ringFenceOpacity = val
+
+        col = self._paramColor(params, 'obs_surf_color')
+        if col:
+            self.obsSurfColor = col
+        val = self._paramNumber(params, 'obs_surf_size')
+        if val is not None and val > 0:
+            self.obsSurfSize = val
+        val = self._paramNumber(params, 'obs_surf_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.obsSurfOpacity = val
+
+        col = self._paramColor(params, 'obs_subsurf_color')
+        if col:
+            self.obsSubsurfColor = col
+        val = self._paramNumber(params, 'obs_subsurf_size')
+        if val is not None and val > 0:
+            self.obsSubsurfSize = val
+        val = self._paramNumber(params, 'obs_subsurf_width')
+        if val is not None and val > 0:
+            self.obsSubsurfWidth = val
+        val = self._paramNumber(params, 'obs_subsurf_opacity')
+        if val is not None and 0.0 <= val <= 1.0:
+            self.obsSubsurfOpacity = val
+
         val = self._paramNumber(params, 'fold_opacity')
         if val is not None and 0.0 <= val <= 1.0:
             self.foldOpacity = val
@@ -3166,6 +3812,9 @@ class MainWindow(QMainWindow):
             'view_pol_node_layer': 'viewPolNodeLayer',
             'view_pol_shot_layer': 'viewPolShotLayer',
             'view_halo_layer': 'viewHaloLayer',
+            'view_ringfence_layer': 'viewRingFenceLayer',
+            'view_obs_surf_layer': 'viewObsSurfLayer',
+            'view_obs_subsurf_layer': 'viewObsSubsurfLayer',
             'view_raster_bathy_layer': 'viewRasterBathyLayer',
             'view_fold_layer': 'viewFoldLayer',
             'view_azimuth_layer': 'viewAzimuthLayer',
@@ -3173,6 +3822,22 @@ class MainWindow(QMainWindow):
         for param_key, attr_name in view_bool_keys.items():
             if isinstance(params.get(param_key), bool):
                 setattr(self, attr_name, params[param_key])
+
+        # View > Layer Order... -- validate against the known keys so a
+        # stale/foreign params file can't sneak in a bogus layer key;
+        # any known key missing from a saved list is appended at the end
+        # (covers a params file saved before this feature existed, or
+        # before a new layer type was added).
+        raw_order = params.get('layer_order')
+        if isinstance(raw_order, list):
+            cleaned = []
+            for k in raw_order:
+                if k in LAYER_ORDER_LABELS and k not in cleaned:
+                    cleaned.append(k)
+            for k in LAYER_ORDER_KEYS:
+                if k not in cleaned:
+                    cleaned.append(k)
+            self.layerOrder = cleaned
 
     def _saveParams(self):
         """ Persist input_dir/output_dir, the nodes/shots include-boundary
@@ -3223,6 +3888,7 @@ class MainWindow(QMainWindow):
         params = {
             'input_dir': self.input_dir,
             'output_dir': self.output_dir,
+            'snaps_dir': self.snapsDir,
             'project_crs': self.projectCRS,
             'nodes_include_boundary': self.nodesIncludeBoundary,
             'shots_include_boundary': self.shotsIncludeBoundary,
@@ -3265,6 +3931,16 @@ class MainWindow(QMainWindow):
             'halo_color': self.haloColor.name(),
             'halo_outline_width': self.haloOutlineWidth,
             'halo_opacity': self.haloOpacity,
+            'ringfence_color': self.ringFenceColor.name(),
+            'ringfence_outline_width': self.ringFenceOutlineWidth,
+            'ringfence_opacity': self.ringFenceOpacity,
+            'obs_surf_color': self.obsSurfColor.name(),
+            'obs_surf_size': self.obsSurfSize,
+            'obs_surf_opacity': self.obsSurfOpacity,
+            'obs_subsurf_color': self.obsSubsurfColor.name(),
+            'obs_subsurf_size': self.obsSubsurfSize,
+            'obs_subsurf_width': self.obsSubsurfWidth,
+            'obs_subsurf_opacity': self.obsSubsurfOpacity,
             'fold_opacity': self.foldOpacity,
             'fold_legend_visible': self.foldLegendVisible,
             'fold_show_grid': self.foldShowGrid,
@@ -3283,11 +3959,64 @@ class MainWindow(QMainWindow):
             'view_pol_node_layer': self.actShowPolNodeLayer.isChecked(),
             'view_pol_shot_layer': self.actShowPolShotLayer.isChecked(),
             'view_halo_layer': self.actShowHaloLayer.isChecked(),
+            'view_ringfence_layer': self.actShowRingFenceLayer.isChecked(),
+            'view_obs_surf_layer': self.actShowObsSurfLayer.isChecked(),
+            'view_obs_subsurf_layer': self.actShowObsSubsurfLayer.isChecked(),
             'view_raster_bathy_layer': self.actShowRasterBathyLayer.isChecked(),
             'view_fold_layer': self.actShowFoldLayer.isChecked(),
             'view_azimuth_layer': self.actShowAzimuthLayer.isChecked(),
+            'layer_order': list(self.layerOrder),
         }
         return params
+
+    def newProject(self):
+        """ File > New Project -- start a blank project in this same
+        session: unloads every layer currently on the map/in the QGIS
+        project (nodes/shots/sail/grid/pol2/polshot/halo/ringfence/
+        obs_surf/obs_subsurf/bathymetry/fold_map/azimuth_map -- same
+        per-layer cleanup as View > Layer Order... > Delete, see
+        _unloadLayer) and detaches from whichever project .json file
+        was open (self.currentProjectPath = None, so Save Project asks
+        for a file again next time, same as before any project was
+        ever opened this session). Also drops the CMP cache and the
+        Fold/Azimuth Map legends, since both are meaningless once
+        nodes/shots are gone.
+
+        Deliberately does NOT touch Data/Output directory, CRS, Design
+        (Nodes/Shots Grid) parameters, Survey Report settings or Layer
+        Preferences (colors/sizes/etc) -- those are this session's own
+        working defaults (the app's own auto-saved settings file, not
+        the project .json), same as opening the app itself never
+        resets them either. """
+        if lay:
+            reply = QMessageBox.question(self, "New Project",
+                "Isso vai descarregar todas as camadas do mapa atual (Nodes, "
+                "Shots, Sail, poligonos, Fold Map, etc.) e desvincular o "
+                "projeto aberto. Nenhum arquivo ja salvo em disco e apagado. "
+                "Deseja continuar?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+
+        for key in LAYER_ORDER_KEYS:
+            self._unloadLayer(key)
+
+        self.currentProjectPath = None
+        self._projectOpened = False
+        self.cmp_file = None
+        self.cmp_max_offset = None
+        self.cmp_extent = None
+        self.foldRanges = []
+        self.azimuthRanges = []
+        if getattr(self, 'foldLegendWidget', None):
+            self.foldLegendWidget.hide()
+        if getattr(self, 'azimuthLegendDock', None):
+            self.azimuthLegendDock.hide()
+
+        self._updateProjectNameLabel()
+        self.showVisibleMapLayers()
+        self.map_canvas.refresh()
+        self.statusbar.showMessage("Novo projeto iniciado.", 4000)
 
     def saveProject(self):
         """ File > Save Project (Ctrl+Shift+S): write the current
@@ -3377,6 +4106,7 @@ class MainWindow(QMainWindow):
         self._projectOpened = True
         self.currentProjectPath = path
         self._updateProjectNameLabel()
+        self._updateCrsLabel()
 
         # sync the View menu's checkboxes (and the statusbar) to the
         # just-loaded shadow attributes -- _applyParams only sets
@@ -3397,6 +4127,9 @@ class MainWindow(QMainWindow):
             'viewPolNodeLayer': self.actShowPolNodeLayer,
             'viewPolShotLayer': self.actShowPolShotLayer,
             'viewHaloLayer': self.actShowHaloLayer,
+            'viewRingFenceLayer': self.actShowRingFenceLayer,
+            'viewObsSurfLayer': self.actShowObsSurfLayer,
+            'viewObsSubsurfLayer': self.actShowObsSubsurfLayer,
             'viewRasterBathyLayer': self.actShowRasterBathyLayer,
             'viewFoldLayer': self.actShowFoldLayer,
             'viewAzimuthLayer': self.actShowAzimuthLayer,
@@ -3438,9 +4171,8 @@ class MainWindow(QMainWindow):
                 "File &gt; Save Project As / Open Project not used yet this session)</p>")
 
         lines.append("<h3>Folders / CRS</h3>")
-        lines.append("<p>Input directory: %s<br>Output directory: %s<br>"
-            "Project CRS: %s</p>" % (p['input_dir'] or '(not set)', p['output_dir'] or '(not set)',
-            p['project_crs']))
+        lines.append("<p>Working directory: %s<br>"
+            "Project CRS: %s</p>" % (p['output_dir'] or '(not set)', p['project_crs']))
 
         lines.append("<h3>Nodes Grid (Design)</h3>")
         lines.append("<p>dx: %.2f m &nbsp; dy: %.2f m &nbsp; azimuth: %.1f&deg;<br>"
@@ -3503,11 +4235,18 @@ class MainWindow(QMainWindow):
             ('view_shots_layer', 'Shots'), ('view_sail_layer', 'Sail'),
             ('view_grid_layer', 'Grid'), ('view_pol_node_layer', 'Node polygon'),
             ('view_pol_shot_layer', 'Shot polygon'), ('view_halo_layer', 'Halo'),
+            ('view_ringfence_layer', 'Ring Fence'), ('view_obs_surf_layer', 'Obs. Superficie'),
+            ('view_obs_subsurf_layer', 'Obs. Subsuperficie'),
             ('view_raster_bathy_layer', 'Raster bathymetry'), ('view_fold_layer', 'Fold map'),
             ('view_azimuth_layer', 'Azimuth map'),
         ]
         lines.append("<p>" + " &nbsp;|&nbsp; ".join(
             "%s: %s" % (label, onoff(p[key])) for key, label in view_labels) + "</p>")
+
+        lines.append("<h3>Layer Order</h3>")
+        order_p = p.get('layer_order') or list(LAYER_ORDER_KEYS)
+        lines.append("<p>Drawing order (top to bottom on the map): %s</p>" % (
+            " &gt; ".join(LAYER_ORDER_LABELS.get(k, k) for k in order_p)))
 
         dialog = QDialog(self)
         dialog.setWindowTitle("Project Info")
@@ -3525,6 +4264,139 @@ class MainWindow(QMainWindow):
 
         dialog.setLayout(layout)
         dialog.exec_()
+
+    def checkDesignParameters(self):
+        """ Design > Check Design Parameters... -- every Nodes/Shots Grid
+        (Design) parameter shown together in one dialog and directly
+        editable, instead of opening Nodes Grid (Design) / Shots Grid
+        (Design) and each of their individual items one by one. OK
+        applies every field at once (same effect as using each
+        Design > ... > set... dialog in turn) and persists them with a
+        single _saveParams(); Cancel discards all changes. """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Check Design Parameters")
+        vbox = QVBoxLayout(dlg)
+
+        nodesBox = QFrame(dlg)
+        nodesForm = QFormLayout(nodesBox)
+        nodesForm.addRow(QLabel("<b>Nodes Grid (Design)</b>"))
+
+        nodesDx = QDoubleSpinBox(); nodesDx.setRange(0.1, 100000.0); nodesDx.setDecimals(1)
+        nodesDx.setValue(self.nodesDesignDx)
+        nodesForm.addRow("Line spacing X (dx):", nodesDx)
+
+        nodesDy = QDoubleSpinBox(); nodesDy.setRange(0.1, 100000.0); nodesDy.setDecimals(1)
+        nodesDy.setValue(self.nodesDesignDy)
+        nodesForm.addRow("Line spacing Y (dy):", nodesDy)
+
+        nodesAz = QDoubleSpinBox(); nodesAz.setRange(0.0, 359.9); nodesAz.setDecimals(1)
+        nodesAz.setValue(self.nodesDesignAzimuth)
+        nodesForm.addRow("Line direction (azimuth):", nodesAz)
+
+        nodesStartLine = QSpinBox(); nodesStartLine.setRange(1, 999999)
+        nodesStartLine.setValue(self.nodesDesignStartLine)
+        nodesForm.addRow("Starting line number (L):", nodesStartLine)
+
+        nodesStartStation = QSpinBox(); nodesStartStation.setRange(1, 999999)
+        nodesStartStation.setValue(self.nodesDesignStartStation)
+        nodesForm.addRow("Starting node number (S):", nodesStartStation)
+
+        nodesStagger = QCheckBox(); nodesStagger.setChecked(self.nodesDesignStagger)
+        nodesForm.addRow("Stagger nodes between lines:", nodesStagger)
+
+        nodesIncludeBoundary = QCheckBox(); nodesIncludeBoundary.setChecked(self.nodesIncludeBoundary)
+        nodesForm.addRow("Include polygon boundary:", nodesIncludeBoundary)
+
+        nodesOutFilename = QLineEdit(self.nodesOutputFilename)
+        nodesForm.addRow("Output filename:", nodesOutFilename)
+
+        vbox.addWidget(nodesBox)
+
+        shotsBox = QFrame(dlg)
+        shotsForm = QFormLayout(shotsBox)
+        shotsForm.addRow(QLabel("<b>Shots Grid (Design)</b>"))
+
+        shotsDx = QDoubleSpinBox(); shotsDx.setRange(0.1, 100000.0); shotsDx.setDecimals(1)
+        shotsDx.setValue(self.shotsDesignDx)
+        shotsForm.addRow("Shot spacing (dx):", shotsDx)
+
+        shotsDy = QDoubleSpinBox(); shotsDy.setRange(0.1, 100000.0); shotsDy.setDecimals(1)
+        shotsDy.setValue(self.shotsDesignDy)
+        shotsForm.addRow("Line spacing (dy):", shotsDy)
+
+        shotsAz = QDoubleSpinBox(); shotsAz.setRange(0.0, 359.9); shotsAz.setDecimals(1)
+        shotsAz.setValue(self.shotsDesignAzimuth)
+        shotsForm.addRow("Line direction (azimuth):", shotsAz)
+
+        shotsStartLine = QSpinBox(); shotsStartLine.setRange(1, 999999)
+        shotsStartLine.setValue(self.shotsDesignStartLine)
+        shotsForm.addRow("Starting line number (L):", shotsStartLine)
+
+        shotsStartStation = QSpinBox(); shotsStartStation.setRange(1, 999999)
+        shotsStartStation.setValue(self.shotsDesignStartStation)
+        shotsForm.addRow("Starting shot number (S):", shotsStartStation)
+
+        shotsNSources = QSpinBox(); shotsNSources.setRange(1, 6)
+        shotsNSources.setValue(self.shotsDesignNSources)
+        shotsForm.addRow("Number of sources (flip-flop):", shotsNSources)
+
+        shotsIncludeBoundary = QCheckBox(); shotsIncludeBoundary.setChecked(self.shotsIncludeBoundary)
+        shotsForm.addRow("Include polygon boundary:", shotsIncludeBoundary)
+
+        shotsUseHalo = QCheckBox(); shotsUseHalo.setChecked(self.shotsDesignUseHalo)
+        shotsForm.addRow("Use expanded polygon (halo):", shotsUseHalo)
+
+        shotsOutFilename = QLineEdit(self.shotsOutputFilename)
+        shotsForm.addRow("Output filename:", shotsOutFilename)
+
+        vbox.addWidget(shotsBox)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        vbox.addWidget(buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        self.nodesDesignDx = nodesDx.value()
+        self.nodesDesignDy = nodesDy.value()
+        self.nodesDesignAzimuth = nodesAz.value()
+        self.nodesDesignStartLine = nodesStartLine.value()
+        self.nodesDesignStartStation = nodesStartStation.value()
+        self.nodesDesignStagger = nodesStagger.isChecked()
+        self.nodesIncludeBoundary = nodesIncludeBoundary.isChecked()
+        name = nodesOutFilename.text().strip()
+        if name:
+            name = os.path.basename(name)
+            if not name.lower().endswith('.txt'):
+                name += '.txt'
+            self.nodesOutputFilename = name
+        if hasattr(self, 'actNodesDesignStagger'):
+            self.actNodesDesignStagger.setChecked(self.nodesDesignStagger)
+        if hasattr(self, 'actNodesIncludeBoundary'):
+            self.actNodesIncludeBoundary.setChecked(self.nodesIncludeBoundary)
+
+        self.shotsDesignDx = shotsDx.value()
+        self.shotsDesignDy = shotsDy.value()
+        self.shotsDesignAzimuth = shotsAz.value()
+        self.shotsDesignStartLine = shotsStartLine.value()
+        self.shotsDesignStartStation = shotsStartStation.value()
+        self.shotsDesignNSources = shotsNSources.value()
+        self.shotsIncludeBoundary = shotsIncludeBoundary.isChecked()
+        self.shotsDesignUseHalo = shotsUseHalo.isChecked()
+        name = shotsOutFilename.text().strip()
+        if name:
+            name = os.path.basename(name)
+            if not name.lower().endswith('.txt'):
+                name += '.txt'
+            self.shotsOutputFilename = name
+        if hasattr(self, 'actShotsIncludeBoundary'):
+            self.actShotsIncludeBoundary.setChecked(self.shotsIncludeBoundary)
+        if hasattr(self, 'actShotsDesignUseHalo'):
+            self.actShotsDesignUseHalo.setChecked(self.shotsDesignUseHalo)
+
+        self._saveParams()
 
     def _tryAutoLoadCMPCache(self, notify=False):
         """ If <output_dir>/cmp_cache.cmp exists, adopt it as the current
@@ -3551,25 +4423,89 @@ class MainWindow(QMainWindow):
                 % (candidate, count, max_offset_cap))
         return True
 
-    def setInputDir(self):
-        """ Folder used as the default location for the "Open file"
-        dialogs (Layers menu): nodes/shots/sail/grid/pol2/pol3, and for
-        auto-loading pol2.txt/polshot.txt at startup.
+    def _askStartupDirectories(self):
+        """ Asked once, right at startup (see __init__, right after
+        initUI() and BEFORE the pol2.txt/polshot.txt auto-load) -- lets
+        the user confirm or change the Working directory (used for
+        BOTH input and output, see setWorkDir) before anything is
+        actually read from/written to it, instead of only noticing
+        much later (File menu) that a folder left over from a previous
+        session/project was still selected.
 
-        Output directory defaults to (and keeps following) whatever
-        this is set to, for as long as the two are still in sync -- see
-        setOutputDir. That's checked BEFORE input_dir is updated below
-        (comparing output_dir against the OLD input_dir), since after
-        the update they'd trivially differ. """
-        new_dir = QFileDialog.getExistingDirectory(self,
-            "Escolha a pasta com seus arquivos de entrada (nodes, shots, sail, pol2, pol3, etc.)",
-            self.input_dir, options=QFileDialog.DontUseNativeDialog)
-        if new_dir:
-            output_was_following_input = (self.output_dir == self.input_dir)
+        Defaults to whatever _loadParams already restored (last
+        session's value, self.output_dir), so just clicking OK changes
+        nothing -- Cancel does the same, the app is never blocked from
+        opening over this. """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("OBN Design -- Diretorio de Trabalho")
+        vbox = QVBoxLayout(dlg)
+        vbox.addWidget(QLabel("Confirme (ou altere) o diretorio de trabalho antes de continuar\n"
+            "(usado tanto para ler quanto para salvar arquivos):"))
+
+        form = QFormLayout()
+
+        workEdit = QLineEdit(self.output_dir)
+        workBrowse = QPushButton("...")
+        workBrowse.setFixedWidth(30)
+        workRow = QHBoxLayout()
+        workRow.setContentsMargins(0, 0, 0, 0)
+        workRow.addWidget(workEdit)
+        workRow.addWidget(workBrowse)
+        workRowWidget = QWidget()
+        workRowWidget.setLayout(workRow)
+        form.addRow("Diretorio de trabalho:", workRowWidget)
+
+        vbox.addLayout(form)
+
+        def _browseWork():
+            d = QFileDialog.getExistingDirectory(dlg,
+                "Escolha o diretorio de trabalho (entrada e saida de arquivos)",
+                workEdit.text() or self.output_dir, options=QFileDialog.DontUseNativeDialog)
+            if d:
+                workEdit.setText(d)
+
+        workBrowse.clicked.connect(_browseWork)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        vbox.addWidget(buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return   # keep whatever _loadParams already restored
+
+        new_dir = workEdit.text().strip() or self.output_dir
+
+        if os.path.isdir(new_dir):
             self.input_dir = new_dir
-            if output_was_following_input:
-                self.output_dir = new_dir
+            self.output_dir = new_dir
+        else:
+            QMessageBox.warning(self, "Diretorio de Trabalho",
+                "Diretorio invalido, mantendo o anterior:\n%s" % self.output_dir)
+
+        self._saveParams()
+
+    def setWorkDir(self):
+        """ File > Working directory... -- ONE folder used for BOTH
+        input (default location for the "Open file" dialogs: nodes/
+        shots/sail/grid/pol2/pol3, and auto-loading pol2.txt/
+        polshot.txt at startup) and output (generated files: design
+        grids, sail.txt, cmp_cache.cmp, survey_report.pdf, RASTER/
+        SNAPS/GPKG). self.input_dir and self.output_dir stay two
+        separate attributes internally -- most of the app still reads
+        one or the other by name -- but from here on they're always
+        set to the same value together, so there's nothing left to
+        keep in sync. Also checks for (and offers to reuse) a
+        cmp_cache.cmp already sitting in the new folder, same as the
+        old separate Output directory setter did. """
+        new_dir = QFileDialog.getExistingDirectory(self,
+            "Escolha o diretorio de trabalho (entrada e saida de arquivos)",
+            self.output_dir, options=QFileDialog.DontUseNativeDialog)
+        if new_dir:
+            self.input_dir = new_dir
+            self.output_dir = new_dir
             self._saveParams()
+            self._tryAutoLoadCMPCache(notify=True)
 
     def _crsParam(self):
         """ self.projectCRS (an authid like "EPSG:31983"), in the
@@ -3595,6 +4531,7 @@ class MainWindow(QMainWindow):
             new_crs = dlg.crs()
             if new_crs.isValid() and new_crs.authid():
                 self.projectCRS = new_crs.authid()
+                self._updateCrsLabel()
                 self._saveParams()
                 QMessageBox.information(self, "Project CRS",
                     "Project CRS set to %s.\n\n"
@@ -3604,24 +4541,6 @@ class MainWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, "Project CRS",
                     "Invalid or unknown CRS -- keeping %s." % self.projectCRS)
-
-    def setOutputDir(self):
-        """ Folder used as the default save location for generated/
-        computed files: design grids (nodes/shots), sail.txt,
-        cmp_cache.cmp and survey_report.pdf. Changing it also checks for
-        (and offers to reuse) a cmp_cache.cmp already sitting there.
-
-        Defaults to (and keeps following) Data directory (input) until
-        set here to something DIFFERENT from it -- see setInputDir,
-        which only re-syncs output_dir when the two still match at the
-        time input_dir changes. """
-        new_dir = QFileDialog.getExistingDirectory(self,
-            "Escolha a pasta onde salvar os arquivos calculados (grids, sail, CMP, relatorio)",
-            self.output_dir, options=QFileDialog.DontUseNativeDialog)
-        if new_dir:
-            self.output_dir = new_dir
-            self._saveParams()
-            self._tryAutoLoadCMPCache(notify=True)
 
     def toggleNodesIncludeBoundary(self, checked):
         self.nodesIncludeBoundary = checked
@@ -3963,6 +4882,83 @@ class MainWindow(QMainWindow):
             self._saveParams()
             self.showVisibleMapLayers()
 
+    def setRingFenceColor(self):
+        col = QColorDialog.getColor(self.ringFenceColor, self, "Cor do Ring Fence")
+        if col.isValid():
+            self.ringFenceColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setRingFenceWidth(self):
+        width, ok = QInputDialog.getDouble(self, "Espessura da linha - Ring Fence",
+            "Espessura (mm):", self.ringFenceOutlineWidth, 0.1, 20.0, 2)
+        if ok:
+            self.ringFenceOutlineWidth = width
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setRingFenceTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia - Ring Fence",
+            "Opacidade (%):", int(self.ringFenceOpacity * 100), 0, 100, 5)
+        if ok:
+            self.ringFenceOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSurfColor(self):
+        col = QColorDialog.getColor(self.obsSurfColor, self, "Cor - Obstrucoes Superficie")
+        if col.isValid():
+            self.obsSurfColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSurfSize(self):
+        size, ok = QInputDialog.getDouble(self, "Tamanho - Obstrucoes Superficie",
+            "Tamanho:", self.obsSurfSize, 0.1, 50.0, 1)
+        if ok:
+            self.obsSurfSize = size
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSurfTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia - Obstrucoes Superficie",
+            "Opacidade (%):", int(self.obsSurfOpacity * 100), 0, 100, 5)
+        if ok:
+            self.obsSurfOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSubsurfColor(self):
+        col = QColorDialog.getColor(self.obsSubsurfColor, self, "Cor - Obstrucoes Subsuperficie")
+        if col.isValid():
+            self.obsSubsurfColor = col
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSubsurfSize(self):
+        size, ok = QInputDialog.getDouble(self, "Tamanho (pontos) - Obstrucoes Subsuperficie",
+            "Tamanho:", self.obsSubsurfSize, 0.1, 50.0, 1)
+        if ok:
+            self.obsSubsurfSize = size
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSubsurfWidth(self):
+        width, ok = QInputDialog.getDouble(self, "Espessura da linha (linhas) - Obstrucoes Subsuperficie",
+            "Espessura (mm):", self.obsSubsurfWidth, 0.1, 20.0, 2)
+        if ok:
+            self.obsSubsurfWidth = width
+            self._saveParams()
+            self.showVisibleMapLayers()
+
+    def setObsSubsurfTransparency(self):
+        opacity_pct, ok = QInputDialog.getInt(self, "Transparencia - Obstrucoes Subsuperficie",
+            "Opacidade (%):", int(self.obsSubsurfOpacity * 100), 0, 100, 5)
+        if ok:
+            self.obsSubsurfOpacity = opacity_pct / 100.0
+            self._saveParams()
+            self.showVisibleMapLayers()
+
     def _positionLogo(self):
         """ Keep the GISIS logo overlay pinned to the bottom-left corner
         of the map canvas, with a small margin. """
@@ -3999,10 +4995,80 @@ class MainWindow(QMainWindow):
         margin = 10
         self.projectNameLabel.move(margin, margin)
 
+    # Layer key -> attribute holding its single flat QColor (Layer
+    # Preferences), used by _updateLayersLegend below for the swatch next
+    # to each line. Rasters (bathymetry/fold_map/azimuth_map) and 'grid'
+    # aren't a single color (color ramp / default style), so they're left
+    # out and just get a neutral bullet.
+    _LEGEND_COLOR_ATTR = {
+        'nodes': 'nodesColor', 'shots': 'shotsColor', 'sail': 'sailColor',
+        'pol2': 'polNodeColor', 'polshot': 'polShotColor', 'halo': 'haloColor',
+        'ringfence': 'ringFenceColor', 'obs_surf': 'obsSurfColor',
+        'obs_subsurf': 'obsSubsurfColor',
+    }
+
+    def _updateLayersLegend(self, active_layers=None):
+        """ Refresh the "active layers" legend overlay (top-left corner of
+        the map canvas, just below the project-name label) -- one line per
+        layer currently drawn on the map, in the same top-to-bottom order
+        as the map itself (see View > Layer Order...), with a color swatch
+        for the layer types that have a single flat color. Called from
+        showVisibleMapLayers every time the set of visible layers changes
+        -- active_layers is that same call's final lay1 list; falls back
+        to whatever the canvas currently has if not given. """
+        if not getattr(self, 'layersLegendLabel', None):
+            return
+        if active_layers is None:
+            active_layers = self.map_canvas.layers()
+
+        rows = []
+        for layer in active_layers:
+            key = layer.name()
+            label = LAYER_ORDER_LABELS.get(key, key)
+            color = getattr(self, self._LEGEND_COLOR_ATTR.get(key, ''), None)
+            if isinstance(color, QColor):
+                swatch = ('<span style="color: rgb(%d,%d,%d);">&#9632;</span> '
+                    % (color.red(), color.green(), color.blue()))
+            else:
+                swatch = '<span style="color: #cccccc;">&#9632;</span> '
+            rows.append(swatch + label)
+
+        if not rows:
+            self.layersLegendLabel.hide()
+            return
+
+        self.layersLegendLabel.setText("<br>".join(rows))
+        self.layersLegendLabel.adjustSize()
+        self.layersLegendLabel.show()
+        self.layersLegendLabel.raise_()
+        self._positionLayersLegend()
+
+    def _positionLayersLegend(self):
+        """ Keep the active-layers legend overlay pinned just below the
+        project-name label, top-left corner of the map canvas. """
+        if not getattr(self, 'layersLegendLabel', None):
+            return
+        margin = 10
+        top = margin
+        if getattr(self, 'projectNameLabel', None) and self.projectNameLabel.isVisible():
+            top = self.projectNameLabel.y() + self.projectNameLabel.height() + 6
+        self.layersLegendLabel.move(margin, top)
+
+    def _updateCrsLabel(self):
+        """ Refresh the Project CRS readout in the status bar (next to the
+        X/Y coordinates) -- called on startup and whenever self.projectCRS
+        changes (setProjectCRS, and _applyParams via Open Project). """
+        if not getattr(self, 'lblCRS', None):
+            return
+        self.lblCRS.setText(self.projectCRS)
+        self.lblCRS.setToolTip("Project CRS: %s (File > Set Project CRS...)" % self.projectCRS)
+
     def resizeEvent(self, event):
         QMainWindow.resizeEvent(self, event)
         self._positionLogo()
         self._positionProjectNameLabel()
+        self._positionLayersLegend()
+        self._positionFoldLegend()
 
     def _askLineGeometry(self, friendly_name, title, ask_n_sources=False):
         """ Ask, right after a nodes/shots/sail layer is loaded manually
@@ -4151,23 +5217,32 @@ class MainWindow(QMainWindow):
         self.map_canvas.setMapTool(self.tool_area_select)
         self.area_select_action.setChecked(True)
 
-    def _setAreaSelectLayer(self, index):
-        """ SLOT for areaSelectLayerCombo (toolbar, next to Select Area):
-        picks which layer countInArea() reports on -- 'nodes', 'shots' or
-        'fold_map'. """
-        self.areaSelectLayer = self.areaSelectLayerCombo.itemData(index)
-
     def countInArea(self, rect):
-        layer_key = self.areaSelectLayer
-        layer = next((x for x in lay if x.name() == layer_key), None)
-        friendly_name = self.areaSelectLayerCombo.currentText()
+        """ SLOT for tool_area_select.area_selected -- reports on
+        whichever layer is currently drawn on TOP of the map, i.e. the
+        first one in map_canvas.layers() (which follows the same order
+        as View > Layer Order..., topmost/first = drawn on top). There's
+        no separate layer combo any more -- to analyze a different
+        layer, just move it to the top of the Layer Order first.
+
+        Point layers (nodes/shots/sail/grid) get a point-in-rectangle
+        count; fold_map gets bin count + fold min/max/mean (as before,
+        since "counting points" doesn't apply to a polygon/bin layer);
+        any other vector layer (pol2/polshot/halo) gets a feature-
+        intersects-rectangle count; a raster (bathymetry) isn't counted
+        at all -- there's nothing to select there. """
+        layers_on_top = self.map_canvas.layers()
+        layer = layers_on_top[0] if layers_on_top else None
+        layer_key = layer.name() if layer else None
+        friendly_name = LAYER_ORDER_LABELS.get(layer_key, layer_key) if layer_key else None
 
         header = ("Area selecionada:\nX: [%.1f, %.1f]   Y: [%.1f, %.1f]\n\n"
                   % (rect.xMinimum(), rect.xMaximum(), rect.yMinimum(), rect.yMaximum()))
 
         if layer is None or not layer.isValid():
             QMessageBox.information(self, "Contagem na Area",
-                header + "Camada '%s' nao esta carregada." % friendly_name)
+                header + "Nenhuma camada visivel no topo do Layer Order "
+                "(View > Layer Order...) para analisar.")
             self.area_select_action.setChecked(False)
             return
 
@@ -4188,13 +5263,25 @@ class MainWindow(QMainWindow):
                           sum(fold_values) / float(len(fold_values))))
             else:
                 msg = header + "Nenhum bin de Fold Map na area."
-        else:
+        elif isinstance(layer, QgsRasterLayer):
+            msg = (header + "'%s' e uma camada raster -- Select Area nao conta "
+                   "feicoes nela; suba outra camada no Layer Order (View > Layer "
+                   "Order...) para analisar." % friendly_name)
+        elif layer.geometryType() == QgsWkbTypes.PointGeometry:
             count = 0
             for f in layer.getFeatures():
                 geom = f.geometry()
                 if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
                     count += 1
             msg = header + "%s: %d" % (friendly_name, count)
+        else:
+            rect_geom = QgsGeometry.fromRect(rect)
+            count = 0
+            for f in layer.getFeatures():
+                geom = f.geometry()
+                if geom and not geom.isEmpty() and geom.intersects(rect_geom):
+                    count += 1
+            msg = header + "%s: %d feicao(oes) na area" % (friendly_name, count)
 
         QMessageBox.information(self, "Contagem na Area", msg)
         self.area_select_action.setChecked(False)
@@ -4234,14 +5321,12 @@ class MainWindow(QMainWindow):
         point layers (nodes/shots/sail/grid/...) are loaded at that
         moment, so it always offers exactly what's actually available
         rather than a fixed nodes/shots/sail list. Also lists 'fold_map'
-        (if loaded) for consistency with the Select Area toolbar combo,
-        which already offers Nodes/Shots/Fold Map -- but Select/Delete/
-        Move/List are genuinely point-only throughout this whole Edit
-        pipeline (geom.asPoint() everywhere), so picking Fold Map here
-        just makes it the active layer; using it is guarded/blocked with
-        a message in editSelectMode/deleteEditSelection/
-        applyMoveSelection/listEditSelection below, same as a layer that
-        isn't loaded. """
+        (if loaded) -- but Select/Delete/Move/List are genuinely
+        point-only throughout this whole Edit pipeline (geom.asPoint()
+        everywhere), so picking Fold Map here just makes it the active
+        layer; using it is guarded/blocked with a message in
+        editSelectMode/deleteEditSelection/applyMoveSelection/
+        listEditSelection below, same as a layer that isn't loaded. """
         self.editActiveLayerMenu.clear()
         for act in list(self.editActiveLayerGroup.actions()):
             self.editActiveLayerGroup.removeAction(act)
@@ -4290,9 +5375,9 @@ class MainWindow(QMainWindow):
             self.editSelectAction.setChecked(False)
             return
         if layer.geometryType() != QgsWkbTypes.PointGeometry:
-            # Fold Map is offered in Active Layer for consistency with the
-            # Select Area toolbar combo (see _rebuildEditActiveLayerMenu),
-            # but every step from here on (Point/Rectangle/Circle select,
+            # Fold Map is offered in Active Layer too (see
+            # _rebuildEditActiveLayerMenu), but every step from here on
+            # (Point/Rectangle/Circle select,
             # Delete, Move, List) assumes point geometry -- guard it here
             # rather than let it silently misbehave on a polygon layer.
             QMessageBox.information(self, "Select",
@@ -5442,10 +6527,14 @@ class MainWindow(QMainWindow):
         self.nodesDy = dy
         self._syncNodesDesignDefaults()
 
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        gpkg_path = self._exportDesignLayerToGpkg(nodes_layer, 'nodes')
+        gpkg_note = ("\nGeoPackage: %s" % gpkg_path) if gpkg_path else ""
+
         n_lines_out = len(set(r[3] for r in rows))
         QMessageBox.information(self, title,
-            "Grid de nodes gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s"
-            % (len(rows), n_lines_out, path))
+            "Grid de nodes gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s"
+            % (len(rows), n_lines_out, path, gpkg_note))
 
     def designShotsGrid(self):
         """ Generate Shots (+ the derived Sail Lines) -- runs the actual
@@ -5586,6 +6675,9 @@ class MainWindow(QMainWindow):
         self.shotsNSources = n_sources
         self._syncShotsDesignDefaults()
 
+        shots_gpkg_path = self._exportDesignLayerToGpkg(new_layer, 'shots')
+        shots_gpkg_note = ("\nGeoPackage: %s" % shots_gpkg_path) if shots_gpkg_path else ""
+
         n_lines_out = len(set(r[3] for r in rows))
         extra_note = ""
         if n_sources > 1:
@@ -5609,15 +6701,17 @@ class MainWindow(QMainWindow):
                 self.sailDx = dx_sail
                 self.sailDy = dy_sail
                 n_sail_lines = len(set(r[3] for r in sail_rows))
+                sail_gpkg_path = self._exportDesignLayerToGpkg(sail_layer, 'sail')
+                sail_gpkg_note = ("\nGeoPackage: %s" % sail_gpkg_path) if sail_gpkg_path else ""
                 sail_note = ("\n\nSail Lines calculadas automaticamente a partir dos "
                             "shots reais (sem perguntas proprias, sem re-clipar/"
                             "reajustar ao poligono): espacamento entre sail lines = "
                             "%d fontes x %.2f m = %.2f m (cada uma centrada no seu "
                             "grupo real de %d linhas de fonte); espacamento entre "
                             "pontos na linha (pop) = %.2f m. %d pontos em %d "
-                            "linhas.\nSalvo em:\n%s"
+                            "linhas.\nSalvo em:\n%s%s"
                             % (n_sources, dy, dy_sail, n_sources, dx_sail,
-                               len(sail_rows), n_sail_lines, sail_path))
+                               len(sail_rows), n_sail_lines, sail_path, sail_gpkg_note))
         elif result.get('sail_error'):
             sail_note = "\n\nSail Lines nao calculadas: %s" % result['sail_error']
 
@@ -5626,10 +6720,10 @@ class MainWindow(QMainWindow):
         self.statusbar.clearMessage()
 
         QMessageBox.information(self, title,
-            "Grid de shots gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s%s"
+            "Grid de shots gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s%s%s"
             "\n\nShots/Sail carregados mas ainda NAO exibidos no mapa -- marque o "
             "checkbox correspondente em View quando quiser ve-los."
-            % (len(rows), n_lines_out, result['shots_path'], extra_note, sail_note))
+            % (len(rows), n_lines_out, result['shots_path'], shots_gpkg_note, extra_note, sail_note))
 
     def showShootingDiagram(self):
         """ Design > Diagrama de Disposicao de Tiro: a small, fast,
@@ -5652,8 +6746,8 @@ class MainWindow(QMainWindow):
 
         try:
             import matplotlib
-            matplotlib.use('QtAgg')
-            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+            matplotlib.use('Qt5Agg')
+            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
             from matplotlib.figure import Figure
         except ImportError:
             QMessageBox.warning(self, title,
@@ -5783,7 +6877,7 @@ class MainWindow(QMainWindow):
         # Navigation toolbar so the diagram window can be zoomed/panned,
         # not just viewed static.
         try:
-            from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+            from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
             toolbar = NavigationToolbar(canvas, dialog)
             layout.addWidget(toolbar)
         except Exception:
@@ -6468,10 +7562,28 @@ class MainWindow(QMainWindow):
 
     def computeFoldMap(self):
         """ Compute a fold map (CMP bin coverage) from the 'nodes' (receivers)
-        and 'shots' (sources) layers, and display it as a colored grid. """
+        and 'shots' (sources) layers, and display it as a colored grid.
+
+        Bin size default: aligned with NODESQC's _computeFold, which uses
+        half the (real or estimated) Shots spacing -- dx/2, dy/2 -- as its
+        automatic bin size, instead of an arbitrary fixed number. Here the
+        two are averaged into a single suggested value (this app uses one
+        square bin_size, not separate bin_x/bin_y), pre-filled into the
+        same dialog as before -- still just as editable, so nothing about
+        the workflow itself changes, only the number shown by default. """
+
+        default_bin_size = 100.0
+        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+        shots_stats = self._layerLineStats(shots_layer, self.shotsAzimuth, self.shotsDx, self.shotsDy)
+        if shots_stats:
+            candidates = [v / 2.0 for v in
+                (shots_stats.get('avg_dx'), shots_stats.get('avg_dy')) if v]
+            if candidates:
+                avg_candidate = sum(candidates) / len(candidates)
+                default_bin_size = min(max(avg_candidate, 1.0), 100000.0)
 
         bin_size, ok1 = QInputDialog.getDouble(self, "Fold Map",
-            "Tamanho do bin (m):", 100.0, 1.0, 100000.0, 1)
+            "Tamanho do bin (m):", default_bin_size, 1.0, 100000.0, 1)
         if not ok1:
             return
 
@@ -6500,8 +7612,14 @@ class MainWindow(QMainWindow):
                         "Extensao da area (nodes/shots) desconhecida -- nao foi possivel binar os resultados.")
                     return
                 xmin, xmax, ymin, ymax = self.cmp_extent
-            col = int((mx - xmin) / bin_size)
-            row = int((my - ymin) / bin_size)
+            # round(), not floor -- aligned with NODESQC's _computeFold:
+            # each midpoint is snapped to the NEAREST bin/grid node
+            # (col, row), not floored into the cell it falls inside. The
+            # bin polygon built below is centered on that node to match
+            # (xmin + col*bin_size +/- bin_size/2), not anchored at its
+            # lower-left corner as it would be with floor()/int().
+            col = int(round((mx - xmin) / bin_size))
+            row = int(round((my - ymin) / bin_size))
             key = (col, row)
             fold_grid[key] = fold_grid.get(key, 0) + 1
 
@@ -6521,11 +7639,15 @@ class MainWindow(QMainWindow):
             "Polygon?crs=%s&field=fold:integer" % self._crsParam(), "fold_map", "memory")
         prov = fold_layer.dataProvider()
         feats = []
+        half = bin_size / 2.0
         for (col, row), count in fold_grid.items():
-            x0 = xmin + col * bin_size
-            y0 = ymin + row * bin_size
-            x1 = x0 + bin_size
-            y1 = y0 + bin_size
+            # cell centered on the (col, row) grid node itself -- see the
+            # round()-based indexing above -- not anchored at its
+            # lower-left corner
+            cx = xmin + col * bin_size
+            cy = ymin + row * bin_size
+            x0, x1 = cx - half, cx + half
+            y0, y1 = cy - half, cy + half
             ring = [QgsPointXY(x0, y0), QgsPointXY(x1, y0),
                     QgsPointXY(x1, y1), QgsPointXY(x0, y1), QgsPointXY(x0, y0)]
             geom = QgsGeometry.fromPolygonXY([ring])
@@ -6548,12 +7670,486 @@ class MainWindow(QMainWindow):
         self.actShowFoldLegend.setChecked(True)
         self.toggleFoldLegend(True)
 
+        # Persist the calculated fold layer to output_dir/RASTER (the
+        # project's RASTER subfolder -- see _rasterDir) as a GeoPackage,
+        # timestamped so successive Fold Map runs don't overwrite each
+        # other -- see loadFoldRaster() (Layers > raster files > Load
+        # Fold Raster...) to bring one back onto the map later, and
+        # manageRasters() (Layers > raster files > Manage Rasters...) to
+        # clean up old ones so the folder doesn't fill up over time.
+        save_note = ""
+        try:
+            fold_save_path = os.path.join(self._rasterDir(),
+                "fold_map_%s.gpkg" % QDateTime.currentDateTime().toString("yyyyMMdd_HHmmss"))
+            write_result = QgsVectorFileWriter.writeAsVectorFormat(
+                fold_layer, fold_save_path, "UTF-8", fold_layer.crs(), "GPKG")
+            err_code = write_result[0] if isinstance(write_result, tuple) else write_result
+            if err_code == QgsVectorFileWriter.NoError:
+                save_note = "\n\nCamada salva em: %s" % fold_save_path
+            else:
+                save_note = "\n\n(nao foi possivel salvar a camada em disco)"
+        except Exception:
+            save_note = "\n\n(nao foi possivel salvar a camada em disco)"
+
         fold_values = list(fold_grid.values())
         cache_note = ("" if self.pairs_from_cache else
                      "\n\nCache CMP salvo em: %s" % self.cmp_file)
         QMessageBox.information(self, "Fold Map",
-            "Fold calculado (offset %s - %s m): %d bins, fold minimo = %d, fold maximo = %d%s"
-            % (min_offset, max_offset, len(fold_grid), min(fold_values), max(fold_values), cache_note))
+            "Fold calculado (offset %s - %s m): %d bins, fold minimo = %d, fold maximo = %d%s%s"
+            % (min_offset, max_offset, len(fold_grid), min(fold_values), max(fold_values),
+               cache_note, save_note))
+
+    def loadFoldRaster(self):
+        """ Layers > raster files > Load Fold Raster... -- loads a
+        previously calculated Fold Map (.gpkg, saved by computeFoldMap
+        into output_dir/RASTER -- see _rasterDir) back onto the map,
+        without recalculating it. Same effect as Computations > Fold Map
+        itself, minus the calculation: applies the fold color renderer,
+        replaces whatever 'fold_map' layer is currently loaded, checks
+        View > fold map layer, and auto-shows the color scale legend. """
+        path, _ = QFileDialog.getOpenFileName(self, 'Load Fold Raster', self._rasterDir(),
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+
+        layer = QgsVectorLayer(path, 'fold_map', 'ogr')
+        if not layer.isValid():
+            QMessageBox.warning(self, "Load Fold Raster",
+                "Nao foi possivel abrir o arquivo como uma camada de Fold Map:\n%s" % path)
+            return
+        if layer.fields().indexFromName('fold') < 0:
+            QMessageBox.warning(self, "Load Fold Raster",
+                "O arquivo foi aberto, mas nao tem o campo 'fold' esperado -- "
+                "nao parece ser um Fold Map calculado por este programa:\n%s" % path)
+            return
+
+        self.applyFoldRenderer(layer)
+        self.replaceLayerInLay('fold_map', layer)
+        self.actShowFoldLayer.setChecked(True)
+        self.showVisibleMapLayers()
+
+        self.actShowFoldLegend.setChecked(True)
+        self.toggleFoldLegend(True)
+
+        QMessageBox.information(self, "Load Fold Raster", "Fold Map carregado de:\n%s" % path)
+
+    def manageRasters(self):
+        """ Layers > raster files > Manage Rasters... -- lists the
+        fold_map_*.gpkg files saved to output_dir/RASTER by computeFoldMap
+        (see _rasterDir / the "Camada salva em" note there) and lets the
+        user delete the old ones, so the project folder doesn't keep
+        filling up every time a new Fold Map is calculated. Only touches
+        files on disk -- doesn't unload the fold map currently on the map
+        (use View > Layer Order... > Delete for that; use Load Fold
+        Raster... right above this in the menu to bring a saved one back
+        onto the map). """
+        raster_dir = self._rasterDir()
+        pattern_prefix, pattern_suffix = "fold_map_", ".gpkg"
+        try:
+            candidates = sorted(
+                f for f in os.listdir(raster_dir)
+                if f.startswith(pattern_prefix) and f.lower().endswith(pattern_suffix)
+            )
+        except OSError as e:
+            QMessageBox.warning(self, "Manage Rasters",
+                "Nao foi possivel ler a pasta RASTER do projeto:\n%s" % e)
+            return
+
+        if not candidates:
+            QMessageBox.information(self, "Manage Rasters",
+                "Nenhum arquivo de Fold Map salvo em:\n%s" % raster_dir)
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Manage Rasters")
+        vbox = QVBoxLayout(dlg)
+        vbox.addWidget(QLabel(
+            "Fold Map salvos em (output_dir/RASTER):\n%s\n\n"
+            "Selecione um ou mais arquivos e clique em Delete para apaga-los do disco."
+            % raster_dir))
+
+        listWidget = QListWidget(dlg)
+        listWidget.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        for fname in candidates:
+            full_path = os.path.join(raster_dir, fname)
+            try:
+                size_kb = os.path.getsize(full_path) / 1024.0
+                mtime = QDateTime.fromSecsSinceEpoch(int(os.path.getmtime(full_path))).toString(
+                    "yyyy-MM-dd HH:mm:ss")
+                label = "%s  (%.1f KB, %s)" % (fname, size_kb, mtime)
+            except OSError:
+                label = fname
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, full_path)
+            listWidget.addItem(item)
+        vbox.addWidget(listWidget)
+
+        btnRow = QHBoxLayout()
+        deleteBtn = QPushButton("Delete")
+        btnRow.addWidget(deleteBtn)
+        btnRow.addStretch()
+        vbox.addLayout(btnRow)
+
+        def _deleteSelected():
+            items = listWidget.selectedItems()
+            if not items:
+                return
+            names = [os.path.basename(it.data(Qt.UserRole)) for it in items]
+            reply = QMessageBox.question(dlg, "Manage Rasters",
+                "Apagar %d arquivo(s) do disco?\n\n%s" % (len(items), "\n".join(names)),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            errors = []
+            for it in items:
+                full_path = it.data(Qt.UserRole)
+                try:
+                    os.remove(full_path)
+                    # GeoPackage often has a companion -wal/-shm/-gpkg-journal
+                    # file left over from an open connection -- clean those
+                    # up too if present, best-effort.
+                    for suffix in ('-wal', '-shm', '-journal'):
+                        extra = full_path + suffix
+                        if os.path.exists(extra):
+                            os.remove(extra)
+                except OSError as e:
+                    errors.append("%s: %s" % (os.path.basename(full_path), e))
+                else:
+                    row = listWidget.row(it)
+                    listWidget.takeItem(row)
+            if errors:
+                QMessageBox.warning(dlg, "Manage Rasters",
+                    "Alguns arquivos nao puderam ser apagados:\n" + "\n".join(errors))
+        deleteBtn.clicked.connect(_deleteSelected)
+
+        closeBtn = QDialogButtonBox(QDialogButtonBox.Close, dlg)
+        closeBtn.rejected.connect(dlg.close)
+        closeBtn.button(QDialogButtonBox.Close).clicked.connect(dlg.close)
+        vbox.addWidget(closeBtn)
+
+        dlg.exec_()
+
+    def _snapsDir(self):
+        """ <output_dir>/SNAPS -- the project folder's subfolder
+        snapshots (camera.png/rolo.png) are saved to/read from, same
+        convention as RASTER for the calculated Fold Map (see
+        _rasterDir): "the project folder" means output_dir throughout
+        this app. Recomputed fresh from output_dir on every call (so
+        changing File > Output Directory immediately relocates future
+        snapshots too), created on demand, and any failure to create it
+        is raised (OSError) rather than swallowed -- see takeSnapshot/
+        manageSnapshots, which catch it and report it instead of
+        failing silently. self.snapsDir just tracks the last resolved
+        value so it's written out to the project JSON by
+        _buildParamsDict -- it is deliberately never read back in as an
+        override (see _applyParams), or output_dir changes would stop
+        having any effect once a stale path was recorded once. """
+        snaps_dir = os.path.join(self.output_dir, "SNAPS")
+        os.makedirs(snaps_dir, exist_ok=True)
+        self.snapsDir = snaps_dir
+        return snaps_dir
+
+    def _rasterDir(self):
+        """ <output_dir>/RASTER -- the project subfolder the calculated
+        Fold Map is saved to/read from (see computeFoldMap/loadFoldRaster/
+        manageRasters), created on demand if it doesn't exist yet. """
+        raster_dir = os.path.join(self.output_dir, "RASTER")
+        try:
+            os.makedirs(raster_dir, exist_ok=True)
+        except OSError:
+            pass
+        return raster_dir
+
+    def _gpkgDir(self):
+        """ <output_dir>/GPKG -- the project subfolder every Design-
+        generated vector layer (Nodes Grid, Shots Grid, and the Sail
+        Lines derived from it) is ALSO saved to, as a GeoPackage,
+        alongside the plain "x y s l" .txt file each already gets
+        (nodesOutputFilename/shotsOutputFilename/sail.txt) -- same
+        output_dir convention as RASTER (Fold Map) and SNAPS
+        (snapshots), see _rasterDir/_snapsDir. Created on demand. """
+        gpkg_dir = os.path.join(self.output_dir, "GPKG")
+        try:
+            os.makedirs(gpkg_dir, exist_ok=True)
+        except OSError:
+            pass
+        return gpkg_dir
+
+    def _exportDesignLayerToGpkg(self, layer, layer_name):
+        """ Save `layer` (a just-generated/reloaded Design layer --
+        nodes/shots/sail) as <output_dir>/GPKG/<layer_name>.gpkg,
+        OVERWRITING any previous GeoPackage of the same name: this
+        always mirrors the CURRENT design, not a history of every run
+        (unlike the timestamped Fold Map rasters in RASTER -- there's
+        no equivalent need here, since regenerating nodes/shots/sail
+        already replaces the layer/.txt file the same way).
+
+        Called right after designNodesGrid/_onShotsSailGenFinished
+        successfully write+load the .txt version -- this GPKG export
+        is a convenience copy on top of that, never a replacement for
+        it, and its own failure is reported (returns None) but never
+        raised -- the generation itself already succeeded. """
+        if layer is None or not layer.isValid():
+            return None
+        try:
+            gpkg_path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
+            write_result = QgsVectorFileWriter.writeAsVectorFormat(
+                layer, gpkg_path, "UTF-8", layer.crs(), "GPKG")
+            err_code = write_result[0] if isinstance(write_result, tuple) else write_result
+            if err_code == QgsVectorFileWriter.NoError:
+                return gpkg_path
+        except Exception:
+            pass
+        return None
+
+    def loadDesignLayerFromGpkg(self, layer_name, friendly_name):
+        """ Design > Load Design Layer (GPKG) > Nodes/Shots/Sail Lines...
+        -- reload a Design-generated layer from its auto-saved
+        GeoPackage copy in output_dir/GPKG (see
+        _exportDesignLayerToGpkg/_gpkgDir), e.g. after reopening the
+        project without the .txt/in-memory layer still around. The
+        file dialog defaults straight into that GPKG folder (unlike
+        Layers > GeoPackage's own Nodes/Shots/Sail Lines loaders, which
+        open in input_dir and accept any .gpkg from anywhere) --
+        otherwise this does the same replaceLayerInLay + View-checkbox
+        + geometry-resolution steps as those, so Survey Report/CMP/etc.
+        pick up dx/dy/azimuth the same as any other load path. """
+        default_path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
+        start_path = default_path if os.path.exists(default_path) else self._gpkgDir()
+        path, _ = QFileDialog.getOpenFileName(self, 'Load %s (GPKG)' % friendly_name, start_path,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+
+        layer = QgsVectorLayer(path, layer_name, 'ogr')
+        if not layer.isValid():
+            QMessageBox.warning(self, friendly_name, "Nao foi possivel abrir o arquivo:\n%s" % path)
+            return
+
+        self.replaceLayerInLay(layer_name, layer)
+        view_checkbox = {
+            'nodes': self.actShowNodesLayer,
+            'shots': self.actShowShotsLayer,
+            'sail': self.actShowSailLayer,
+        }.get(layer_name)
+        if view_checkbox is not None:
+            view_checkbox.setChecked(True)
+        self.showVisibleMapLayers()
+
+        if layer_name == 'nodes':
+            self._resolveNodesGeometry(friendly_name)
+        elif layer_name == 'shots':
+            self._resolveShotsGeometry(friendly_name)
+        elif layer_name == 'sail':
+            self.sailAzimuth, self.sailDx, self.sailDy = self._askLineGeometry("sail lines", friendly_name)
+
+        QMessageBox.information(self, friendly_name, "%s carregado de:\n%s" % (friendly_name, path))
+
+    def takeSnapshot(self):
+        """ View > Take Snapshot / toolbar camera.png -- saves the
+        current map canvas as a PNG into the project's SNAPS subfolder
+        (see _snapsDir -- output_dir/SNAPS, same as RASTER for the Fold
+        Map), created on demand, timestamped so successive
+        snapshots never overwrite each other. An optional label can be
+        typed in and is appended to the filename, purely to make
+        browsing easier later in Manage Snapshots (rolo.png) -- it's
+        not stored anywhere else; dismissing that prompt with Cancel
+        (or Esc) still takes the snapshot, just without a label -- it
+        does NOT abort (an earlier version of this made Cancel skip the
+        snapshot entirely, which is why nothing seemed to get saved). """
+        label, _ok_label = QInputDialog.getText(self, "Take Snapshot",
+            "Rotulo opcional para este snapshot (deixe em branco/Cancel se nao quiser um):")
+
+        try:
+            snaps_dir = self._snapsDir()
+        except OSError as e:
+            QMessageBox.warning(self, "Take Snapshot",
+                "Nao foi possivel criar/acessar a pasta SNAPS:\n%s" % e)
+            return
+
+        timestamp = QDateTime.currentDateTime().toString("yyyyMMdd_HHmmss")
+        safe_label = "".join(c if (c.isalnum() or c in ('-', '_')) else '_'
+                              for c in label.strip())[:60].strip('_')
+        fname = "snap_%s%s.png" % (timestamp, ("_" + safe_label) if safe_label else "")
+        path = os.path.join(snaps_dir, fname)
+
+        try:
+            self.map_canvas.saveAsImage(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Take Snapshot",
+                "Nao foi possivel salvar o snapshot:\n%s" % e)
+            return
+
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Take Snapshot",
+                "Nao foi possivel salvar o snapshot em:\n%s" % path)
+            return
+
+        self.statusbar.showMessage("Snapshot salvo em %s" % path, 5000)
+        QMessageBox.information(self, "Take Snapshot", "Snapshot salvo em:\n%s" % path)
+
+    def manageSnapshots(self):
+        """ View > Manage Snapshots... / toolbar rolo.png -- browses the
+        PNGs saved to the project's SNAPS subfolder (see _snapsDir/
+        takeSnapshot/camera.png), with a thumbnail per entry so it
+        reads like a camera roll. Delete removes the selected file(s)
+        from disk. Selecting exactly two snapshots (Ctrl/Shift-click)
+        shows a big preview that flips between the two every time the
+        space bar is pressed -- a quick blink comparison to spot what
+        changed between two acquisition-geometry snapshots. """
+        try:
+            snaps_dir = self._snapsDir()
+        except OSError as e:
+            QMessageBox.warning(self, "Manage Snapshots",
+                "Nao foi possivel criar/acessar a pasta SNAPS:\n%s" % e)
+            return
+        try:
+            files = sorted(
+                f for f in os.listdir(snaps_dir)
+                if f.lower().endswith('.png')
+            )
+        except OSError as e:
+            QMessageBox.warning(self, "Manage Snapshots",
+                "Nao foi possivel ler a pasta de snapshots:\n%s" % e)
+            return
+
+        if not files:
+            QMessageBox.information(self, "Manage Snapshots",
+                "Nenhum snapshot salvo em:\n%s\n\n"
+                "Use o botao da camera (Take Snapshot) para tirar um." % snaps_dir)
+            return
+
+        # Small QDialog subclass (instead of monkey-patching
+        # keyPressEvent on a plain QDialog instance) so the space-bar
+        # blink-compare below is a real, reliably-dispatched Qt event
+        # override.
+        class _SnapshotDialog(QDialog):
+            def __init__(self_d, parent):
+                super().__init__(parent)
+                self_d.onSpace = None
+
+            def keyPressEvent(self_d, event):
+                if event.key() == Qt.Key_Space and self_d.onSpace is not None:
+                    self_d.onSpace()
+                    event.accept()
+                else:
+                    super().keyPressEvent(event)
+
+        dlg = _SnapshotDialog(self)
+        dlg.setWindowTitle("Manage Snapshots")
+        dlg.resize(900, 600)
+        outer = QVBoxLayout(dlg)
+        hbox = QHBoxLayout()
+        outer.addLayout(hbox)
+
+        leftBox = QVBoxLayout()
+        leftLabel = QLabel("Snapshots em (SNAPS):\n%s" % snaps_dir)
+        leftLabel.setWordWrap(True)
+        leftBox.addWidget(leftLabel)
+
+        listWidget = QListWidget(dlg)
+        listWidget.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        listWidget.setIconSize(QSize(110, 80))
+        for fname in files:
+            full_path = os.path.join(snaps_dir, fname)
+            thumb = QPixmap(full_path).scaled(110, 80, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            item = QListWidgetItem(QIcon(thumb), fname)
+            item.setData(Qt.UserRole, full_path)
+            listWidget.addItem(item)
+        leftBox.addWidget(listWidget)
+
+        hintLabel = QLabel("Selecione ate 2 snapshots (Ctrl/Shift-click). Com 2 selecionados, "
+            "clique na pre-visualizacao a direita e aperte a barra de espaco para alternar "
+            "entre elas.")
+        hintLabel.setWordWrap(True)
+        leftBox.addWidget(hintLabel)
+
+        btnRow = QHBoxLayout()
+        deleteBtn = QPushButton("Delete")
+        btnRow.addWidget(deleteBtn)
+        btnRow.addStretch()
+        leftBox.addLayout(btnRow)
+
+        hbox.addLayout(leftBox, 1)
+
+        previewLabel = QLabel("Selecione um ou dois snapshots para pre-visualizar.")
+        previewLabel.setAlignment(Qt.AlignCenter)
+        previewLabel.setMinimumSize(420, 420)
+        previewLabel.setFrameShape(QFrame.Box)
+        previewLabel.setFocusPolicy(Qt.StrongFocus)
+        hbox.addWidget(previewLabel, 2)
+
+        compare_state = {'paths': [], 'index': 0}
+
+        def _updatePreview():
+            paths = compare_state['paths']
+            if not paths:
+                previewLabel.setPixmap(QPixmap())
+                previewLabel.setText("Selecione um ou dois snapshots para pre-visualizar.")
+                return
+            idx = compare_state['index'] % len(paths)
+            pix = QPixmap(paths[idx])
+            if pix.isNull():
+                previewLabel.setText("Nao foi possivel abrir a imagem.")
+                return
+            previewLabel.setText("")
+            scaled = pix.scaled(previewLabel.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            previewLabel.setPixmap(scaled)
+            if len(paths) == 2:
+                previewLabel.setToolTip("%s  (barra de espaco para alternar, %d/2)"
+                    % (os.path.basename(paths[idx]), idx + 1))
+            else:
+                previewLabel.setToolTip(os.path.basename(paths[idx]))
+
+        def _toggleCompare():
+            if len(compare_state['paths']) == 2:
+                compare_state['index'] = 1 - compare_state['index']
+                _updatePreview()
+        dlg.onSpace = _toggleCompare
+
+        def _onSelectionChanged():
+            items = listWidget.selectedItems()
+            compare_state['paths'] = [it.data(Qt.UserRole) for it in items[:2]]
+            compare_state['index'] = 0
+            _updatePreview()
+            if items:
+                previewLabel.setFocus()
+        listWidget.itemSelectionChanged.connect(_onSelectionChanged)
+
+        def _deleteSelected():
+            items = listWidget.selectedItems()
+            if not items:
+                return
+            names = [it.text() for it in items]
+            reply = QMessageBox.question(dlg, "Manage Snapshots",
+                "Apagar %d snapshot(s) do disco?\n\n%s" % (len(items), "\n".join(names)),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            errors = []
+            for it in items:
+                full_path = it.data(Qt.UserRole)
+                try:
+                    os.remove(full_path)
+                except OSError as e:
+                    errors.append("%s: %s" % (it.text(), e))
+                else:
+                    row = listWidget.row(it)
+                    listWidget.takeItem(row)
+            compare_state['paths'] = []
+            compare_state['index'] = 0
+            _updatePreview()
+            if errors:
+                QMessageBox.warning(dlg, "Manage Snapshots",
+                    "Alguns arquivos nao puderam ser apagados:\n" + "\n".join(errors))
+        deleteBtn.clicked.connect(_deleteSelected)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, dlg)
+        buttons.rejected.connect(dlg.close)
+        buttons.button(QDialogButtonBox.Close).clicked.connect(dlg.close)
+        outer.addWidget(buttons)
+
+        dlg.exec_()
 
     def computeAzimuthMap(self):
         """ Compute an azimuth map (mean source-receiver azimuth per CMP bin)
@@ -6713,8 +8309,8 @@ class MainWindow(QMainWindow):
 
         try:
             import matplotlib
-            matplotlib.use('QtAgg')
-            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+            matplotlib.use('Qt5Agg')
+            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
             from matplotlib.figure import Figure
             import numpy as np
         except ImportError:
@@ -6826,13 +8422,8 @@ class MainWindow(QMainWindow):
         self._saveParams()
         if checked:
             self.updateFoldLegend()
-            self.foldLegendDock.show()
         else:
-            self.foldLegendDock.hide()
-        # note: repositioning the GISIS logo overlay after this show/hide
-        # is handled by foldLegendDock.visibilityChanged (see initUI),
-        # which also covers the dock's own close button ("x"), not just
-        # this toggle action
+            self.foldLegendWidget.hide()
 
     def toggleFoldGrid(self, checked):
         """ Show/hide the black outline around each fold bin cell -- with
@@ -6853,22 +8444,41 @@ class MainWindow(QMainWindow):
             if w:
                 w.deleteLater()
 
-        if not self.foldRanges:
-            self.foldLegendLayout.addWidget(QLabel("Fold map ainda nao foi calculado."))
+        # Nothing to show yet -- no "Fold map ainda nao foi calculado"
+        # placeholder either: just stay hidden until there's an actual
+        # fold map, same as every other layer-not-there case fixed
+        # earlier (no message on canvas, no popup).
+        if not self.foldLegendVisible or not self.foldRanges:
+            self.foldLegendWidget.hide()
             return
 
         for lower, upper, color, label in self.foldRanges:
             row_widget = QWidget()
+            row_widget.setStyleSheet("background: transparent;")
             row_layout = QHBoxLayout()
             row_layout.setContentsMargins(2, 2, 2, 2)
             swatch = QLabel()
             swatch.setFixedSize(20, 14)
             swatch.setStyleSheet("background-color: %s; border: 1px solid black;" % color.name())
             row_layout.addWidget(swatch)
-            row_layout.addWidget(QLabel(label))
+            label_widget = QLabel(label)
+            row_layout.addWidget(label_widget)
             row_widget.setLayout(row_layout)
             self.foldLegendLayout.addWidget(row_widget)
-        self.foldLegendLayout.addStretch()
+
+        self.foldLegendWidget.adjustSize()
+        self.foldLegendWidget.show()
+        self.foldLegendWidget.raise_()
+        self._positionFoldLegend()
+
+    def _positionFoldLegend(self):
+        """ Keep the fold-map legend overlay pinned to the top-right
+        corner of the map canvas, with a small margin. """
+        if not getattr(self, 'foldLegendWidget', None):
+            return
+        margin = 10
+        x = max(self.map_canvas.width() - self.foldLegendWidget.width() - margin, 0)
+        self.foldLegendWidget.move(x, margin)
 
     def applyAzimuthRenderer(self, layer):
         """ Apply a graduated color-wheel renderer on the 'azimuth' field
@@ -6935,7 +8545,9 @@ class MainWindow(QMainWindow):
                 w.deleteLater()
 
         if not self.azimuthRanges:
-            self.azimuthLegendLayout.addWidget(QLabel("Azimuth map ainda nao foi calculado."))
+            # nothing computed yet -- same as the fold legend, stay
+            # hidden instead of showing a placeholder message
+            self.azimuthLegendDock.hide()
             return
 
         for lower, upper, color, label in self.azimuthRanges:

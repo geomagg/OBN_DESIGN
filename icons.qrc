@@ -15,6 +15,11 @@
         <file>shot.png</file>
         <file>zoomin.png</file>
         <file>zoomout.png</file>
+        <file>camera.png</file>
+        <file>rolo.png</file>
+        <file>obs1.png</file>
+
+
     </qresource>
 </RCC>
 
