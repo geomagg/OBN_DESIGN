@@ -2103,40 +2103,12 @@ class VesselSimulationDialog(QDialog):
             % (laid, n_obn, recovered, n_obn, shot, n_source))
 
     def _statusText(self, t):
-        engine = self.engine
-        obn_leg = self._legAt(engine.obn_legs, t)
-        source_leg = self._legAt(engine.source_legs, t)
-
-        obn_desc = {
-            'reposition': "OBN: deslocando",
-            'deploy': "OBN: lancando linha %s",
-            'idle_wait_recovery': "OBN: aguardando offset liberar (linha %s)",
-            'recover': "OBN: recolhendo linha %s",
-        }
-        source_desc = {
-            'idle_wait_shoot_start': "Fonte: aguardando inicio",
-            'idle_wait_offset': "Fonte: aguardando offset liberar (circulo do OBN)",
-            'reposition': "Fonte: deslocando",
-            'shoot': "Fonte: atirando linha %s",
-        }
-
-        obn_txt = "OBN: --"
-        if obn_leg is not None:
-            template = obn_desc.get(obn_leg['kind'], "OBN: %s")
-            obn_txt = (template % obn_leg['line']) if '%s' in template else template
-        elif t >= engine.total_t:
-            obn_txt = "OBN: concluido"
-
-        source_txt = "Fonte: --"
-        if source_leg is not None:
-            template = source_desc.get(source_leg['kind'], "Fonte: %s")
-            source_txt = (template % source_leg['line']) if '%s' in template else template
-        elif t >= engine.source_end_t:
-            source_txt = "Fonte: concluido"
-
+        # Per user request, this line shows only the elapsed simulated
+        # time -- the OBN:/Fonte: leg descriptions used to be prepended
+        # here but were removed (they're still visible via the
+        # sourceSpeedDisplay/obnSpeedDisplay/vesselDistanceDisplay row).
         elapsed_h = t / 3600.0
-        return ("%s &nbsp;&nbsp;|&nbsp;&nbsp; %s &nbsp;&nbsp;|&nbsp;&nbsp; "
-            "Tempo simulado: %.1f h (%.1f dias)" % (obn_txt, source_txt, elapsed_h, elapsed_h / 24.0))
+        return "Tempo simulado: %.1f h (%.1f dias)" % (elapsed_h, elapsed_h / 24.0)
 
     @staticmethod
     def _legAt(legs, t):
@@ -2614,6 +2586,22 @@ class MainWindow(QMainWindow):
         self.foldLegendWidget.setLayout(self.foldLegendLayout)
         self.foldLegendWidget.hide()
         self.foldLegendWidget.raise_()
+
+        # Survey info legend -- overlay widget inside the map canvas
+        # itself (bottom-right corner), showing a quick summary of the
+        # loaded/generated Nodes and Sail Lines (see
+        # _updateSurveyInfoLegend, called from showVisibleMapLayers
+        # right alongside the active-layers legend above -- so it
+        # refreshes whenever nodes/shots/sail are loaded, generated, or
+        # hidden). Hidden until there's a nodes or sail layer to
+        # summarize.
+        self.surveyInfoLabel = QLabel(self.map_canvas)
+        self.surveyInfoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.surveyInfoLabel.setStyleSheet(
+            "QLabel { background-color: rgba(0, 0, 0, 140); color: white; "
+            "padding: 4px 8px; border-radius: 4px; }")
+        self.surveyInfoLabel.hide()
+        self.surveyInfoLabel.raise_()
 
         # Azimuth map legend dock (hidden by default)
         self.azimuthLegendDock = QDockWidget("Azimuth Map - Legenda", self)
@@ -3401,11 +3389,15 @@ class MainWindow(QMainWindow):
 
         computationsMenu.addSeparator()
 
-        vesselSimAct = QAction(QIcon(":/icons/polygon.png"), 'Vessel Operations Simulation...', self)
-        vesselSimAct.setStatusTip('Animated simulation: OBN vessel laying/recovering nodes and '
+        # kept as self.vesselSimAct (not a local var) so the same QAction
+        # can also be dropped on the toolbar below, right next to the
+        # other Calculate .../Computations shortcuts -- one-click access
+        # to "calcular a vessel simulation" per the user's request.
+        self.vesselSimAct = QAction(QIcon(":/icons/polygon.png"), 'Vessel Operations Simulation...', self)
+        self.vesselSimAct.setStatusTip('Animated simulation: OBN vessel laying/recovering nodes and '
             'source vessel shooting, with the max-offset recovery rule (see Simulation Parameters below)')
-        computationsMenu.addAction(vesselSimAct)
-        vesselSimAct.triggered.connect(self.showVesselSimulation)
+        computationsMenu.addAction(self.vesselSimAct)
+        self.vesselSimAct.triggered.connect(self.showVesselSimulation)
 
         # Vessel Operations Simulation parameters -- OBN deployment
         # vessel speed, how many OBN lines must be laid before the
@@ -3802,6 +3794,12 @@ class MainWindow(QMainWindow):
         # the toolbar too)
         self.toolbar.addAction(self.actShowFoldLegend)
 
+        # Same QAction as Computations > Vessel Operations Simulation...
+        # (created above) -- one-click shortcut to open/calculate the
+        # vessel simulation, per user request ("colocar um shortcut na
+        # barra para calcular a vessel simulation").
+        self.toolbar.addAction(self.vesselSimAct)
+
         # Same QAction as Computations > Survey Report (PDF) (Ctrl+R,
         # created earlier) -- just also on the toolbar for one-click
         # access, keeping menu/toolbar/shortcut all in sync.
@@ -4155,6 +4153,7 @@ class MainWindow(QMainWindow):
      self.project.instance().addMapLayers(lay1)
      self.map_canvas.setLayers(lay1)
      self._updateLayersLegend(lay1)
+     self._updateSurveyInfoLegend()
 
 
      self.map_canvas.zoomToFullExtent()
@@ -6298,6 +6297,78 @@ class MainWindow(QMainWindow):
             top = self.projectNameLabel.y() + self.projectNameLabel.height() + 6
         self.layersLegendLabel.move(margin, top)
 
+    def _updateSurveyInfoLegend(self):
+        """ Refresh the survey-info overlay (bottom-right corner of the
+        map canvas): a quick summary of the currently loaded Nodes/Sail
+        Lines -- numero de OBN (node points), numero de linhas OBN,
+        numero de linhas sail lines, espacamento das sail lines e
+        numero de fontes. Called from showVisibleMapLayers, right
+        alongside _updateLayersLegend, so it refreshes whenever nodes/
+        shots/sail are loaded, (re)generated, or hidden. Hidden
+        whenever there's no nodes/sail layer to summarize. """
+        if not getattr(self, 'surveyInfoLabel', None):
+            return
+
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        sail_layer = next((x for x in lay if x.name() == 'sail'), None)
+
+        if nodes_layer is None and sail_layer is None:
+            self.surveyInfoLabel.hide()
+            return
+
+        def _lineCount(layer):
+            """ Cheap line count: number of distinct 'l' field values
+            (this app's own generated/loaded nodes/shots/sail files
+            always carry a reliable 'l' -- no need for the heavier
+            geometric clustering _layerLineStats does for the Survey
+            Report). Returns None if the field isn't found. """
+            if layer is None:
+                return None
+            l_idx = self._findFieldIndex(layer, 'l')
+            if l_idx < 0:
+                return None
+            vals = set()
+            for feat in layer.getFeatures():
+                vals.add(feat.attribute(l_idx))
+            return len(vals)
+
+        n_obn = nodes_layer.featureCount() if nodes_layer is not None else None
+        n_obn_lines = _lineCount(nodes_layer)
+        n_sail_lines = _lineCount(sail_layer)
+
+        sail_spacing = self.sailDy
+        if sail_spacing is None:
+            sail_spacing = self.shotsDesignNSources * self.shotsDesignDy
+
+        n_sources = self.shotsNSources if self.shotsNSources is not None else self.shotsDesignNSources
+
+        def _fmt(v, suffix=""):
+            return "--" if v is None else ("%d%s" % (v, suffix) if isinstance(v, int) else ("%.1f%s" % (v, suffix)))
+
+        rows = [
+            "<b>Survey</b>",
+            "N&ordm; OBN: %s" % _fmt(n_obn),
+            "N&ordm; linhas OBN: %s" % _fmt(n_obn_lines),
+            "N&ordm; linhas Sail: %s" % _fmt(n_sail_lines),
+            "Espacamento Sail: %s" % _fmt(sail_spacing, " m"),
+            "N&ordm; fontes: %s" % _fmt(n_sources),
+        ]
+        self.surveyInfoLabel.setText("<br>".join(rows))
+        self.surveyInfoLabel.adjustSize()
+        self.surveyInfoLabel.show()
+        self.surveyInfoLabel.raise_()
+        self._positionSurveyInfoLegend()
+
+    def _positionSurveyInfoLegend(self):
+        """ Keep the survey-info legend overlay pinned to the bottom-
+        right corner of the map canvas, with a small margin. """
+        if not getattr(self, 'surveyInfoLabel', None):
+            return
+        margin = 10
+        x = max(self.map_canvas.width() - self.surveyInfoLabel.width() - margin, 0)
+        y = max(self.map_canvas.height() - self.surveyInfoLabel.height() - margin, 0)
+        self.surveyInfoLabel.move(x, y)
+
     def _updateCrsLabel(self):
         """ Refresh the Project CRS readout in the status bar (next to the
         X/Y coordinates) -- called on startup and whenever self.projectCRS
@@ -6313,6 +6384,7 @@ class MainWindow(QMainWindow):
         self._positionProjectNameLabel()
         self._positionLayersLegend()
         self._positionFoldLegend()
+        self._positionSurveyInfoLegend()
 
     def _askLineGeometry(self, friendly_name, title, ask_n_sources=False):
         """ Ask, right after a nodes/shots/sail layer is loaded manually
