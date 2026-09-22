@@ -6,10 +6,10 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy,
                              QTableWidget, QTableWidgetItem, QProgressBar, QComboBox,
                              QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
-                             QFormLayout, QDoubleSpinBox, QSpinBox, QCheckBox, QLineEdit)
+                             QFormLayout, QDoubleSpinBox, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
 from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap,
                           QPainter, QPen, QBrush, QPolygonF)
-from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF
+from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand,
@@ -2504,6 +2504,7 @@ class MainWindow(QMainWindow):
 
         # Canvas
         frame = QFrame(self)
+        self.mapFrame = frame
         self.setCentralWidget(frame)
         self.grid_layout = QGridLayout(frame)
         self.map_canvas = QgsMapCanvas()
@@ -2543,18 +2544,84 @@ class MainWindow(QMainWindow):
         self.projectNameLabel.raise_()
 #
 #
-        # Active layers legend overlay -- top-left corner of the map
-        # canvas, stacked just below the project-name label above, one
-        # line per layer currently drawn on the map (updated from
-        # showVisibleMapLayers -- see _updateLayersLegend). Hidden
-        # (no text) until something is actually on the map.
-        self.layersLegendLabel = QLabel(self.map_canvas)
-        self.layersLegendLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        # Active layers control overlay -- top-left corner of the map
+        # canvas, stacked just below the project-name label above. Unlike
+        # the old passive QLabel legend, this widget is interactive: each
+        # loaded layer has a checkbox (visible/active) and the rows can be
+        # dragged up/down to change the drawing order directly on the map.
+        # The first row is the TOP layer, matching View > Layer Order...
+        self.layersLegendLabel = QFrame(getattr(self, 'mapFrame', self))
+        self.layersLegendLabel.setObjectName("layersLegendLabel")
+        self.layersLegendLabel.setAutoFillBackground(True)
         self.layersLegendLabel.setStyleSheet(
-            "QLabel { background-color: rgba(0, 0, 0, 140); color: white; "
-            "padding: 4px 8px; border-radius: 4px; }")
+            "QFrame#layersLegendLabel { "
+            "background-color: #f2f2f2; border: 1px solid #c8c8c8; "
+            "border-radius: 10px; } "
+            "QLabel { color: #333333; background-color: transparent; } "
+            "QListWidget#layersLegendList { "
+            "background-color: #f2f2f2; color: #333333; border: none; "
+            "padding: 4px; outline: none; } "
+            "QListWidget#layersLegendList::viewport { "
+            "background-color: #f2f2f2; border: none; } "
+            "QListWidget::item { "
+            "color: #333333; background-color: transparent; "
+            "padding: 7px 8px; margin: 1px 0px; border-radius: 6px; } "
+            "QListWidget::item:hover { background-color: #e5e5e5; } "
+            "QListWidget::item:selected { "
+            "color: #222222; background-color: #d9d9d9; } "
+            "QCheckBox { color: #333333; background-color: transparent; } "
+            "QPushButton { border: none; border-radius: 5px; padding: 3px 7px; "
+            "background-color: #e3e3e3; color: #444444; } "
+            "QPushButton:hover { background-color: #d2d2d2; } ")
+        legendLayout = QVBoxLayout(self.layersLegendLabel)
+        legendLayout.setContentsMargins(10, 9, 10, 10)
+        legendLayout.setSpacing(5)
+        legendTitle = QLabel("ACTIVE LAYERS")
+        legendTitle.setStyleSheet(
+            "QLabel { color: #333333; font-size: 12px; font-weight: 700; "
+            "padding: 2px 4px 5px 4px; } ")
+        legendTitle.setCursor(Qt.OpenHandCursor)
+        legendTitle.setToolTip("Arraste este título para reposicionar a caixa no mapa")
+        self.layersLegendTitle = legendTitle
+        self._layersLegendDragging = False
+        self._layersLegendDragOffset = QPoint(0, 0)
+        legendTitle.installEventFilter(self)
+        legendLayout.addWidget(legendTitle)
+        legendSeparator = QFrame()
+        legendSeparator.setObjectName("layersLegendSeparator")
+        legendSeparator.setFrameShape(QFrame.HLine)
+        legendSeparator.setFrameShadow(QFrame.Plain)
+        legendSeparator.setFixedHeight(1)
+        legendSeparator.setStyleSheet(
+            "QFrame#layersLegendSeparator { color: #c8c8c8; "
+            "background-color: #c8c8c8; border: none; } ")
+        self.layersLegendSeparator = legendSeparator
+        legendLayout.addWidget(legendSeparator)
+        self.layersLegendList = QListWidget()
+        self.layersLegendList.setObjectName("layersLegendList")
+        self.layersLegendList.setParent(self.layersLegendLabel)
+        self.layersLegendList.setDragDropMode(QAbstractItemView.InternalMove)
+        self.layersLegendList.setDefaultDropAction(Qt.MoveAction)
+        self.layersLegendList.setDragEnabled(True)
+        self.layersLegendList.setAcceptDrops(True)
+        self.layersLegendList.setDropIndicatorShown(True)
+        self.layersLegendList.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.layersLegendList.setAlternatingRowColors(False)
+        self.layersLegendList.setMinimumWidth(250)
+        self.layersLegendList.setMinimumHeight(105)
+        self.layersLegendList.setMaximumHeight(360)
+        legendLayout.addWidget(self.layersLegendList)
+        self.layersLegendList.itemChanged.connect(self._onCanvasLegendVisibilityChanged)
+        self.layersLegendList.model().rowsMoved.connect(self._onCanvasLegendOrderChanged)
+        self._updatingLayersLegend = False
+        self._layersLegendUserPositioned = False
         self.layersLegendLabel.hide()
-        self.layersLegendLabel.raise_()
+        self._positionLayersLegend()
+        # showVisibleMapLayers() can run during application startup before
+        # initUI() creates this overlay. Refresh it once now so layers that
+        # were already loaded at startup immediately appear in the canvas
+        # control instead of leaving the old legend blank.
+        self._updateLayersLegend(self.map_canvas.layers())
 #
 #
         # GISIS logo overlay -- bottom-left corner of the map canvas,
@@ -4180,105 +4247,223 @@ class MainWindow(QMainWindow):
             act.setChecked(False)
 
     def showLayerOrderDialog(self):
-        """View > Layer Order... (Ctrl+Shift+L) -- lets the user drag
-        layers to change the drawing/stacking order on the map
-        (independent of which layers are checked visible), tick/untick a
-        layer to show/hide it on the map (same effect as its own View
-        menu checkbox), and Delete (unload) a layer from memory
-        altogether. Only layers actually loaded are shown (and are the
-        only ones checkable/deletable) -- a layer not currently loaded
-        is left out of the list entirely, but self.layerOrder still
-        keeps its last known place so reordering the loaded ones never
-        loses that saved position for when it's loaded again. """
+        """View > Layer Order... (Ctrl+Shift+L).
+
+        Reorders only the layers currently loaded, keeps the saved position
+        of unloaded layers, and lets the user preview visibility/order before
+        pressing Apply.  Delete is staged too: the layer is actually removed
+        only when Apply is confirmed, so Cancel is safe.
+        """
         loaded_keys = set(x.name() for x in lay)
         full_order = [k for k in self.layerOrder if k in LAYER_ORDER_LABELS]
-        # Make sure every known layer key is present exactly once (covers
-        # a freshly-created project, or a params file from before this
-        # feature existed).
         for k in LAYER_ORDER_KEYS:
             if k not in full_order:
                 full_order.append(k)
-        # Only the layers actually loaded are shown in the dialog.
+
         order = [k for k in full_order if k in loaded_keys]
+        original_order = list(order)
+        original_visibility = {}
+        for key in loaded_keys:
+            act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+            original_visibility[key] = bool(act is not None and act.isChecked())
 
         dlg = QDialog(self)
         dlg.setWindowTitle("Layer Order")
+        dlg.setMinimumSize(520, 560)
         vbox = QVBoxLayout(dlg)
-        vbox.addWidget(QLabel(
-            "Arraste para reordenar. O item no TOPO da lista fica desenhado\n"
-            "por cima dos demais no mapa. Marque/desmarque para mostrar/\n"
-            "esconder no mapa. Selecione uma camada e clique em Delete para\n"
-            "descarrega-la (o arquivo original no disco nao e apagado)."))
+
+        title = QLabel("<b>Layer Order</b>")
+        vbox.addWidget(title)
+        helpLabel = QLabel(
+            "<b>TOP</b> = camada desenhada por cima no mapa.<br>"
+            "Arraste uma camada ou use os botoes para alterar a ordem. "
+            "Marque/desmarque para mostrar ou esconder. As alteracoes ficam "
+            "em preview ate clicar em <b>Apply</b>.")
+        helpLabel.setWordWrap(True)
+        vbox.addWidget(helpLabel)
 
         listWidget = QListWidget(dlg)
         listWidget.setDragDropMode(QAbstractItemView.InternalMove)
+        listWidget.setDefaultDropAction(Qt.MoveAction)
         listWidget.setSelectionMode(QAbstractItemView.SingleSelection)
+        listWidget.setAlternatingRowColors(True)
+        listWidget.setMinimumHeight(300)
 
         def _addRow(key):
             label = LAYER_ORDER_LABELS.get(key, key)
             act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, key)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setToolTip("%s\nKey: %s" % (label, key))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
             item.setCheckState(Qt.Checked if (act is not None and act.isChecked()) else Qt.Unchecked)
             listWidget.addItem(item)
 
         for key in order:
             _addRow(key)
+
         vbox.addWidget(listWidget)
 
-        btnRow = QHBoxLayout()
-        deleteBtn = QPushButton("Delete (descarregar)")
-        deleteBtn.setToolTip("Remove a camada selecionada da memoria -- o arquivo original\n"
-            "no disco nao e apagado, so precisa ser recarregado em Layers\n"
-            "(ou recalculado, no caso de Fold Map/Azimuth Map) se for usar de novo.")
-        btnRow.addWidget(deleteBtn)
-        btnRow.addStretch()
-        vbox.addLayout(btnRow)
+        # Explicit movement controls are easier to use than drag-and-drop,
+        # especially with long layer names or a touchpad.
+        moveRow = QHBoxLayout()
+        topBtn = QPushButton("⇈  Top")
+        upBtn = QPushButton("↑  Up")
+        downBtn = QPushButton("↓  Down")
+        bottomBtn = QPushButton("⇊  Bottom")
+        for btn in (topBtn, upBtn, downBtn, bottomBtn):
+            moveRow.addWidget(btn)
+        vbox.addLayout(moveRow)
 
-        def _deleteSelected():
+        actionRow = QHBoxLayout()
+        resetBtn = QPushButton("Reset Order")
+        deleteBtn = QPushButton("Remove Layer")
+        deleteBtn.setToolTip(
+            "Stage the selected layer for unloading. The layer is removed "
+            "only when Apply is pressed; Cancel restores it.")
+        actionRow.addWidget(resetBtn)
+        actionRow.addStretch()
+        actionRow.addWidget(deleteBtn)
+        vbox.addLayout(actionRow)
+
+        statusLabel = QLabel()
+        statusLabel.setStyleSheet("QLabel { padding: 5px; }")
+        vbox.addWidget(statusLabel)
+
+        staged_removed = set()
+
+        def _selectedRow():
+            item = listWidget.currentItem()
+            return listWidget.row(item) if item is not None else -1
+
+        def _refreshStatus():
+            row = _selectedRow()
+            if row >= 0:
+                statusLabel.setText(
+                    "TOP  |  %d/%d  |  %s" %
+                    (row + 1, listWidget.count(), listWidget.item(row).text()))
+            else:
+                statusLabel.setText("Selecione uma camada para mover ou remover.")
+
+        def _moveSelected(target_row):
+            row = _selectedRow()
+            if row < 0 or listWidget.count() < 2:
+                return
+            target_row = max(0, min(target_row, listWidget.count() - 1))
+            if target_row == row:
+                return
+            item = listWidget.takeItem(row)
+            listWidget.insertItem(target_row, item)
+            listWidget.setCurrentItem(item)
+            _refreshStatus()
+
+        def _moveTop():
+            _moveSelected(0)
+
+        def _moveUp():
+            row = _selectedRow()
+            if row > 0:
+                _moveSelected(row - 1)
+
+        def _moveDown():
+            row = _selectedRow()
+            if row >= 0 and row < listWidget.count() - 1:
+                _moveSelected(row + 1)
+
+        def _moveBottom():
+            _moveSelected(listWidget.count() - 1)
+
+        topBtn.clicked.connect(_moveTop)
+        upBtn.clicked.connect(_moveUp)
+        downBtn.clicked.connect(_moveDown)
+        bottomBtn.clicked.connect(_moveBottom)
+
+        def _resetOrder():
+            current = {
+                listWidget.item(i).data(Qt.UserRole): listWidget.item(i).checkState()
+                for i in range(listWidget.count())}
+            listWidget.clear()
+            for key in LAYER_ORDER_KEYS:
+                if key in loaded_keys and key not in staged_removed:
+                    _addRow(key)
+                    listWidget.item(listWidget.count() - 1).setCheckState(
+                        current.get(key, Qt.Unchecked))
+            _refreshStatus()
+
+        resetBtn.clicked.connect(_resetOrder)
+
+        def _removeSelected():
             item = listWidget.currentItem()
             if item is None:
                 return
             key = item.data(Qt.UserRole)
-            if key not in loaded_keys:
-                return
             label = LAYER_ORDER_LABELS.get(key, key)
-            reply = QMessageBox.question(dlg, "Delete Layer",
-                "Descarregar a camada '%s' da memoria?\n"
-                "(O arquivo original no disco nao sera apagado.)" % label,
+            reply = QMessageBox.question(
+                dlg, "Remove Layer",
+                "Descarregar '%s' quando clicar em Apply?\n\n"
+                "O arquivo original no disco nao sera apagado." % label,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply != QMessageBox.Yes:
                 return
-            self._unloadLayer(key)
-            loaded_keys.discard(key)
-            # Unloaded layers aren't shown in this dialog any more -- just
-            # drop the row instead of relabeling it "nao carregada".
+            staged_removed.add(key)
             row = listWidget.row(item)
             listWidget.takeItem(row)
-        deleteBtn.clicked.connect(_deleteSelected)
+            _refreshStatus()
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
+        deleteBtn.clicked.connect(_removeSelected)
+        listWidget.currentRowChanged.connect(lambda _row: _refreshStatus())
+        _refreshStatus()
+
+        buttons = QDialogButtonBox(dlg)
+        applyButton = buttons.addButton("Apply", QDialogButtonBox.AcceptRole)
+        cancelButton = buttons.addButton("Cancel", QDialogButtonBox.RejectRole)
         vbox.addWidget(buttons)
 
-        if dlg.exec_() == QDialog.Accepted:
-            shown_order = [listWidget.item(i).data(Qt.UserRole) for i in range(listWidget.count())]
-            # Layers not shown (not loaded) keep their previous relative
-            # position, appended after the ones just reordered, so their
-            # saved slot in self.layerOrder is never lost.
-            leftover = [k for k in full_order if k not in loaded_keys]
+        def _applyPreview():
+            # Build the visible order from the dialog.
+            shown_order = [
+                listWidget.item(i).data(Qt.UserRole)
+                for i in range(listWidget.count())]
+
+            # Remove staged layers first, only now that Apply was requested.
+            for key in list(staged_removed):
+                self._unloadLayer(key)
+
+            remaining_loaded = set(x.name() for x in lay)
+            shown_order = [k for k in shown_order if k in remaining_loaded]
+            leftover = [k for k in full_order
+                        if k not in shown_order and k not in staged_removed]
             self.layerOrder = shown_order + leftover
+
+            # Visibility follows the dialog checkboxes.
             for i in range(listWidget.count()):
                 item = listWidget.item(i)
                 key = item.data(Qt.UserRole)
-                if key in loaded_keys and (item.flags() & Qt.ItemIsUserCheckable):
-                    act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
-                    if act is not None:
-                        act.setChecked(item.checkState() == Qt.Checked)
+                act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+                if act is not None:
+                    act.setChecked(item.checkState() == Qt.Checked)
+
             self._saveParams()
             self.showVisibleMapLayers()
+            dlg.accept()
+
+        def _cancel():
+            # Nothing has been changed permanently while editing.  Restore
+            # any visibility preview if the implementation is later extended
+            # to update it live, and close without saving.
+            for key, visible in original_visibility.items():
+                act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+                if act is not None:
+                    act.setChecked(visible)
+            dlg.reject()
+
+        applyButton.clicked.connect(_applyPreview)
+        cancelButton.clicked.connect(_cancel)
+
+        # Make Apply the default button for Enter/Return. QDialog itself
+        # has no setDefaultButton() method; the QPushButton does.
+        applyButton.setDefault(True)
+        dlg.exec_()
 
     def ogrNodesInput(self):
         path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
@@ -6251,51 +6436,285 @@ class MainWindow(QMainWindow):
     }
 
     def _updateLayersLegend(self, active_layers=None):
-        """ Refresh the "active layers" legend overlay (top-left corner of
-        the map canvas, just below the project-name label) -- one line per
-        layer currently drawn on the map, in the same top-to-bottom order
-        as the map itself (see View > Layer Order...), with a color swatch
-        for the layer types that have a single flat color. Called from
-        showVisibleMapLayers every time the set of visible layers changes
-        -- active_layers is that same call's final lay1 list; falls back
-        to whatever the canvas currently has if not given. """
-        if not getattr(self, 'layersLegendLabel', None):
-            return
-        if active_layers is None:
-            active_layers = self.map_canvas.layers()
-
-        rows = []
-        for layer in active_layers:
-            key = layer.name()
-            label = LAYER_ORDER_LABELS.get(key, key)
-            color = getattr(self, self._LEGEND_COLOR_ATTR.get(key, ''), None)
-            if isinstance(color, QColor):
-                swatch = ('<span style="color: rgb(%d,%d,%d);">&#9632;</span> '
-                    % (color.red(), color.green(), color.blue()))
-            else:
-                swatch = '<span style="color: #cccccc;">&#9632;</span> '
-            rows.append(swatch + label)
-
-        if not rows:
-            self.layersLegendLabel.hide()
+        """Refresh the interactive layer list using the ACTUAL QGIS canvas layers."""
+        lw = getattr(self, 'layersLegendList', None)
+        panel = getattr(self, 'layersLegendLabel', None)
+        if lw is None or panel is None:
             return
 
-        self.layersLegendLabel.setText("<br>".join(rows))
-        self.layersLegendLabel.adjustSize()
-        self.layersLegendLabel.show()
-        self.layersLegendLabel.raise_()
+        try:
+            canvas_layers = list(active_layers) if active_layers is not None else list(self.map_canvas.layers())
+        except Exception:
+            canvas_layers = []
+
+        # Also consider layers registered in `lay`, but never let that registry
+        # prevent the real canvas layers from being displayed.
+        try:
+            registry_layers = list(lay)
+        except Exception:
+            registry_layers = []
+
+        by_name = {}
+        for layer in registry_layers + canvas_layers:
+            try:
+                name = layer.name()
+            except Exception:
+                continue
+            if name:
+                by_name[name] = layer
+
+        active_names = []
+        for layer in canvas_layers:
+            try:
+                name = layer.name()
+            except Exception:
+                continue
+            if name and name not in active_names:
+                active_names.append(name)
+
+        # Build the displayed order from the persisted order, then append every
+        # real layer that wasn't represented there. This deliberately does NOT
+        # require names to be present in LAYER_ORDER_KEYS.
+        preferred = list(self.layerOrder) if getattr(self, 'layerOrder', None) else list(LAYER_ORDER_KEYS)
+        order = [k for k in preferred if k in by_name]
+        for name in by_name:
+            if name not in order:
+                order.append(name)
+
+        for _btn in getattr(self, '_layerLegendDeleteButtons', []):
+            try:
+                _btn.deleteLater()
+            except Exception:
+                pass
+        self._layerLegendDeleteButtons = []
+
+        self._updatingLayersLegend = True
+        try:
+            lw.blockSignals(True)
+            lw.clear()
+
+            for key in order:
+                label = LAYER_ORDER_LABELS.get(key, key)
+                item = QListWidgetItem(str(label))
+                item.setData(Qt.UserRole, key)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable |
+                              Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
+                item.setCheckState(Qt.Checked if key in active_names else Qt.Unchecked)
+
+                # Force readable text regardless of the application's palette.
+                item.setForeground(QBrush(Qt.white))
+                item.setToolTip('Marque para mostrar/ocultar. Arraste para alterar a ordem.')
+                lw.addItem(item)
+
+                # Put the delete control as a small overlay on the list viewport.
+                # Using setItemWidget() here would replace the whole QListWidget
+                # row and hide its native checkbox/text.
+                if not hasattr(self, '_layerLegendDeleteButtons'):
+                    self._layerLegendDeleteButtons = []
+                delete_btn = QPushButton('✕', lw.viewport())
+                delete_btn.setObjectName('layerDeleteButton')
+                delete_btn.setFixedSize(24, 24)
+                delete_btn.setCursor(Qt.PointingHandCursor)
+                delete_btn.setToolTip('Excluir esta camada')
+                delete_btn.setStyleSheet(
+                    "QPushButton#layerDeleteButton { color: #777777; "
+                    "background: #e7e7e7; border: 1px solid #cccccc; "
+                    "border-radius: 12px; font-size: 13px; font-weight: bold; padding: 0px; } "
+                    "QPushButton#layerDeleteButton:hover { background: #f3caca; "
+                    "color: #a00000; border: 1px solid #c88888; } ")
+                delete_btn.clicked.connect(lambda _checked=False, k=key: self._deleteLayerFromCanvasLegend(k))
+                delete_btn.show()
+                self._layerLegendDeleteButtons.append(delete_btn)
+
+            if not getattr(self, '_layerLegendScrollConnected', False):
+                try:
+                    lw.verticalScrollBar().valueChanged.connect(self._positionLayerLegendDeleteButtons)
+                except Exception:
+                    pass
+                self._layerLegendScrollConnected = True
+
+            if lw.count() == 0:
+                empty = QListWidgetItem('Nenhuma camada carregada')
+                empty.setForeground(QBrush(Qt.white))
+                empty.setFlags(Qt.NoItemFlags)
+                lw.addItem(empty)
+        finally:
+            lw.blockSignals(False)
+            self._updatingLayersLegend = False
+
+        lw.setVisible(True)
+        lw.setEnabled(True)
+        lw.setMinimumHeight(max(110, min(360, 30 * max(1, lw.count()) + 8)))
+        lw.setMaximumHeight(360)
+        panel.adjustSize()
+        panel.show()
+        panel.raise_()
+        lw.raise_()
         self._positionLayersLegend()
+        self._positionLayerLegendDeleteButtons()
+
+    def _positionLayerLegendDeleteButtons(self):
+        """Keep the X button aligned with the right side of each visible row."""
+        lw = getattr(self, 'layersLegendList', None)
+        buttons = getattr(self, '_layerLegendDeleteButtons', [])
+        if lw is None:
+            return
+        for i, btn in enumerate(buttons):
+            if i >= lw.count():
+                btn.hide()
+                continue
+            rect = lw.visualItemRect(lw.item(i))
+            if not rect.isValid() or rect.height() <= 0:
+                btn.hide()
+                continue
+            btn.move(max(0, lw.viewport().width() - btn.width() - 6),
+                     rect.y() + max(0, (rect.height() - btn.height()) // 2))
+            btn.show()
+            btn.raise_()
+
+    def _deleteLayerFromCanvasLegend(self, key):
+        """Delete one loaded layer directly from the ACTIVE LAYERS box."""
+        if not key:
+            return
+        layer = next((x for x in list(lay) if x.name() == key), None)
+        if layer is None:
+            return
+
+        label = LAYER_ORDER_LABELS.get(key, key)
+        reply = QMessageBox.question(
+            self,
+            "Excluir camada",
+            "Deseja excluir a camada '%s' do mapa?\n\n"
+            "O arquivo original no disco nao sera apagado." % label,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+
+        # Use the same cleanup path as View > Layer Order > Delete.
+        self._unloadLayer(key)
+        self.showVisibleMapLayers()
+        self._saveParams()
+
+    def _onCanvasLegendVisibilityChanged(self, item):
+        """Apply a visibility checkbox changed directly in the map legend."""
+        if getattr(self, '_updatingLayersLegend', False) or item is None:
+            return
+        key = item.data(Qt.UserRole)
+        if not key:
+            return
+        act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
+        if act is None:
+            return
+
+        checked = item.checkState() == Qt.Checked
+        # Updating the QAction may itself trigger showLayer/showVisibleMapLayers.
+        if act.isChecked() != checked:
+            act.setChecked(checked)
+        self.showVisibleMapLayers()
+
+    def _onCanvasLegendOrderChanged(self, *args):
+        """Save a drag/drop reorder made directly in the map canvas legend."""
+        if getattr(self, '_updatingLayersLegend', False):
+            return
+        if not getattr(self, 'layersLegendList', None):
+            return
+
+        shown_order = [
+            self.layersLegendList.item(i).data(Qt.UserRole)
+            for i in range(self.layersLegendList.count())]
+        shown_order = [k for k in shown_order if k]
+
+        # Preserve unloaded layer positions, exactly as View > Layer Order...
+        # does, while replacing the loaded portion with the new canvas order.
+        old_order = list(self.layerOrder) if self.layerOrder else list(LAYER_ORDER_KEYS)
+        leftover = [k for k in old_order if k not in shown_order]
+        self.layerOrder = shown_order + [k for k in leftover if k not in shown_order]
+
+        self._saveParams()
+        # Reapply the canvas order and refresh the legend without creating a
+        # second reorder event (the refresh is protected by the guard above).
+        self.showVisibleMapLayers()
+
+    def eventFilter(self, obj, event):
+        """Allow the ACTIVE LAYERS title bar to drag the whole overlay."""
+        title = getattr(self, 'layersLegendTitle', None)
+        widget = getattr(self, 'layersLegendLabel', None)
+        frame = getattr(self, 'mapFrame', None)
+        canvas = getattr(self, 'map_canvas', None)
+
+        if obj is title and widget is not None and frame is not None and canvas is not None:
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._layersLegendDragging = True
+                self._layersLegendDragOffset = event.pos()
+                title.setCursor(Qt.ClosedHandCursor)
+                return True
+
+            if event.type() == QEvent.MouseMove and self._layersLegendDragging:
+                global_pos = title.mapToGlobal(event.pos())
+                parent_pos = frame.mapFromGlobal(global_pos - self._layersLegendDragOffset)
+
+                # Keep the entire box inside the map canvas.
+                canvas_pos = canvas.mapTo(frame, QPoint(0, 0))
+                min_x = canvas_pos.x()
+                min_y = canvas_pos.y()
+                max_x = canvas_pos.x() + canvas.width() - widget.width()
+                max_y = canvas_pos.y() + canvas.height() - widget.height()
+                x = max(min_x, min(parent_pos.x(), max_x))
+                y = max(min_y, min(parent_pos.y(), max_y))
+
+                widget.move(x, y)
+                self._layersLegendUserPositioned = True
+                widget.raise_()
+                return True
+
+            if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self._layersLegendDragging = False
+                title.setCursor(Qt.OpenHandCursor)
+                return True
+
+        return QMainWindow.eventFilter(self, obj, event)
 
     def _positionLayersLegend(self):
-        """ Keep the active-layers legend overlay pinned just below the
-        project-name label, top-left corner of the map canvas. """
-        if not getattr(self, 'layersLegendLabel', None):
+        """Position the interactive layer control, preserving manual dragging."""
+        widget = getattr(self, 'layersLegendLabel', None)
+        canvas = getattr(self, 'map_canvas', None)
+        frame = getattr(self, 'mapFrame', None)
+        if widget is None or canvas is None:
             return
-        margin = 10
-        top = margin
-        if getattr(self, 'projectNameLabel', None) and self.projectNameLabel.isVisible():
-            top = self.projectNameLabel.y() + self.projectNameLabel.height() + 6
-        self.layersLegendLabel.move(margin, top)
+        if frame is None:
+            frame = canvas.parentWidget() or self
+
+        widget.adjustSize()
+
+        # Once the user has dragged the box, do not snap it back to the
+        # top-left corner on every legend refresh or window resize.
+        if not getattr(self, '_layersLegendUserPositioned', False):
+            margin = 10
+            try:
+                pos = canvas.mapTo(frame, QPoint(margin, margin))
+                left, top = pos.x(), pos.y()
+            except Exception:
+                left, top = margin, margin
+            # Keep it below the project-name badge when that badge is visible.
+            if getattr(self, 'projectNameLabel', None) and self.projectNameLabel.isVisible():
+                p = self.projectNameLabel.mapTo(frame, QPoint(0, self.projectNameLabel.height() + 6))
+                top = max(top, p.y())
+            widget.move(left, top)
+        else:
+            # Resize can make a previously valid position fall outside the
+            # canvas, so clamp the existing position without changing it otherwise.
+            canvas_pos = canvas.mapTo(frame, QPoint(0, 0))
+            min_x = canvas_pos.x()
+            min_y = canvas_pos.y()
+            max_x = max(min_x, canvas_pos.x() + canvas.width() - widget.width())
+            max_y = max(min_y, canvas_pos.y() + canvas.height() - widget.height())
+            x = max(min_x, min(widget.x(), max_x))
+            y = max(min_y, min(widget.y(), max_y))
+            widget.move(x, y)
+
+        widget.raise_()
+        widget.show()
 
     def _updateSurveyInfoLegend(self):
         """ Refresh the survey-info overlay (bottom-right corner of the
