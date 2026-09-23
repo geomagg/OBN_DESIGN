@@ -1,4 +1,4 @@
-import sys,os,shutil,struct,statistics
+import sys,os,shutil,struct,statistics,sqlite3
 from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayout,
                              qApp, QApplication, QLabel, QPushButton,QLCDNumber, QSlider,
                              QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
@@ -20,7 +20,7 @@ from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRast
                        QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,QgsFeatureRequest,
                        QgsFillSymbol,QgsRendererRange,QgsGraduatedSymbolRenderer,
                        QgsSimpleFillSymbolLayer,QgsLineSymbol,
-                       QgsCoordinateReferenceSystem, QgsField,
+                       QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsField,
                        QgsVectorFileWriter,
                        QgsWkbTypes)
 from map_tool import ConnectTool
@@ -111,7 +111,7 @@ ASCII_DEFAULT_FILENAMES = {
 # attribute name of its View-menu checkable QAction (self.actShowXLayer),
 # used by both the "remove from map view" checkbox and Delete button in
 # that same dialog.
-LAYER_ORDER_KEYS = ['nodes', 'shots', 'sail', 'grid', 'pol2', 'polshot', 'halo',
+LAYER_ORDER_KEYS = ['nodes', 'shots', 'sail', 'grid', 'bloco', 'pol2', 'polshot', 'halo',
                      'ringfence', 'obs_surf', 'obs_subsurf',
                      'bathymetry', 'fold_map', 'azimuth_map']
 LAYER_ORDER_LABELS = {
@@ -119,6 +119,7 @@ LAYER_ORDER_LABELS = {
     'shots': 'Shots',
     'sail': 'Sail',
     'grid': 'Grid',
+    'bloco': 'Bloco',
     'pol2': 'Node Polygon',
     'polshot': 'Shot Polygon',
     'halo': 'Halo',
@@ -134,6 +135,7 @@ LAYER_ORDER_VIEW_ACTIONS = {
     'shots': 'actShowShotsLayer',
     'sail': 'actShowSailLayer',
     'grid': 'actShowGridLayer',
+    'bloco': 'actShowBlocoLayer',
     'pol2': 'actShowPolNodeLayer',
     'polshot': 'actShowPolShotLayer',
     'halo': 'actShowHaloLayer',
@@ -2178,6 +2180,30 @@ class MainWindow(QMainWindow):
         receiver_rows = []
         source_rows = []
         header = []
+
+        # Resolve the destination CRS before parsing records.  G-record
+        # coordinates are transformed from WGS84 into the project's CRS
+        # while the file is being read; resolving `crs` afterwards causes
+        # an UnboundLocalError for G records.
+        # Default only if the UKOOA header does not identify a CRS.
+        # When it does, the layer receives the UKOOA CRS; the project CRS
+        # itself is never changed.
+        crs = self._crsParam()
+        layer_crs = crs
+        layer_crs_label = self.projectCRS
+
+        def _detect_ukooa_crs(headers):
+            import re
+            text = ' '.join(headers).upper()
+            m = re.search(r'\bUTM\s*(?:ZONE\s*)?(\d{1,2})\s*([NS])\b', text)
+            if not m:
+                return None, None
+            zone = int(m.group(1)); hemi = m.group(2)
+            if 'WGS 84' in text or 'WGS84' in text or 'WGS-84' in text:
+                epsg = (32600 if hemi == 'N' else 32700) + zone
+                return 'EPSG:%d' % epsg, 'WGS 84 / UTM zone %d%s' % (zone, hemi)
+            return None, None
+
         try:
             with open(path, 'r', encoding='latin-1', errors='replace') as f:
                 for raw in f:
@@ -2188,12 +2214,74 @@ class MainWindow(QMainWindow):
                         header.append(line)
                         continue
                     rec = line[:1].upper()
-                    if rec not in ('R', 'S'):
+                    if rec not in ('R', 'G', 'S'):
                         continue
-                    if record_type is not None and rec != record_type:
+                    if record_type == 'NODE':
+                        if rec not in ('R', 'G'):
+                            continue
+                    elif record_type is not None and rec != record_type:
                         continue
                     parts = line.split()
-                    if rec == 'R' and len(parts) >= 10:
+                    if rec == 'G':
+                        # UKOOA receiver format used by the FRADE file.
+                        # The G record is fixed-width and contains:
+                        # G + receiver id + group + line + latitude + longitude
+                        # + a projected-coordinate field + depth + receiver code.
+                        # The projected Y field is compressed in this file, so
+                        # use the authoritative lat/lon together with the
+                        # header CRS (UTM 24S) to build map coordinates.
+                        try:
+                            def _dmsh_to_decimal(value):
+                                value = value.strip()
+                                if not value or value[-1].upper() not in ('N', 'S', 'E', 'W'):
+                                    raise ValueError
+                                hemi = value[-1].upper()
+                                body = value[:-1]
+                                deg_digits = 2 if hemi in ('N', 'S') else 3
+                                deg = float(body[:deg_digits])
+                                minutes = float(body[deg_digits:deg_digits + 2])
+                                seconds = float(body[deg_digits + 2:])
+                                out = deg + minutes / 60.0 + seconds / 3600.0
+                                if hemi in ('S', 'W'):
+                                    out = -out
+                                return out
+
+                            receiver_id = line[1:9].strip()
+                            group_no = line[17:18].strip()
+                            line_no = line[21:25].strip()
+                            lat_text = line[25:35].strip()
+                            lon_text = line[35:46].strip()
+                            depth_text = line[65:71].strip()
+                            code_text = line[71:79].strip()
+                            lat = _dmsh_to_decimal(lat_text)
+                            lon = _dmsh_to_decimal(lon_text)
+                            src_crs = QgsCoordinateReferenceSystem('EPSG:4326')
+                            dst_crs = QgsCoordinateReferenceSystem(layer_crs)
+                            transform = QgsCoordinateTransform(src_crs, dst_crs, self.project)
+                            pt = transform.transform(QgsPointXY(lon, lat))
+                            x = float(pt.x())
+                            y = float(pt.y())
+                            depth = float(depth_text) if depth_text else 0.0
+                            receiver_rows.append({
+                                'record': 'G',
+                                'line': float(line_no) if line_no else 0.0,
+                                'sequence': float(group_no) if group_no else 0.0,
+                                'point_id': receiver_id,
+                                'static': 0.0,
+                                'code': code_text,
+                                'elev': depth,
+                                'x': x,
+                                'y': y,
+                                'residual': 0.0,
+                                'lat': lat,
+                                'lon': lon,
+                                'receiver_id': receiver_id,
+                                'group': group_no,
+                                'raw': line,
+                            })
+                        except (ValueError, IndexError, TypeError):
+                            continue
+                    elif rec == 'R' and len(parts) >= 10:
                         # SPS2.1 R record as present in the supplied file:
                         # R, receiver line, receiver sequence, point id,
                         # static, code, elevation, X, Y, residual.
@@ -2215,54 +2303,101 @@ class MainWindow(QMainWindow):
                         except (ValueError, IndexError):
                             continue
                     elif rec == 'S':
-                        # Keep the complete source record.  SPS source
-                        # layouts vary in optional fields, so locate the
-                        # coordinate pair conservatively from the numeric
-                        # tail instead of inventing a field layout.
-                        nums = []
-                        for i, tok in enumerate(parts[1:], 1):
-                            try:
-                                nums.append((i, float(tok)))
-                            except ValueError:
-                                pass
-                        if len(nums) >= 3:
-                            # In common SPS S records X/Y/Z occur as the
-                            # last coordinate triplet before optional QC
-                            # values.  Preserve all tokens regardless.
-                            x_i, x_v = nums[-3]
-                            y_i, y_v = nums[-2]
-                            z_i, z_v = nums[-1]
-                            try:
-                                line_no = float(parts[1])
-                            except (ValueError, IndexError):
-                                line_no = 0.0
-                            try:
-                                seq_no = float(parts[2])
-                            except (ValueError, IndexError):
-                                seq_no = 0.0
+                        # UKOOA P1/90 S record used by the supplied Frade
+                        # file.  It is fixed-width, so split() must NOT be
+                        # used to locate the fields: the latitude, longitude
+                        # and projected coordinates run together.
+                        #
+                        # Layout observed in the file (80 columns):
+                        #   01      = record type S
+                        #   02-05   = line
+                        #   06-10   = source / point identifier (P1007)
+                        #   11-17   = source number
+                        #   18-20   = source group
+                        #   21-26   = shotpoint
+                        #   27-35   = latitude DDMMSS.ssH
+                        #   36-46   = longitude DDDMMSS.ssH
+                        #   48-55   = easting (metres)
+                        #   57-64   = northing (metres)
+                        #   66-70   = source depth/elevation
+                        #   72-79   = time / identifier
+                        try:
+                            line_no = float(line[1:5].strip())
+                            source_id = line[5:10].strip()
+                            source_number = line[10:17].strip()
+                            source_group = line[17:20].strip()
+                            shotpoint = float(line[20:26].strip())
+                            lat_text = line[26:35].strip()
+                            lon_text = line[35:46].strip()
+                            x_ukooa = float(line[47:56].strip())
+                            # The supplied P1/90 S records place the first
+                            # digit of Northing one column earlier than the
+                            # previous parser assumed.  Keep the full Y value
+                            # instead of dropping its leading digit.
+                            y_ukooa = float(line[55:64].strip())
+                            depth = float(line[64:71].strip())
+                            time_id = line[71:79].strip()
+
+                            def _dmsh_to_decimal(value):
+                                value = value.strip()
+                                if not value or value[-1].upper() not in ('N', 'S', 'E', 'W'):
+                                    raise ValueError
+                                hemi = value[-1].upper()
+                                body = value[:-1]
+                                deg_digits = 2 if hemi in ('N', 'S') else 3
+                                deg = float(body[:deg_digits])
+                                minutes = float(body[deg_digits:deg_digits + 2])
+                                seconds = float(body[deg_digits + 2:])
+                                out = deg + minutes / 60.0 + seconds / 3600.0
+                                if hemi in ('S', 'W'):
+                                    out = -out
+                                return out
+
+                            lat = _dmsh_to_decimal(lat_text)
+                            lon = _dmsh_to_decimal(lon_text)
+
+                            # X/Y are already expressed in the UKOOA CRS;
+                            # use them directly and assign that CRS to the layer.
+                            x_map = x_ukooa
+                            y_map = y_ukooa
+
                             source_rows.append({
                                 'record': 'S',
                                 'line': line_no,
-                                'sequence': seq_no,
-                                'point_id': parts[3] if len(parts) > 3 else '',
-                                'x': x_v,
-                                'y': y_v,
-                                'z': z_v,
+                                'sequence': shotpoint,
+                                'point_id': source_id,
+                                'source_id': source_id,
+                                'source_number': source_number,
+                                'group': source_group,
+                                'shotpoint': shotpoint,
+                                'lat': lat,
+                                'lon': lon,
+                                'x_ukooa': x_ukooa,
+                                'y_ukooa': y_ukooa,
+                                'x': x_map,
+                                'y': y_map,
+                                'z': depth,
+                                'time_id': time_id,
                                 'raw': line,
                             })
+                        except (ValueError, IndexError, TypeError):
+                            continue
         except OSError as exc:
             QMessageBox.critical(self, 'UKOOA', 'Could not read file:\n{}'.format(exc))
             return
 
+        detected_crs, detected_label = _detect_ukooa_crs(header)
+        if detected_crs:
+            layer_crs = detected_crs
+            layer_crs_label = detected_label
+
         if not receiver_rows and not source_rows:
             QMessageBox.warning(self, 'UKOOA',
-                'No valid R (Receiver/Node) or S (Source/Shot) records were found.')
+                'No valid R/G (Receiver/Node) or S (Source/Shot) records were found.')
             return
 
-        crs = self._crsParam()
-
         def make_receiver_layer():
-            layer = QgsVectorLayer('Point?crs={}&field=line:double&field=sequence:double&field=point_id:string&field=static:double&field=code:string&field=elev:double&field=x_ukooa:double&field=y_ukooa:double&field=residual:double&field=record:string&field=raw:string'.format(crs), 'nodes', 'memory')
+            layer = QgsVectorLayer('Point?crs={}&field=line:double&field=sequence:double&field=point_id:string&field=static:double&field=code:string&field=elev:double&field=x_ukooa:double&field=y_ukooa:double&field=residual:double&field=record:string&field=receiver_id:string&field=group:string&field=lat:double&field=lon:double&field=raw:string'.format(layer_crs), 'nodes', 'memory')
             if not layer.isValid():
                 return None
             provider = layer.dataProvider()
@@ -2270,12 +2405,12 @@ class MainWindow(QMainWindow):
             for r in receiver_rows:
                 feat = QgsFeature(layer.fields())
                 feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(r['x'], r['y'])))
-                feat.setAttributes([r['line'], r['sequence'], r['point_id'], r['static'], r['code'], r['elev'], r['x'], r['y'], r['residual'], r['record'], r['raw']])
+                feat.setAttributes([r['line'], r['sequence'], r['point_id'], r.get('static', 0.0), r.get('code', ''), r.get('elev', 0.0), r['x'], r['y'], r.get('residual', 0.0), r['record'], r.get('receiver_id', ''), r.get('group', ''), r.get('lat', 0.0), r.get('lon', 0.0), r['raw']])
                 feats.append(feat)
             provider.addFeatures(feats)
             layer.updateExtents()
             layer.setCustomProperty('obn_ukooa_source', path)
-            layer.setCustomProperty('obn_ukooa_format', 'SPS2.1')
+            layer.setCustomProperty('obn_ukooa_format', 'UKOOA G / SPS2.1')
             layer.setCustomProperty('obn_ukooa_record', 'R')
             return layer
 
@@ -2283,7 +2418,7 @@ class MainWindow(QMainWindow):
             # Generic S layer.  The complete original SPS record is kept in
             # `raw`, so later refinement of optional S fields never loses
             # information from the source file.
-            layer = QgsVectorLayer('Point?crs={}&field=line:double&field=sequence:double&field=point_id:string&field=x_ukooa:double&field=y_ukooa:double&field=z_ukooa:double&field=record:string&field=raw:string'.format(crs), 'shots', 'memory')
+            layer = QgsVectorLayer('Point?crs={}&field=line:double&field=sequence:double&field=point_id:string&field=source_id:string&field=source_number:string&field=group:string&field=shotpoint:double&field=lat:double&field=lon:double&field=x_ukooa:double&field=y_ukooa:double&field=z_ukooa:double&field=time_id:string&field=record:string&field=raw:string'.format(layer_crs), 'shots', 'memory')
             if not layer.isValid():
                 return None
             provider = layer.dataProvider()
@@ -2291,7 +2426,7 @@ class MainWindow(QMainWindow):
             for r in source_rows:
                 feat = QgsFeature(layer.fields())
                 feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(r['x'], r['y'])))
-                feat.setAttributes([r['line'], r['sequence'], r['point_id'], r['x'], r['y'], r['z'], r['record'], r['raw']])
+                feat.setAttributes([r['line'], r['sequence'], r['point_id'], r.get('source_id', ''), r.get('source_number', ''), r.get('group', ''), r.get('shotpoint', r['sequence']), r.get('lat', 0.0), r.get('lon', 0.0), r.get('x_ukooa', r['x']), r.get('y_ukooa', r['y']), r['z'], r.get('time_id', ''), r['record'], r['raw']])
                 feats.append(feat)
             provider.addFeatures(feats)
             layer.updateExtents()
@@ -2322,11 +2457,11 @@ class MainWindow(QMainWindow):
         self._saveParams()
 
         hdr = '\n'.join(header)
-        crs_info = 'CRS usado pela camada: {}'.format(self.projectCRS)
-        if any('H18' in h and 'UTM' in h.upper() for h in header):
-            zones = [h for h in header if h.startswith('H19')]
-            if zones:
-                crs_info += ' (arquivo UKOOA informa UTM {})'.format(zones[0].split()[-1].rstrip(';'))
+        crs_info = 'CRS da camada: {}'.format(layer_crs_label)
+        if detected_crs:
+            crs_info += ' (lido do cabeçalho UKOOA)'
+        else:
+            crs_info += ' (CRS UKOOA não identificado; usado o CRS do projeto)'
         QMessageBox.information(self, 'UKOOA / SPS carregado',
             '{}\n\n{}\n\nLine/sequence e os demais campos lidos foram preservados como atributos.\n\n{}'.format(
                 '\n'.join(loaded), crs_info, os.path.basename(path)))
@@ -2528,6 +2663,7 @@ class MainWindow(QMainWindow):
         self.viewShotsLayer = False
         self.viewSailLayer = False
         self.viewGridLayer = False
+        self.viewBlocoLayer = False
         self.viewPolNodeLayer = False
         self.viewPolShotLayer = False
         self.viewHaloLayer = False
@@ -3041,6 +3177,8 @@ class MainWindow(QMainWindow):
         readAct11 = QAction(QIcon(":/icons/sail.png"),'Grid', self)
         readAct11.setShortcut('Ctrl+a')
         readAct11.setStatusTip('Read Grid file')
+        readAct16 = QAction(QIcon(":/icons/polygon.png"), 'Bloco', self)
+        readAct16.setStatusTip('Read Bloco layer from GeoPackage')
 
         # No keyboard shortcut on these three -- every Ctrl+letter is
         # already spoken for elsewhere in this menu/File/View, and
@@ -3059,6 +3197,7 @@ class MainWindow(QMainWindow):
         typeMenu.addAction(readAct3)
         typeMenu.addAction(readAct4)
         typeMenu.addAction(readAct11)
+        typeMenu.addAction(readAct16)
         typeMenu.addSeparator()
         typeMenu.addAction(readAct13)
         typeMenu.addAction(readAct14)
@@ -3071,6 +3210,7 @@ class MainWindow(QMainWindow):
         readAct3.triggered.connect(self.ogrPol2Input)
         readAct4.triggered.connect(self.ogrPol3Input)
         readAct11.triggered.connect(self.ogrGridInput)
+        readAct16.triggered.connect(self.ogrBlocoInput)
         readAct13.triggered.connect(self.ogrRingFenceInput)
         readAct14.triggered.connect(self.ogrObsSurfInput)
         readAct15.triggered.connect(self.ogrObsSubsurfInput)
@@ -3141,8 +3281,8 @@ class MainWindow(QMainWindow):
         ukooaMenu = QMenu('UKOOA', self)
 
         ukooaNodesAct = QAction(QIcon(":/icons/nodes.png"), 'Nodes', self)
-        ukooaNodesAct.setStatusTip('Load UKOOA/SPS receiver records (R) as Nodes')
-        ukooaNodesAct.triggered.connect(lambda: self.loadUKOOA(record_type='R'))
+        ukooaNodesAct.setStatusTip('Load UKOOA/SPS receiver records (R/G) as Nodes')
+        ukooaNodesAct.triggered.connect(lambda: self.loadUKOOA(record_type='NODE'))
         ukooaMenu.addAction(ukooaNodesAct)
 
         ukooaShotsAct = QAction(QIcon(":/icons/shots.png"), 'Shots', self)
@@ -3258,6 +3398,11 @@ class MainWindow(QMainWindow):
         self.actShowGridLayer.setStatusTip('View grid layer')
         self.actShowGridLayer.setChecked(self.viewGridLayer)
         self.actShowGridLayer.triggered.connect(self.showLayer)
+
+        self.actShowBlocoLayer = QAction('View Bloco layer', self, checkable=True)
+        self.actShowBlocoLayer.setStatusTip('View Bloco layer')
+        self.actShowBlocoLayer.setChecked(self.viewBlocoLayer)
+        self.actShowBlocoLayer.triggered.connect(self.showLayer)
 
 
         self.actShowPolNodeLayer = QAction('View Polnode layer', self, checkable=True)
@@ -4124,12 +4269,57 @@ class MainWindow(QMainWindow):
 
         self.statusBar()
 
+    def _reprojectIncomingVectorLayer(self, layer):
+        """Return a copy of an incoming vector layer transformed to the
+        project's CRS. The source file is never modified. Layers that are
+        already in the project CRS are returned unchanged. """
+        if not layer or not layer.isValid() or not isinstance(layer, QgsVectorLayer):
+            return layer
+
+        try:
+            target_crs = QgsCoordinateReferenceSystem(self.projectCRS)
+            source_crs = layer.crs()
+            if not target_crs.isValid() or not source_crs.isValid():
+                return layer
+            if source_crs == target_crs:
+                return layer
+
+            uri = "{}?crs={}".format(
+                QgsWkbTypes.displayString(layer.wkbType()), target_crs.authid())
+            transformed = QgsVectorLayer(uri, layer.name(), "memory")
+            if not transformed.isValid():
+                return layer
+
+            transformed.dataProvider().addAttributes(list(layer.fields()))
+            transformed.updateFields()
+
+            transform = QgsCoordinateTransform(source_crs, target_crs, self.project.instance())
+            features = []
+            for feature in layer.getFeatures():
+                new_feature = QgsFeature(transformed.fields())
+                new_feature.setAttributes(feature.attributes())
+                geom = feature.geometry()
+                if geom and not geom.isEmpty():
+                    geom = QgsGeometry(geom)
+                    geom.transform(transform)
+                    new_feature.setGeometry(geom)
+                features.append(new_feature)
+
+            transformed.dataProvider().addFeatures(features)
+            transformed.updateExtents()
+            return transformed
+        except Exception as exc:
+            print("Falha ao reprojetar camada '{}' para o CRS do projeto: {}".format(
+                layer.name() if layer else "?", exc))
+            return layer
+
     def replaceLayerInLay(self, name, new_layer):
-        """ Remove any existing layer(s) named `name` from the global `lay`
-        list (and from the project, if already registered) before appending
-        the freshly loaded one. Without this, a stale/invalid layer with the
-        same name (e.g. from the startup auto-load) can shadow the new one,
-        since lookups always take the first match by name. """
+        """Remove the previous layer and add the incoming vector layer.
+        Every externally loaded vector layer is transformed to the project
+        CRS first; the source file itself is never changed."""
+        if isinstance(new_layer, QgsVectorLayer):
+            new_layer = self._reprojectIncomingVectorLayer(new_layer)
+
         existing = [x for x in lay if x.name() == name]
         for old in existing:
             lay.remove(old)
@@ -4416,6 +4606,35 @@ class MainWindow(QMainWindow):
          # layer itself (computed in memory, or reloaded via Load Fold
          # Raster) doesn't exist yet this session
          self.actShowFoldLayer.setChecked(False)
+
+     # Bloco (GeoPackage)
+     # Keep the loaded GeoPackage layer in the actual canvas layer list.
+     # Previously it was added to `lay`, but never added to `styled`, so
+     # the final setLayers(lay1) silently discarded it from the map.
+     if (next((x for x in lay if x.name() == 'bloco'), None)):
+       layer = next((x for x in lay if x.name() == 'bloco'), None)
+       if self.actShowBlocoLayer.isChecked():
+         if layer.geometryType() == QgsWkbTypes.PointGeometry:
+           symbol = QgsMarkerSymbol.createSimple({
+               'color': '#ff7f00', 'size': '3.0', 'name': 'circle'})
+           layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+         elif layer.geometryType() == QgsWkbTypes.LineGeometry:
+           symbol = QgsLineSymbol.createSimple({
+               'color': '#ff7f00', 'width': '0.8'})
+           layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+         else:
+           symbol = QgsFillSymbol.createSimple({
+               'color': '#ff7f00', 'outline_color': '#000000',
+               'outline_width': '0.6'})
+           layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+         styled['bloco'] = layer
+       else:
+         # The layer exists but is hidden. Keep the View checkbox as the
+         # single source of truth for whether it reaches the canvas.
+         pass
+     else:
+       if self.actShowBlocoLayer.isChecked():
+         self.actShowBlocoLayer.setChecked(False)
 
      # Azimuth map (computed layer)
      if (next((x for x in lay if x.name() == 'azimuth_map'), None)):
@@ -4797,6 +5016,107 @@ class MainWindow(QMainWindow):
 
 
 
+    def _showBlocoCrsInfo(self, layer, gpkg_path, layer_name=None):
+        """Show the CRS actually assigned/read by QGIS for the Bloco layer."""
+        try:
+            crs = layer.crs()
+            authid = crs.authid() or "sem EPSG/autoridade"
+            description = crs.description() or "sem descricao"
+            name = layer_name or layer.name()
+            QMessageBox.information(
+                self, "Bloco - CRS",
+                "Bloco carregado com sucesso.\n\n"
+                "Arquivo: {}\n"
+                "Camada: {}\n\n"
+                "CRS da camada: {}\n"
+                "Descricao: {}\n\n"
+                "CRS do projeto: {}\n"
+                "A camada foi transformada para o CRS do projeto.".format(
+                    os.path.basename(gpkg_path), name, authid, description,
+                    self.projectCRS))
+        except Exception as exc:
+            QMessageBox.information(
+                self, "Bloco - CRS",
+                "Bloco carregado, mas nao foi possivel obter o CRS da camada.\n\n{}".format(exc))
+
+    def ogrBlocoInput(self):
+        """Load any GeoPackage selected by the user as the Bloco layer.
+        If the GeoPackage contains more than one vector layer, ask which
+        layer should be loaded. The selected layer is kept as-is.
+        """
+        path = QFileDialog.getOpenFileName(
+            self, 'Open Bloco GeoPackage', self.input_dir,
+            GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
+        if not path[0]:
+            return
+
+        gpkg_path = path[0]
+        available_layers = []
+        try:
+            conn = sqlite3.connect(gpkg_path)
+            cur = conn.cursor()
+            cur.execute("SELECT table_name FROM gpkg_contents "
+                        "WHERE data_type IN ('features', 'attributes') "
+                        "ORDER BY table_name")
+            available_layers = [str(row[0]) for row in cur.fetchall() if row and row[0]]
+            conn.close()
+        except Exception:
+            available_layers = []
+
+        if not available_layers:
+            # Let OGR try the GeoPackage directly as a fallback.
+            layer = QgsVectorLayer(gpkg_path, 'bloco', 'ogr')
+            if layer.isValid():
+                self.replaceLayerInLay('bloco', layer)
+                layer = next((x for x in lay if x.name() == 'bloco'), layer)
+                self.actShowBlocoLayer.setChecked(True)
+                self.showVisibleMapLayers()
+                try:
+                    self._setBlocoAsActiveLayer(layer)
+                except Exception:
+                    pass
+                QMessageBox.about(self, "LAYER LOADED!",
+                    "Bloco GeoPackage loaded\n"
+                    "Arquivo: {}\n"
+                    "Features: {}".format(os.path.basename(gpkg_path), layer.featureCount()))
+                self._showBlocoCrsInfo(layer, gpkg_path, layer.name())
+                return
+            QMessageBox.about(self, "LAYER NOT LOADED",
+                "Nao foi possivel ler o GeoPackage selecionado.")
+            return
+
+        # A GeoPackage may contain one or several layers. If there is only
+        # one, load it automatically. Otherwise let the user choose it.
+        if len(available_layers) == 1:
+            layer_name = available_layers[0]
+        else:
+            layer_name, ok = QInputDialog.getItem(
+                self, "Bloco - GeoPackage",
+                "Selecione a camada que sera carregada como Bloco:",
+                available_layers, 0, False)
+            if not ok or not layer_name:
+                return
+
+        source = gpkg_path + '|layername=' + layer_name
+        layer = QgsVectorLayer(source, 'bloco', 'ogr')
+        if layer.isValid():
+            self.replaceLayerInLay('bloco', layer)
+            layer = next((x for x in lay if x.name() == 'bloco'), layer)
+            self.actShowBlocoLayer.setChecked(True)
+            self.showVisibleMapLayers()
+            try:
+                self._setBlocoAsActiveLayer(layer)
+            except Exception:
+                pass
+            QMessageBox.about(self, "LAYER LOADED!",
+                "Bloco GeoPackage loaded\n"
+                "Camada: {}\n"
+                "Features: {}".format(layer_name, layer.featureCount()))
+            self._showBlocoCrsInfo(layer, gpkg_path, layer_name)
+        else:
+            QMessageBox.about(self, "LAYER NOT LOADED",
+                "Nao foi possivel carregar a camada '{}' do GeoPackage.".format(layer_name))
+
     def ogrPol2Input(self):
         path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
@@ -5034,6 +5354,20 @@ class MainWindow(QMainWindow):
             event.accept()
         else:
             event.ignore()        
+
+    def _setBlocoAsActiveLayer(self, layer):
+        """Make Bloco the active/current layer when the app exposes a
+        QGIS layer-tree view. Safe no-op for builds without a layer tree."""
+        try:
+            layer_tree = self.project.instance().layerTreeRoot()
+            node = layer_tree.findLayer(layer.id())
+            if node is not None:
+                node.setItemVisibilityChecked(True)
+            layer_view = getattr(self, 'layerTreeView', None)
+            if layer_view is not None:
+                layer_view.setCurrentLayer(layer)
+        except Exception:
+            pass
 
     def showLayer(self):
         self._saveParams()
@@ -5474,6 +5808,7 @@ class MainWindow(QMainWindow):
             'view_shots_layer': 'viewShotsLayer',
             'view_sail_layer': 'viewSailLayer',
             'view_grid_layer': 'viewGridLayer',
+            'view_bloco_layer': 'viewBlocoLayer',
             'view_pol_node_layer': 'viewPolNodeLayer',
             'view_pol_shot_layer': 'viewPolShotLayer',
             'view_halo_layer': 'viewHaloLayer',
@@ -5625,6 +5960,7 @@ class MainWindow(QMainWindow):
             'view_shots_layer': self.actShowShotsLayer.isChecked(),
             'view_sail_layer': self.actShowSailLayer.isChecked(),
             'view_grid_layer': self.actShowGridLayer.isChecked(),
+            'view_bloco_layer': self.actShowBlocoLayer.isChecked(),
             'view_pol_node_layer': self.actShowPolNodeLayer.isChecked(),
             'view_pol_shot_layer': self.actShowPolShotLayer.isChecked(),
             'view_halo_layer': self.actShowHaloLayer.isChecked(),
@@ -5793,6 +6129,7 @@ class MainWindow(QMainWindow):
             'viewShotsLayer': self.actShowShotsLayer,
             'viewSailLayer': self.actShowSailLayer,
             'viewGridLayer': self.actShowGridLayer,
+            'viewBlocoLayer': self.actShowBlocoLayer,
             'viewPolNodeLayer': self.actShowPolNodeLayer,
             'viewPolShotLayer': self.actShowPolShotLayer,
             'viewHaloLayer': self.actShowHaloLayer,
