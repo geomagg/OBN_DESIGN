@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
                              QFormLayout, QDoubleSpinBox, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
 from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap,
-                          QPainter, QPen, QBrush, QPolygonF)
+                          QPainter, QPen, QBrush, QPolygonF, QDoubleValidator, QIntValidator)
 from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
@@ -41,6 +41,38 @@ import icons
 # azimuth as 4 doubles) per source-receiver pair. Reading/writing raw
 # bytes like this is much faster than parsing a CSV line by line, and the
 # file is smaller on disk too.
+
+def _numericEdit(value, minimum, maximum, decimals=1, unit=None, parent=None):
+    """Editable numeric field without spin-box +/- controls. Unit is shown outside the box."""
+    container = QWidget(parent)
+    row = QHBoxLayout(container)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    edit = QLineEdit(container)
+    edit.setAlignment(Qt.AlignRight)
+    edit.setFixedWidth(105)
+    if decimals == 0:
+        edit.setValidator(QIntValidator(int(minimum), int(maximum), edit))
+        edit.setText(str(int(value)))
+    else:
+        edit.setValidator(QDoubleValidator(float(minimum), float(maximum), decimals, edit))
+        edit.setText(("%.*f" % (decimals, float(value))).rstrip("0").rstrip("."))
+    row.addWidget(edit, 1)
+    if unit:
+        unit_label = QLabel(unit, container)
+        row.addWidget(unit_label, 0)
+    container.setFixedWidth(125 if unit else 105)
+    return container, edit
+
+def _readNumericEdit(edit, minimum, maximum, integer=False):
+    text = edit.text().strip().replace(',', '.')
+    if not text:
+        raise ValueError("Campo numerico vazio.")
+    value = int(text) if integer else float(text)
+    if value < minimum or value > maximum:
+        raise ValueError("Valor fora da faixa permitida.")
+    return value
+
 CMP_MAGIC = b'CMP1'
 CMP_HEADER_FMT = '<5d'   # xmin, xmax, ymin, ymax, max_offset
 CMP_HEADER_SIZE = struct.calcsize(CMP_HEADER_FMT)
@@ -1765,47 +1797,36 @@ class VesselSimulationDialog(QDialog):
         self.progressSlider.sliderMoved.connect(self._onScrub)
         vbox.addWidget(self.progressSlider)
 
-        # Live simulation parameters -- rebuild the engine (Recalcular)
-        # instead of reopening this dialog from the Computations menu
-        paramRow = QHBoxLayout()
-        paramRow.addWidget(QLabel("OBN (nos):"))
-        self.obnSpeedSpin = QDoubleSpinBox()
-        self.obnSpeedSpin.setRange(0.1, 30.0)
-        self.obnSpeedSpin.setDecimals(2)
-        self.obnSpeedSpin.setValue(obn_speed_kn)
-        paramRow.addWidget(self.obnSpeedSpin)
+        # Simulation parameters -- editable directly, without +/- spin controls.
+        paramGrid = QGridLayout()
+        paramGrid.setContentsMargins(0, 2, 0, 2)
+        paramGrid.setHorizontalSpacing(8)
+        paramGrid.setVerticalSpacing(4)
 
-        paramRow.addWidget(QLabel("Fonte (nos):"))
-        self.sourceSpeedSpin = QDoubleSpinBox()
-        self.sourceSpeedSpin.setRange(0.1, 60.0)
-        self.sourceSpeedSpin.setDecimals(2)
-        self.sourceSpeedSpin.setValue(source_speed_kn)
-        paramRow.addWidget(self.sourceSpeedSpin)
+        paramGrid.addWidget(QLabel("OBN:"), 0, 0)
+        obn_box, self.obnSpeedEdit = _numericEdit(obn_speed_kn, 0.1, 30.0, 2, "kn", self)
+        paramGrid.addWidget(obn_box, 0, 1)
 
-        paramRow.addWidget(QLabel("Linhas antes do tiro:"))
-        self.linesBeforeSpin = QSpinBox()
-        self.linesBeforeSpin.setRange(1, 1000)
-        self.linesBeforeSpin.setValue(lines_before_shoot)
-        paramRow.addWidget(self.linesBeforeSpin)
+        paramGrid.addWidget(QLabel("Fonte:"), 0, 2)
+        source_box, self.sourceSpeedEdit = _numericEdit(source_speed_kn, 0.1, 60.0, 2, "kn", self)
+        paramGrid.addWidget(source_box, 0, 3)
 
-        paramRow.addWidget(QLabel("Linhas de nodes/passada:"))
-        self.linesPerPassSpin = QSpinBox()
-        self.linesPerPassSpin.setRange(1, 10)
-        self.linesPerPassSpin.setValue(obn_lines_per_pass)
-        paramRow.addWidget(self.linesPerPassSpin)
+        paramGrid.addWidget(QLabel("Linhas antes do tiro:"), 1, 0)
+        before_box, self.linesBeforeEdit = _numericEdit(lines_before_shoot, 1, 1000, 0, None, self)
+        paramGrid.addWidget(before_box, 1, 1)
 
-        paramRow.addWidget(QLabel("Offset max (m):"))
-        self.maxOffsetSpin = QDoubleSpinBox()
-        self.maxOffsetSpin.setRange(1.0, 1000000.0)
-        self.maxOffsetSpin.setDecimals(0)
-        self.maxOffsetSpin.setValue(max_offset_m)
-        paramRow.addWidget(self.maxOffsetSpin)
+        paramGrid.addWidget(QLabel("Linhas nodes/passada:"), 1, 2)
+        pass_box, self.linesPerPassEdit = _numericEdit(obn_lines_per_pass, 1, 10, 0, None, self)
+        paramGrid.addWidget(pass_box, 1, 3)
+
+        paramGrid.addWidget(QLabel("Offset max:"), 2, 0)
+        offset_box, self.maxOffsetEdit = _numericEdit(max_offset_m, 1.0, 1000000.0, 0, "m", self)
+        paramGrid.addWidget(offset_box, 2, 1)
 
         recalcBtn = QPushButton("Recalcular")
         recalcBtn.clicked.connect(self._rebuildEngine)
-        paramRow.addWidget(recalcBtn)
-        paramRow.addStretch()
-        vbox.addLayout(paramRow)
+        paramGrid.addWidget(recalcBtn, 2, 3)
+        vbox.addLayout(paramGrid)
 
         # live readout of the source (Fonte) vessel's own instantaneous
         # speed -- computed straight from the current leg's real
@@ -1896,10 +1917,19 @@ class VesselSimulationDialog(QDialog):
         self.timer.stop()
         self.playBtn.setText("Play")
 
+        try:
+            obn_speed = _readNumericEdit(self.obnSpeedEdit, 0.1, 30.0)
+            source_speed = _readNumericEdit(self.sourceSpeedEdit, 0.1, 60.0)
+            lines_before = _readNumericEdit(self.linesBeforeEdit, 1, 1000, integer=True)
+            lines_per_pass = _readNumericEdit(self.linesPerPassEdit, 1, 10, integer=True)
+            max_offset = _readNumericEdit(self.maxOffsetEdit, 1.0, 1000000.0)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Parametros da simulacao", str(exc))
+            return
+
         engine = VesselSimEngine(self.obn_lines, self.source_lines,
-            self.obnSpeedSpin.value(), self.sourceSpeedSpin.value(),
-            self.maxOffsetSpin.value(), self.linesBeforeSpin.value(),
-            self.max_soak_hours, self.linesPerPassSpin.value())
+            obn_speed, source_speed, max_offset, lines_before,
+            self.max_soak_hours, lines_per_pass)
 
         # the ENTIRE timeline (every leg, every offset-clearance check)
         # is computed here, in full, before Play is ever enabled --
@@ -2405,15 +2435,9 @@ class MainWindow(QMainWindow):
 
         self.initUI()
 
-        # Confirm/change the Data (input) / Output directories right
-        # now, BEFORE the pol2.txt/polshot.txt auto-load just below uses
-        # input_dir -- otherwise the app silently reused whatever
-        # folder was persisted from the last session/project, and the
-        # only way to notice a stale one was already having something
-        # go to (or fail to load from) the wrong place. Pre-filled with
-        # those same persisted values, so just clicking OK keeps the
-        # previous behavior exactly.
-        self._askStartupDirectories()
+        # Use the last saved Working directory automatically at startup.
+        # The directory can still be changed later from File > Working directory...
+        # so startup no longer pauses on a confirmation dialog.
 
 ### ---- READING  the file shots.txt, nodes.txt, sail.txt, pol2.txt, pol3.txt, grid.txt
 
@@ -3466,40 +3490,12 @@ class MainWindow(QMainWindow):
         computationsMenu.addAction(self.vesselSimAct)
         self.vesselSimAct.triggered.connect(self.showVesselSimulation)
 
-        # Vessel Operations Simulation parameters -- OBN deployment
-        # vessel speed, how many OBN lines must be laid before the
-        # source vessel starts, and max OBN soak time (informational
-        # warning only, see VesselSimEngine.build). Source vessel speed
-        # and max offset are NOT duplicated here -- they reuse
-        # self.surveyVesselSpeed/self.surveyMaxOffset from Survey
-        # Report (Parameters) above, since they're the same real-world
-        # quantities.
-        simParamsMenu = QMenu('Simulation Parameters', self)
-
-        actSimObnSpeed = QAction('OBN vessel speed (knots)', self)
-        actSimObnSpeed.setStatusTip('Speed of the OBN deployment/recovery vessel')
-        simParamsMenu.addAction(actSimObnSpeed)
-        actSimObnSpeed.triggered.connect(self.setSimObnSpeed)
-
-        actSimLinesBeforeShoot = QAction('Nodes lines before shooting starts', self)
-        actSimLinesBeforeShoot.setStatusTip('How many OBN lines the deployment vessel must finish '
-            'laying before the source vessel starts shooting')
-        simParamsMenu.addAction(actSimLinesBeforeShoot)
-        actSimLinesBeforeShoot.triggered.connect(self.setSimLinesBeforeShoot)
-
-        actSimMaxSoak = QAction('Max OBN soak time (hours)', self)
-        actSimMaxSoak.setStatusTip('Maximum time an OBN may stay in the water -- the simulation '
-            'warns (does not block) if any node would be recovered later than this')
-        simParamsMenu.addAction(actSimMaxSoak)
-        actSimMaxSoak.triggered.connect(self.setSimMaxSoak)
-
-        actSimObnLinesPerPass = QAction('OBN lines per pass', self)
-        actSimObnLinesPerPass.setStatusTip('How many adjacent nodes lines the OBN vessel lays '
-            'in a single pass (1 or 2)')
-        simParamsMenu.addAction(actSimObnLinesPerPass)
-        actSimObnLinesPerPass.triggered.connect(self.setSimObnLinesPerPass)
-
-        computationsMenu.addMenu(simParamsMenu)
+        # Simulation Parameters -- opens a single editable dialog, like
+        # Nodes / Shots / Fold Map, rather than a submenu.
+        self.simParamsAct = QAction('Simulation Parameters...', self)
+        self.simParamsAct.setStatusTip('Editar todos os parametros usados pela simulacao dos navios')
+        computationsMenu.addAction(self.simParamsAct)
+        self.simParamsAct.triggered.connect(self.setSimParameters)
 
         # Design
         designMenu = menubar.addMenu('&Design')
@@ -5678,25 +5674,20 @@ class MainWindow(QMainWindow):
         nodesForm = QFormLayout(nodesBox)
         nodesForm.addRow(QLabel("<b>Nodes Grid (Design)</b>"))
 
-        nodesDx = QDoubleSpinBox(); nodesDx.setRange(0.1, 100000.0); nodesDx.setDecimals(1)
-        nodesDx.setValue(self.nodesDesignDx)
-        nodesForm.addRow("Line spacing X (dx):", nodesDx)
+        nodesDxBox, nodesDx = _numericEdit(self.nodesDesignDx, 0.1, 100000.0, 1, 'm', dlg)
+        nodesForm.addRow("Line spacing X (dx):", nodesDxBox)
 
-        nodesDy = QDoubleSpinBox(); nodesDy.setRange(0.1, 100000.0); nodesDy.setDecimals(1)
-        nodesDy.setValue(self.nodesDesignDy)
-        nodesForm.addRow("Line spacing Y (dy):", nodesDy)
+        nodesDyBox, nodesDy = _numericEdit(self.nodesDesignDy, 0.1, 100000.0, 1, 'm', dlg)
+        nodesForm.addRow("Line spacing Y (dy):", nodesDyBox)
 
-        nodesAz = QDoubleSpinBox(); nodesAz.setRange(0.0, 359.9); nodesAz.setDecimals(1)
-        nodesAz.setValue(self.nodesDesignAzimuth)
-        nodesForm.addRow("Line direction (azimuth):", nodesAz)
+        nodesAzBox, nodesAz = _numericEdit(self.nodesDesignAzimuth, 0.0, 359.9, 1, 'deg', dlg)
+        nodesForm.addRow("Line direction (azimuth):", nodesAzBox)
 
-        nodesStartLine = QSpinBox(); nodesStartLine.setRange(1, 999999)
-        nodesStartLine.setValue(self.nodesDesignStartLine)
-        nodesForm.addRow("Starting line number (L):", nodesStartLine)
+        nodesStartLineBox, nodesStartLine = _numericEdit(self.nodesDesignStartLine, 1, 999999, 0, None, dlg)
+        nodesForm.addRow("Starting line number (L):", nodesStartLineBox)
 
-        nodesStartStation = QSpinBox(); nodesStartStation.setRange(1, 999999)
-        nodesStartStation.setValue(self.nodesDesignStartStation)
-        nodesForm.addRow("Starting node number (S):", nodesStartStation)
+        nodesStartStationBox, nodesStartStation = _numericEdit(self.nodesDesignStartStation, 1, 999999, 0, None, dlg)
+        nodesForm.addRow("Starting node number (S):", nodesStartStationBox)
 
         nodesStagger = QCheckBox(); nodesStagger.setChecked(self.nodesDesignStagger)
         nodesForm.addRow("Stagger nodes between lines:", nodesStagger)
@@ -5713,29 +5704,23 @@ class MainWindow(QMainWindow):
         shotsForm = QFormLayout(shotsBox)
         shotsForm.addRow(QLabel("<b>Shots Grid (Design)</b>"))
 
-        shotsDx = QDoubleSpinBox(); shotsDx.setRange(0.1, 100000.0); shotsDx.setDecimals(1)
-        shotsDx.setValue(self.shotsDesignDx)
-        shotsForm.addRow("Shot spacing (dx):", shotsDx)
+        shotsDxBox, shotsDx = _numericEdit(self.shotsDesignDx, 0.1, 100000.0, 1, 'm', dlg)
+        shotsForm.addRow("Shot spacing (dx):", shotsDxBox)
 
-        shotsDy = QDoubleSpinBox(); shotsDy.setRange(0.1, 100000.0); shotsDy.setDecimals(1)
-        shotsDy.setValue(self.shotsDesignDy)
-        shotsForm.addRow("Line spacing (dy):", shotsDy)
+        shotsDyBox, shotsDy = _numericEdit(self.shotsDesignDy, 0.1, 100000.0, 1, 'm', dlg)
+        shotsForm.addRow("Line spacing (dy):", shotsDyBox)
 
-        shotsAz = QDoubleSpinBox(); shotsAz.setRange(0.0, 359.9); shotsAz.setDecimals(1)
-        shotsAz.setValue(self.shotsDesignAzimuth)
-        shotsForm.addRow("Line direction (azimuth):", shotsAz)
+        shotsAzBox, shotsAz = _numericEdit(self.shotsDesignAzimuth, 0.0, 359.9, 1, 'deg', dlg)
+        shotsForm.addRow("Line direction (azimuth):", shotsAzBox)
 
-        shotsStartLine = QSpinBox(); shotsStartLine.setRange(1, 999999)
-        shotsStartLine.setValue(self.shotsDesignStartLine)
-        shotsForm.addRow("Starting line number (L):", shotsStartLine)
+        shotsStartLineBox, shotsStartLine = _numericEdit(self.shotsDesignStartLine, 1, 999999, 0, None, dlg)
+        shotsForm.addRow("Starting line number (L):", shotsStartLineBox)
 
-        shotsStartStation = QSpinBox(); shotsStartStation.setRange(1, 999999)
-        shotsStartStation.setValue(self.shotsDesignStartStation)
-        shotsForm.addRow("Starting shot number (S):", shotsStartStation)
+        shotsStartStationBox, shotsStartStation = _numericEdit(self.shotsDesignStartStation, 1, 999999, 0, None, dlg)
+        shotsForm.addRow("Starting shot number (S):", shotsStartStationBox)
 
-        shotsNSources = QSpinBox(); shotsNSources.setRange(1, 6)
-        shotsNSources.setValue(self.shotsDesignNSources)
-        shotsForm.addRow("Number of sources (flip-flop):", shotsNSources)
+        shotsSourcesBox, shotsNSources = _numericEdit(self.shotsDesignNSources, 1, 6, 0, None, dlg)
+        shotsForm.addRow("Number of sources (flip-flop):", shotsSourcesBox)
 
         shotsIncludeBoundary = QCheckBox(); shotsIncludeBoundary.setChecked(self.shotsIncludeBoundary)
         shotsForm.addRow("Include polygon boundary:", shotsIncludeBoundary)
@@ -5756,11 +5741,15 @@ class MainWindow(QMainWindow):
         if dlg.exec_() != QDialog.Accepted:
             return
 
-        self.nodesDesignDx = nodesDx.value()
-        self.nodesDesignDy = nodesDy.value()
-        self.nodesDesignAzimuth = nodesAz.value()
-        self.nodesDesignStartLine = nodesStartLine.value()
-        self.nodesDesignStartStation = nodesStartStation.value()
+        try:
+            self.nodesDesignDx = _readNumericEdit(nodesDx, 0.1, 100000.0)
+            self.nodesDesignDy = _readNumericEdit(nodesDy, 0.1, 100000.0)
+            self.nodesDesignAzimuth = _readNumericEdit(nodesAz, 0.0, 359.9)
+            self.nodesDesignStartLine = _readNumericEdit(nodesStartLine, 1, 999999, integer=True)
+            self.nodesDesignStartStation = _readNumericEdit(nodesStartStation, 1, 999999, integer=True)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Check Design Parameters', str(exc))
+            return
         self.nodesDesignStagger = nodesStagger.isChecked()
         self.nodesIncludeBoundary = nodesIncludeBoundary.isChecked()
         name = nodesOutFilename.text().strip()
@@ -5774,12 +5763,16 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'actNodesIncludeBoundary'):
             self.actNodesIncludeBoundary.setChecked(self.nodesIncludeBoundary)
 
-        self.shotsDesignDx = shotsDx.value()
-        self.shotsDesignDy = shotsDy.value()
-        self.shotsDesignAzimuth = shotsAz.value()
-        self.shotsDesignStartLine = shotsStartLine.value()
-        self.shotsDesignStartStation = shotsStartStation.value()
-        self.shotsDesignNSources = shotsNSources.value()
+        try:
+            self.shotsDesignDx = _readNumericEdit(shotsDx, 0.1, 100000.0)
+            self.shotsDesignDy = _readNumericEdit(shotsDy, 0.1, 100000.0)
+            self.shotsDesignAzimuth = _readNumericEdit(shotsAz, 0.0, 359.9)
+            self.shotsDesignStartLine = _readNumericEdit(shotsStartLine, 1, 999999, integer=True)
+            self.shotsDesignStartStation = _readNumericEdit(shotsStartStation, 1, 999999, integer=True)
+            self.shotsDesignNSources = _readNumericEdit(shotsNSources, 1, 6, integer=True)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Check Design Parameters', str(exc))
+            return
         self.shotsIncludeBoundary = shotsIncludeBoundary.isChecked()
         self.shotsDesignUseHalo = shotsUseHalo.isChecked()
         name = shotsOutFilename.text().strip()
@@ -6102,6 +6095,62 @@ class MainWindow(QMainWindow):
                 name += '.pdf'
             self.surveyReportFilename = name
             self._saveParams()
+
+    def setSimParameters(self):
+        """Edit all Vessel Operations Simulation parameters in one dialog."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Simulation Parameters")
+        dlg.setModal(True)
+        dlg.setMinimumWidth(390)
+
+        form = QFormLayout(dlg)
+        form.setContentsMargins(14, 14, 14, 10)
+        form.setVerticalSpacing(7)
+
+        obn_box, obn_edit = _numericEdit(self.simObnSpeed, 0.1, 30.0, 2, "kn", dlg)
+        form.addRow("OBN vessel speed:", obn_box)
+
+        source_box, source_edit = _numericEdit(self.surveyVesselSpeed, 0.1, 60.0, 2, "kn", dlg)
+        form.addRow("Source vessel speed:", source_box)
+
+        before_box, before_edit = _numericEdit(self.simLinesBeforeShoot, 1, 1000, 0, None, dlg)
+        form.addRow("Nodes lines before shooting:", before_box)
+
+        pass_box, pass_edit = _numericEdit(self.simObnLinesPerPass, 1, 10, 0, None, dlg)
+        form.addRow("Nodes lines per OBN pass:", pass_box)
+
+        offset_box, offset_edit = _numericEdit(self.surveyMaxOffset, 1.0, 1000000.0, 0, "m", dlg)
+        form.addRow("Maximum source offset:", offset_box)
+
+        soak_box, soak_edit = _numericEdit(self.simMaxSoakHours, 0.1, 100000.0, 1, "h", dlg)
+        form.addRow("Maximum OBN soak time:", soak_box)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        try:
+            obn_speed = _readNumericEdit(obn_edit, 0.1, 30.0)
+            source_speed = _readNumericEdit(source_edit, 0.1, 60.0)
+            lines_before = _readNumericEdit(before_edit, 1, 1000, integer=True)
+            lines_per_pass = _readNumericEdit(pass_edit, 1, 10, integer=True)
+            max_offset = _readNumericEdit(offset_edit, 1.0, 1000000.0)
+            max_soak = _readNumericEdit(soak_edit, 0.1, 100000.0)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Simulation Parameters", str(exc))
+            return
+
+        self.simObnSpeed = obn_speed
+        self.surveyVesselSpeed = source_speed
+        self.simLinesBeforeShoot = lines_before
+        self.simObnLinesPerPass = lines_per_pass
+        self.surveyMaxOffset = max_offset
+        self.simMaxSoakHours = max_soak
+        self._saveParams()
 
     def setSimObnSpeed(self):
         val, ok = QInputDialog.getDouble(self, "Simulation Parameters",
@@ -8322,23 +8371,126 @@ class MainWindow(QMainWindow):
 
         return sail_rows
 
+    def _showNodesDesignDialog(self):
+        """Open one consolidated Nodes calculation dialog using numeric fields only."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Calculate Nodes')
+        dlg.setModal(True)
+        dlg.setMinimumWidth(340)
+        form = QFormLayout(dlg)
+        form.setContentsMargins(10, 10, 10, 10)
+        form.setVerticalSpacing(6)
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        info = QLabel(
+            '<b>Parametros do grid de Nodes</b><br>'
+            'Ajuste os valores abaixo e clique em <b>Gerar nodes</b>.'
+        )
+        info.setWordWrap(True)
+        form.addRow(info)
+
+        dx_box, dx_edit = _numericEdit(self.nodesDesignDx, 0.1, 100000.0, 1, 'm', dlg)
+        form.addRow('Espacamento X (dx):', dx_box)
+
+        dy_box, dy_edit = _numericEdit(self.nodesDesignDy, 0.1, 100000.0, 1, 'm', dlg)
+        form.addRow('Espacamento Y (dy):', dy_box)
+
+        az_box, az_edit = _numericEdit(self.nodesDesignAzimuth, 0.0, 359.9, 1, 'deg', dlg)
+        form.addRow('Azimute:', az_box)
+
+        line_box, line_edit = _numericEdit(self.nodesDesignStartLine, 1, 999999, 0, None, dlg)
+        form.addRow('Primeira linha (L):', line_box)
+
+        station_box, station_edit = _numericEdit(self.nodesDesignStartStation, 1, 999999, 0, None, dlg)
+        form.addRow('Primeiro node (S):', station_box)
+
+        stagger = QCheckBox('Alternar nodes entre linhas (dx/2)', dlg)
+        stagger.setChecked(self.nodesDesignStagger)
+        form.addRow('Padrao:', stagger)
+
+        include_boundary = QCheckBox('Incluir pontos sobre a borda do poligono', dlg)
+        include_boundary.setChecked(self.nodesIncludeBoundary)
+        form.addRow('Borda:', include_boundary)
+
+        output_edit = QLineEdit(self.nodesOutputFilename, dlg)
+        output_edit.setPlaceholderText('nodes.txt')
+        form.addRow('Arquivo de saida:', output_edit)
+
+        hint = QLabel(
+            'Os valores sao preenchidos diretamente, sem controles deslizantes. '
+            'O grid sera calculado usando o poligono de Nodes (pol2).', dlg)
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color: #666; padding-top: 6px;')
+        form.addRow('', hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok, parent=dlg)
+        buttons.button(QDialogButtonBox.Ok).setText('Gerar nodes')
+        buttons.button(QDialogButtonBox.Cancel).setText('Cancelar')
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow('', buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+
+        filename = os.path.basename(output_edit.text().strip())
+        if not filename:
+            filename = 'nodes.txt'
+        if not filename.lower().endswith('.txt'):
+            filename += '.txt'
+
+        try:
+            dx = _readNumericEdit(dx_edit, 0.1, 100000.0)
+            dy = _readNumericEdit(dy_edit, 0.1, 100000.0)
+            azimuth = _readNumericEdit(az_edit, 0.0, 359.9)
+            start_line = _readNumericEdit(line_edit, 1, 999999, integer=True)
+            start_station = _readNumericEdit(station_edit, 1, 999999, integer=True)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Calculate Nodes', str(exc))
+            return None
+
+        return {
+            'dx': dx,
+            'dy': dy,
+            'azimuth': azimuth,
+            'start_line': start_line,
+            'start_station': start_station,
+            'stagger': stagger.isChecked(),
+            'include_boundary': include_boundary.isChecked(),
+            'output_filename': filename,
+        }
+
     def designNodesGrid(self):
         title = 'Design Nodes'
+
+        params = self._showNodesDesignDialog()
+        if params is None:
+            return
+
+        # Keep the consolidated dialog and the existing Nodes Grid (Design)
+        # menu in sync: values chosen here become the new persisted defaults.
+        self.nodesDesignDx = params['dx']
+        self.nodesDesignDy = params['dy']
+        self.nodesDesignAzimuth = params['azimuth']
+        self.nodesDesignStartLine = params['start_line']
+        self.nodesDesignStartStation = params['start_station']
+        self.nodesDesignStagger = params['stagger']
+        self.nodesIncludeBoundary = params['include_boundary']
+        self.nodesOutputFilename = params['output_filename']
+        self._saveParams()
+
         poly_geom = self._loadPolygonForDesign('pol2', 'nodes', title)
         if poly_geom is None:
             return
 
-        # dx/dy/azimuth/start_line/start_station/stagger/include_boundary/
-        # output filename are all persisted preferences now (Design >
-        # Nodes Grid (Design)) instead of asked every run -- change them
-        # there if needed before running this.
-        dx = self.nodesDesignDx
-        dy = self.nodesDesignDy
-        azimuth = self.nodesDesignAzimuth
-        start_line = self.nodesDesignStartLine
-        start_station = self.nodesDesignStartStation
-        include_boundary = self.nodesIncludeBoundary
-        stagger_positions = 2 if self.nodesDesignStagger else 1
+        dx = params['dx']
+        dy = params['dy']
+        azimuth = params['azimuth']
+        start_line = params['start_line']
+        start_station = params['start_station']
+        include_boundary = params['include_boundary']
+        stagger_positions = 2 if params['stagger'] else 1
 
         rows = self._computeGridPoints(poly_geom, dx, dy, azimuth, start_line, start_station,
             include_boundary, title, "Gerando grid de nodes...", stagger_positions=stagger_positions)
@@ -8364,15 +8516,8 @@ class MainWindow(QMainWindow):
             % (len(rows), n_lines_out, path, gpkg_note))
 
     def designShotsGrid(self):
-        """ Generate Shots (+ the derived Sail Lines) -- runs the actual
-        grid/sail computation and file writing in a background thread
-        (ShotsSailGenWorker) so the app doesn't freeze while working
-        through a big (100k+ candidate) grid; see _onShotsSailGen*
-        below for what happens once it's done. Neither shots nor sail
-        are turned on/painted automatically when ready -- Gallotti
-        asked for that explicitly, so the user's own View checkboxes
-        (Layers > shots / sail) are what decide when to actually plot
-        them, whenever they want. """
+        """Generate Shots (+ Sail Lines) using one parameter dialog, then
+        run the actual grid/sail computation in the background thread."""
         title = 'Design Shots'
 
         if self._shotsSailGenWorker is not None and self._shotsSailGenWorker.isRunning():
@@ -8380,25 +8525,107 @@ class MainWindow(QMainWindow):
                 "Ja existe uma geracao de shots/sail em andamento em segundo plano.")
             return
 
-        # boundary polygon (loaded polshot vs expanded halo), dx/dy/
-        # azimuth/start_line/start_station/n_sources/include_boundary/
-        # output filename are all persisted preferences now (Design >
-        # Shots Grid (Design)) instead of asked every run -- change them
-        # there if needed before running this.
+        # One window for all parameters, matching the Shooting Diagram UX.
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Calculate Shots')
+        dlg.setModal(True)
+        dlg.setMinimumWidth(340)
+        form = QFormLayout(dlg)
+        form.setContentsMargins(10, 10, 10, 10)
+        form.setVerticalSpacing(6)
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        info = QLabel(
+            '<b>Parametros do grid de Shots</b><br>'
+            'Ajuste os valores abaixo e clique em <b>Gerar shots</b>. '
+            'As Sail Lines serao calculadas automaticamente.'
+        )
+        info.setWordWrap(True)
+        form.addRow(info)
+
+        dx_box, dx_edit = _numericEdit(self.shotsDesignDx, 0.1, 100000.0, 1, 'm', dlg)
+        form.addRow('Espacamento X (dx):', dx_box)
+
+        dy_box, dy_edit = _numericEdit(self.shotsDesignDy, 0.1, 100000.0, 1, 'm', dlg)
+        form.addRow('Espacamento Y (dy):', dy_box)
+
+        az_box, az_edit = _numericEdit(self.shotsDesignAzimuth, 0.0, 359.9, 1, 'deg', dlg)
+        form.addRow('Azimute:', az_box)
+
+        start_line_box, start_line_edit = _numericEdit(self.shotsDesignStartLine, 1, 999999, 0, None, dlg)
+        form.addRow('Primeira linha (L):', start_line_box)
+
+        start_station_box, start_station_edit = _numericEdit(self.shotsDesignStartStation, 1, 999999, 0, None, dlg)
+        form.addRow('Primeiro shot (S):', start_station_box)
+
+        sources_box, sources_edit = _numericEdit(self.shotsDesignNSources, 1, 6, 0, None, dlg)
+        form.addRow('Numero de fontes:', sources_box)
+
+        boundary_cb = QCheckBox('Incluir pontos sobre a borda do poligono', dlg)
+        boundary_cb.setChecked(self.shotsIncludeBoundary)
+        form.addRow('Borda:', boundary_cb)
+
+        halo_cb = QCheckBox('Usar poligono expandido (Halo)', dlg)
+        halo_cb.setChecked(self.shotsDesignUseHalo)
+        form.addRow('Poligono:', halo_cb)
+
+        filename_edit = QLineEdit(self.shotsOutputFilename, dlg)
+        form.addRow('Arquivo de saida:', filename_edit)
+
+        hint = QLabel(
+            '1 fonte = sem flip-flop | 2 = flip-flop | 3 = flip-flap-flop | ate 6 fontes.'
+        )
+        hint.setWordWrap(True)
+        form.addRow(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok, parent=dlg)
+        buttons.button(QDialogButtonBox.Ok).setText('Gerar shots')
+        buttons.button(QDialogButtonBox.Cancel).setText('Cancelar')
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        try:
+            dx = _readNumericEdit(dx_edit, 0.1, 100000.0)
+            dy = _readNumericEdit(dy_edit, 0.1, 100000.0)
+            azimuth = _readNumericEdit(az_edit, 0.0, 359.9)
+            start_line = _readNumericEdit(start_line_edit, 1, 999999, integer=True)
+            start_station = _readNumericEdit(start_station_edit, 1, 999999, integer=True)
+            n_sources = _readNumericEdit(sources_edit, 1, 6, integer=True)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Calculate Shots', str(exc))
+            return
+        include_boundary = boundary_cb.isChecked()
+        use_halo = halo_cb.isChecked()
+        output_name = os.path.basename(filename_edit.text().strip())
+        if not output_name:
+            output_name = 'shots.txt'
+        if not output_name.lower().endswith('.txt'):
+            output_name += '.txt'
+
+        # Persist exactly what was used, so the Design > Shots Grid settings
+        # and subsequent reports/diagrams remain synchronized.
+        self.shotsDesignDx = dx
+        self.shotsDesignDy = dy
+        self.shotsDesignAzimuth = azimuth
+        self.shotsDesignStartLine = start_line
+        self.shotsDesignStartStation = start_station
+        self.shotsDesignNSources = n_sources
+        self.shotsIncludeBoundary = include_boundary
+        self.shotsDesignUseHalo = use_halo
+        self.shotsOutputFilename = output_name
+        self._saveParams()
+
         if self.shotsDesignUseHalo:
             poly_geom = self._loadPolygonForDesign('halo', 'Halo', title)
         else:
             poly_geom = self._loadPolygonForDesign('polshot', 'shots', title)
         if poly_geom is None:
             return
-
-        dx = self.shotsDesignDx
-        dy = self.shotsDesignDy
-        azimuth = self.shotsDesignAzimuth
-        start_line = self.shotsDesignStartLine
-        start_station = self.shotsDesignStartStation
-        include_boundary = self.shotsIncludeBoundary
-        n_sources = self.shotsDesignNSources
 
         dims = _gridDims(poly_geom, dx, dy, azimuth)
         if dims is None:
@@ -8413,10 +8640,6 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
-        # stashed for _onShotsSailGenFinished, which runs later (once the
-        # background thread is done) and needs these to build the same
-        # summary message/persisted-preference updates the old
-        # synchronous version did right here
         self._shotsGenContext = {
             'title': title, 'dx': dx, 'dy': dy, 'azimuth': azimuth, 'n_sources': n_sources,
         }
@@ -8588,38 +8811,66 @@ class MainWindow(QMainWindow):
         # _syncShotsDesignDefaults() -- instead of a fixed hardcoded
         # value, so the diagram starts from the real current shots
         # setup and the user only needs to change what's different.
-        n_sources, okN = QInputDialog.getInt(self, title,
-            "Number of vessel sources:\n"
-            "1 = no flip-flop -- 2 = flip-flop -- 3 = flip-flap-flop -- up to 6",
-            self.shotsDesignNSources, 1, 6, 1)
-        if not okN:
+        # Todos os parametros do diagrama sao preenchidos diretamente,
+        # sem sliders nem botoes +/- . As unidades ficam fora da caixa.
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setModal(True)
+        dlg.setMinimumWidth(340)
+        form = QFormLayout(dlg)
+        form.setContentsMargins(10, 10, 10, 10)
+        form.setVerticalSpacing(6)
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+        def add_numeric_row(label, value, minimum, maximum, decimals=0, unit=None):
+            box, edit = _numericEdit(value, minimum, maximum, decimals, unit, dlg)
+            form.addRow(label, box)
+            return edit
+
+        n_sources_edit = add_numeric_row(
+            'Numero de fontes:', self.shotsDesignNSources, 1, 6, 0)
+        n_sources_edit.setToolTip('1 = sem flip-flop | 2 = flip-flop | 3 = flip-flap-flop | ate 6')
+
+        dx_edit = add_numeric_row(
+            'Intervalo de tiro:', self.shotsDesignDx, 0.1, 100000.0, 1, 'm')
+
+        dy_edit = add_numeric_row(
+            'Espacamento entre linhas:', self.shotsDesignDy, 0.1, 100000.0, 1, 'm')
+
+        passes_edit = add_numeric_row(
+            'Numero de passadas:', 6, 1, 50, 0)
+
+        extent_edit = add_numeric_row(
+            'Extensao ao longo da linha:', 250.0, 1.0, 1000000.0, 1, 'm')
+
+        speed_edit = add_numeric_row(
+            'Velocidade media do navio:', 4.5, 0.1, 30.0, 2, 'kn')
+
+        hint = QLabel(
+            'Ajuste os valores acima e clique em Gerar. O diagrama e o Blending serao recalculados.')
+        hint.setWordWrap(True)
+        form.addRow('', hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok, parent=dlg)
+        buttons.button(QDialogButtonBox.Ok).setText('Gerar diagrama')
+        buttons.button(QDialogButtonBox.Cancel).setText('Cancelar')
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow('', buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
             return
 
-        dx, ok1 = QInputDialog.getDouble(self, title,
-            "Shot interval - spacing between shots of the same source, along the line (m):",
-            self.shotsDesignDx, 0.1, 100000.0, 1)
-        if not ok1:
-            return
-
-        dy, ok2 = QInputDialog.getDouble(self, title,
-            "Spacing between shot lines (m):", self.shotsDesignDy, 0.1, 100000.0, 1)
-        if not ok2:
-            return
-
-        n_passes, ok3 = QInputDialog.getInt(self, title,
-            "Number of vessel passes to show in the diagram:", 6, 1, 50, 1)
-        if not ok3:
-            return
-
-        along_extent, ok4 = QInputDialog.getDouble(self, title,
-            "Along-line extent to show (m):", 250.0, 1.0, 1000000.0, 1)
-        if not ok4:
-            return
-
-        speed_kn, ok5 = QInputDialog.getDouble(self, title,
-            "Average vessel speed (knots) -- used to compute Blending:",
-            4.5, 0.1, 30.0, 2)
-        if not ok5:
+        try:
+            n_sources = _readNumericEdit(n_sources_edit, 1, 6, integer=True)
+            dx = _readNumericEdit(dx_edit, 0.1, 100000.0)
+            dy = _readNumericEdit(dy_edit, 0.1, 100000.0)
+            n_passes = _readNumericEdit(passes_edit, 1, 50, integer=True)
+            along_extent = _readNumericEdit(extent_edit, 1.0, 1000000.0)
+            speed_kn = _readNumericEdit(speed_edit, 0.1, 30.0)
+        except ValueError as exc:
+            QMessageBox.warning(self, title, str(exc))
             return
 
         pop = dx / n_sources
@@ -9388,16 +9639,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, title, "Survey Report saved to:\n%s" % path)
 
     def computeFoldMap(self):
-        """ Compute a fold map (CMP bin coverage) from the 'nodes' (receivers)
-        and 'shots' (sources) layers, and display it as a colored grid.
-
-        Bin size default: aligned with NODESQC's _computeFold, which uses
-        half the (real or estimated) Shots spacing -- dx/2, dy/2 -- as its
-        automatic bin size, instead of an arbitrary fixed number. Here the
-        two are averaged into a single suggested value (this app uses one
-        square bin_size, not separate bin_x/bin_y), pre-filled into the
-        same dialog as before -- still just as editable, so nothing about
-        the workflow itself changes, only the number shown by default. """
+        """Compute the Fold Map using a single parameter dialog."""
 
         default_bin_size = 100.0
         shots_layer = next((x for x in lay if x.name() == 'shots'), None)
@@ -9409,19 +9651,53 @@ class MainWindow(QMainWindow):
                 avg_candidate = sum(candidates) / len(candidates)
                 default_bin_size = min(max(avg_candidate, 1.0), 100000.0)
 
-        bin_size, ok1 = QInputDialog.getDouble(self, "Fold Map",
-            "Tamanho do bin (m):", default_bin_size, 1.0, 100000.0, 1)
-        if not ok1:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Fold Map")
+        dialog.setMinimumWidth(340)
+        form = QFormLayout(dialog)
+        form.setContentsMargins(10, 10, 10, 10)
+        form.setVerticalSpacing(6)
+
+        info = QLabel(
+            "<b>Parametros do Fold Map</b><br>"
+            "Ajuste os valores abaixo e clique em <b>Calcular Fold</b>."
+        )
+        info.setWordWrap(True)
+        form.addRow(info)
+
+        # Campos numericos simples (sem sliders), para permitir o preenchimento direto.
+        bin_box, bin_edit = _numericEdit(default_bin_size, 1.0, 100000.0, 1, 'm', dialog)
+        form.addRow('Tamanho do bin:', bin_box)
+
+        min_box, min_edit = _numericEdit(0.0, 0.0, 1000000.0, 1, 'm', dialog)
+        form.addRow('Offset minimo:', min_box)
+
+        max_box, max_edit = _numericEdit(6000.0, 0.0, 1000000.0, 1, 'm', dialog)
+        form.addRow('Offset maximo:', max_box)
+
+        hint = QLabel(
+            "O tamanho do bin e sugerido automaticamente a partir do espacamento "
+            "dos shots, mas pode ser ajustado manualmente.")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=dialog)
+        buttons.button(QDialogButtonBox.Ok).setText('Calcular Fold')
+        buttons.button(QDialogButtonBox.Cancel).setText('Cancelar')
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+
+        if dialog.exec_() != QDialog.Accepted:
             return
 
-        min_offset, ok2 = QInputDialog.getDouble(self, "Fold Map",
-            "Offset minimo (m):", 0.0, 0.0, 1000000.0, 1)
-        if not ok2:
-            return
-
-        max_offset, ok3 = QInputDialog.getDouble(self, "Fold Map",
-            "Offset maximo (m):", 6000.0, 0.0, 1000000.0, 1)
-        if not ok3:
+        try:
+            bin_size = _readNumericEdit(bin_edit, 1.0, 100000.0)
+            min_offset = _readNumericEdit(min_edit, 0.0, 1000000.0)
+            max_offset = _readNumericEdit(max_edit, 0.0, 1000000.0)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Fold Map', str(exc))
             return
 
         if min_offset >= max_offset:
