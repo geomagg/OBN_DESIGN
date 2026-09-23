@@ -62,25 +62,85 @@ class infoTool(QgsMapToolIdentify):
                                        self.TopDownStopAtFirst,
                                        self.VectorLayer)
 
-        if len(found_features) > 0:
-            layer = found_features[0].mLayer
-            feature = found_features[0].mFeature
-            geometry = feature.geometry()
-            info = []
-            line = feature.attribute("L")
-            station = feature.attribute("S")
-            print("Line:", line)
-            print("Station:", station)
+        if not found_features:
+            # Keep the Info tool useful even when the point is very small
+            # on screen: report the map position clicked instead of showing
+            # an empty dialog.
+            point = self.toMapCoordinates(event.pos())
+            QMessageBox.information(
+                self.windows, "Info",
+                "Nenhuma feicao encontrada.\n\nX/Y clicado: %0.3f, %0.3f" %
+                (point.x(), point.y()))
+            return
 
-            info.append("Line/Station: %s, %s" % (line, station))
+        layer = found_features[0].mLayer
+        feature = found_features[0].mFeature
+        geometry = feature.geometry()
+        info = []
 
-            X = geometry.asPoint().x()
-            Y = geometry.asPoint().y()
-            info.append("X/Y: %0.1f, %0.1f" % (X, Y))
+        # Older OBN layers use L/S.  UKOOA/SPS layers use line/sequence.
+        # Do NOT call feature.attribute("L") blindly: QGIS raises KeyError
+        # when the field does not exist.  Look up the field name first,
+        # case-insensitively, so Info also works with imported layers.
+        field_names = [f.name() for f in layer.fields()]
+        field_map = {name.lower(): name for name in field_names}
 
-            QMessageBox.information(self.windows,
-                                    "Line & Station",
-                                    "\n".join(info))
+        def _attr(*names):
+            for name in names:
+                real_name = field_map.get(name.lower())
+                if real_name is not None:
+                    try:
+                        value = feature.attribute(real_name)
+                    except (KeyError, IndexError, ValueError):
+                        continue
+                    if value not in (None, ""):
+                        return value
+            return None
+
+        line = _attr("L", "line")
+        station = _attr("S", "station", "sequence")
+
+        point_id = _attr("point_id")
+        record = _attr("record")
+        elev = _attr("elev")
+        code = _attr("code")
+
+        if line not in (None, "", None) or station not in (None, "", None):
+            info.append("Line/Sequence: %s, %s" % (line, station))
+        if point_id not in (None, "", None):
+            info.append("Point ID: %s" % point_id)
+        if record not in (None, "", None):
+            info.append("Record: %s" % record)
+
+        if geometry and not geometry.isEmpty():
+            point = geometry.asPoint()
+            X = point.x()
+            Y = point.y()
+        else:
+            X = _attr("x_ukooa", "X")
+            Y = _attr("y_ukooa", "Y")
+
+        if X not in (None, "", None) and Y not in (None, "", None):
+            try:
+                info.append("X/Y: %0.3f, %0.3f" % (float(X), float(Y)))
+            except (TypeError, ValueError):
+                info.append("X/Y: %s, %s" % (X, Y))
+
+        if elev not in (None, "", None):
+            info.append("Elevation: %s" % elev)
+        if code not in (None, "", None):
+            info.append("Code: %s" % code)
+
+        # Always show the raw UKOOA record when available; this makes it
+        # possible to verify the imported fields without opening the table.
+        raw = _attr("raw")
+        if raw not in (None, "", None):
+            info.append("Raw: %s" % raw)
+
+        if not info:
+            info.append("Feicao encontrada, mas sem atributos exibiveis.")
+
+        QMessageBox.information(self.windows, "Point Info", "\n".join(info))
 
 
 class RectSelectTool(QgsMapToolEmitPoint):

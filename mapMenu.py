@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QFormLayout, QDoubleSpinBox, QToolButton, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
 from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap,
                           QPainter, QPen, QBrush, QPolygonF, QDoubleValidator, QIntValidator)
-from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent
+from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent, QVariant
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand,
@@ -20,7 +20,7 @@ from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRast
                        QgsSpatialIndex,QgsRectangle,QgsFeature,QgsGeometry,QgsFeatureRequest,
                        QgsFillSymbol,QgsRendererRange,QgsGraduatedSymbolRenderer,
                        QgsSimpleFillSymbolLayer,QgsLineSymbol,
-                       QgsCoordinateReferenceSystem,
+                       QgsCoordinateReferenceSystem, QgsField,
                        QgsVectorFileWriter,
                        QgsWkbTypes)
 from map_tool import ConnectTool
@@ -2153,6 +2153,184 @@ class VesselSimulationDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    def loadUKOOA(self, record_type=None):
+        """Load an SPS/UKOOA file.
+
+        The receiver file supplied for development is SPS2.1 and uses R
+        records in the form::
+
+            R line station point_id  ... elevation X Y residual
+
+        For R records the fixed SPS2.1 fields used by this application are
+        preserved as attributes (line, sequence/station, point_id, static,
+        code, elevation, X, Y and residual).  S records are also accepted;
+        their tokens are preserved and a coordinate triplet is taken from
+        the final numeric coordinate fields when possible.  No line number
+        or sequence information is thrown away.
+        """
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Open UKOOA / SPS file', self.input_dir,
+            'UKOOA / SPS files (*.rps *.sps *.ukooa *.ukn *.txt);;All files (*)',
+            options=QFileDialog.DontUseNativeDialog)
+        if not path:
+            return
+
+        receiver_rows = []
+        source_rows = []
+        header = []
+        try:
+            with open(path, 'r', encoding='latin-1', errors='replace') as f:
+                for raw in f:
+                    line = raw.rstrip('\r\n')
+                    if not line:
+                        continue
+                    if line.startswith('H'):
+                        header.append(line)
+                        continue
+                    rec = line[:1].upper()
+                    if rec not in ('R', 'S'):
+                        continue
+                    if record_type is not None and rec != record_type:
+                        continue
+                    parts = line.split()
+                    if rec == 'R' and len(parts) >= 10:
+                        # SPS2.1 R record as present in the supplied file:
+                        # R, receiver line, receiver sequence, point id,
+                        # static, code, elevation, X, Y, residual.
+                        try:
+                            row = {
+                                'record': 'R',
+                                'line': float(parts[1]),
+                                'sequence': float(parts[2]),
+                                'point_id': parts[3],
+                                'static': float(parts[4]),
+                                'code': parts[5],
+                                'elev': float(parts[6]),
+                                'x': float(parts[7]),
+                                'y': float(parts[8]),
+                                'residual': float(parts[9]),
+                                'raw': line,
+                            }
+                            receiver_rows.append(row)
+                        except (ValueError, IndexError):
+                            continue
+                    elif rec == 'S':
+                        # Keep the complete source record.  SPS source
+                        # layouts vary in optional fields, so locate the
+                        # coordinate pair conservatively from the numeric
+                        # tail instead of inventing a field layout.
+                        nums = []
+                        for i, tok in enumerate(parts[1:], 1):
+                            try:
+                                nums.append((i, float(tok)))
+                            except ValueError:
+                                pass
+                        if len(nums) >= 3:
+                            # In common SPS S records X/Y/Z occur as the
+                            # last coordinate triplet before optional QC
+                            # values.  Preserve all tokens regardless.
+                            x_i, x_v = nums[-3]
+                            y_i, y_v = nums[-2]
+                            z_i, z_v = nums[-1]
+                            try:
+                                line_no = float(parts[1])
+                            except (ValueError, IndexError):
+                                line_no = 0.0
+                            try:
+                                seq_no = float(parts[2])
+                            except (ValueError, IndexError):
+                                seq_no = 0.0
+                            source_rows.append({
+                                'record': 'S',
+                                'line': line_no,
+                                'sequence': seq_no,
+                                'point_id': parts[3] if len(parts) > 3 else '',
+                                'x': x_v,
+                                'y': y_v,
+                                'z': z_v,
+                                'raw': line,
+                            })
+        except OSError as exc:
+            QMessageBox.critical(self, 'UKOOA', 'Could not read file:\n{}'.format(exc))
+            return
+
+        if not receiver_rows and not source_rows:
+            QMessageBox.warning(self, 'UKOOA',
+                'No valid R (Receiver/Node) or S (Source/Shot) records were found.')
+            return
+
+        crs = self._crsParam()
+
+        def make_receiver_layer():
+            layer = QgsVectorLayer('Point?crs={}&field=line:double&field=sequence:double&field=point_id:string&field=static:double&field=code:string&field=elev:double&field=x_ukooa:double&field=y_ukooa:double&field=residual:double&field=record:string&field=raw:string'.format(crs), 'nodes', 'memory')
+            if not layer.isValid():
+                return None
+            provider = layer.dataProvider()
+            feats = []
+            for r in receiver_rows:
+                feat = QgsFeature(layer.fields())
+                feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(r['x'], r['y'])))
+                feat.setAttributes([r['line'], r['sequence'], r['point_id'], r['static'], r['code'], r['elev'], r['x'], r['y'], r['residual'], r['record'], r['raw']])
+                feats.append(feat)
+            provider.addFeatures(feats)
+            layer.updateExtents()
+            layer.setCustomProperty('obn_ukooa_source', path)
+            layer.setCustomProperty('obn_ukooa_format', 'SPS2.1')
+            layer.setCustomProperty('obn_ukooa_record', 'R')
+            return layer
+
+        def make_source_layer():
+            # Generic S layer.  The complete original SPS record is kept in
+            # `raw`, so later refinement of optional S fields never loses
+            # information from the source file.
+            layer = QgsVectorLayer('Point?crs={}&field=line:double&field=sequence:double&field=point_id:string&field=x_ukooa:double&field=y_ukooa:double&field=z_ukooa:double&field=record:string&field=raw:string'.format(crs), 'shots', 'memory')
+            if not layer.isValid():
+                return None
+            provider = layer.dataProvider()
+            feats = []
+            for r in source_rows:
+                feat = QgsFeature(layer.fields())
+                feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(r['x'], r['y'])))
+                feat.setAttributes([r['line'], r['sequence'], r['point_id'], r['x'], r['y'], r['z'], r['record'], r['raw']])
+                feats.append(feat)
+            provider.addFeatures(feats)
+            layer.updateExtents()
+            layer.setCustomProperty('obn_ukooa_source', path)
+            layer.setCustomProperty('obn_ukooa_format', 'SPS')
+            layer.setCustomProperty('obn_ukooa_record', 'S')
+            return layer
+
+        loaded = []
+        if receiver_rows:
+            layer = make_receiver_layer()
+            if layer:
+                self.replaceLayerInLay('nodes', layer)
+                self.actShowNodesLayer.setChecked(True)
+                self._resolveNodesGeometry('UKOOA / SPS R RECORDS LOADED')
+                loaded.append('Nodes: {}'.format(len(receiver_rows)))
+
+        if source_rows:
+            layer = make_source_layer()
+            if layer:
+                self.replaceLayerInLay('shots', layer)
+                self.actShowShotsLayer.setChecked(True)
+                self._resolveShotsGeometry('UKOOA / SPS S RECORDS LOADED')
+                loaded.append('Shots: {}'.format(len(source_rows)))
+
+        self.input_dir = os.path.dirname(path)
+        self.showVisibleMapLayers()
+        self._saveParams()
+
+        hdr = '\n'.join(header)
+        crs_info = 'CRS usado pela camada: {}'.format(self.projectCRS)
+        if any('H18' in h and 'UTM' in h.upper() for h in header):
+            zones = [h for h in header if h.startswith('H19')]
+            if zones:
+                crs_info += ' (arquivo UKOOA informa UTM {})'.format(zones[0].split()[-1].rstrip(';'))
+        QMessageBox.information(self, 'UKOOA / SPS carregado',
+            '{}\n\n{}\n\nLine/sequence e os demais campos lidos foram preservados como atributos.\n\n{}'.format(
+                '\n'.join(loaded), crs_info, os.path.basename(path)))
+
     def __init__(self):
         QMainWindow.__init__(self)
         self.setWindowTitle("OBN Design v%s" % APP_VERSION)
@@ -2957,6 +3135,22 @@ class MainWindow(QMainWindow):
 
         layerMenu.addMenu(typeMenu2)
         readAct10.triggered.connect(self.rasterBathymetry)
+
+        # SPS / UKOOA: choose explicitly what the file contains.
+        # Nodes (R) and Shots (S) are separate load paths.
+        ukooaMenu = QMenu('UKOOA', self)
+
+        ukooaNodesAct = QAction(QIcon(":/icons/nodes.png"), 'Nodes', self)
+        ukooaNodesAct.setStatusTip('Load UKOOA/SPS receiver records (R) as Nodes')
+        ukooaNodesAct.triggered.connect(lambda: self.loadUKOOA(record_type='R'))
+        ukooaMenu.addAction(ukooaNodesAct)
+
+        ukooaShotsAct = QAction(QIcon(":/icons/shots.png"), 'Shots', self)
+        ukooaShotsAct.setStatusTip('Load UKOOA/SPS source records (S) as Shots')
+        ukooaShotsAct.triggered.connect(lambda: self.loadUKOOA(record_type='S'))
+        ukooaMenu.addAction(ukooaShotsAct)
+
+        layerMenu.addMenu(ukooaMenu)
 
 
         # Edit -- select/delete/move points in the nodes/shots/sail
