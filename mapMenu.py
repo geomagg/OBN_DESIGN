@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy,
                              QTableWidget, QTableWidgetItem, QProgressBar, QComboBox,
                              QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
-                             QFormLayout, QDoubleSpinBox, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
+                             QFormLayout, QDoubleSpinBox, QToolButton, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
 from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap,
                           QPainter, QPen, QBrush, QPolygonF, QDoubleValidator, QIntValidator)
 from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent
@@ -2637,6 +2637,13 @@ class MainWindow(QMainWindow):
         legendLayout.addWidget(self.layersLegendList)
         self.layersLegendList.itemChanged.connect(self._onCanvasLegendVisibilityChanged)
         self.layersLegendList.model().rowsMoved.connect(self._onCanvasLegendOrderChanged)
+
+        # Right-click on a layer in the ACTIVE LAYERS overlay. Reuse the
+        # same Layer Preferences menus used by View > Layer Order and the
+        # same safe removal routine as the X button.
+        self.layersLegendList.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.layersLegendList.customContextMenuRequested.connect(
+            self._canvasLayersLegendContextMenu)
         self._updatingLayersLegend = False
         self._layersLegendUserPositioned = False
         self.layersLegendLabel.hide()
@@ -2833,7 +2840,7 @@ class MainWindow(QMainWindow):
         #  Layers
 
         # Shapefiles
-        layerMenu = menubar.addMenu('Layers')
+        layerMenu = menubar.addMenu('Load layers')
         typeMenu = QMenu('GeoPackage', self)
         typeMenu1 = QMenu('ascii files', self)
         typeMenu2 = QMenu('raster files', self)
@@ -3004,6 +3011,25 @@ class MainWindow(QMainWindow):
         # View
         viewMenu = menubar.addMenu('View')
 
+        # Window controls
+        self.actMaximizeWindow = QAction('Maximize Window', self)
+        self.actMaximizeWindow.setShortcut('Ctrl+Alt+M')
+        self.actMaximizeWindow.setStatusTip('Maximize the main application window')
+        self.actMaximizeWindow.triggered.connect(self.showMaximized)
+        viewMenu.addAction(self.actMaximizeWindow)
+
+        self.actIconizeWindow = QAction('Iconize Window', self)
+        self.actIconizeWindow.setShortcut('Ctrl+Alt+I')
+        self.actIconizeWindow.setStatusTip('Minimize the main application window to the taskbar')
+        self.actIconizeWindow.triggered.connect(self.showMinimized)
+        viewMenu.addAction(self.actIconizeWindow)
+
+        self.actRestoreWindow = QAction('Restore Window', self)
+        self.actRestoreWindow.setStatusTip('Restore the main application window to its previous size')
+        self.actRestoreWindow.triggered.connect(self.showNormal)
+        viewMenu.addAction(self.actRestoreWindow)
+        viewMenu.addSeparator()
+
         self.viewStatAct = QAction('View statusbar', self, checkable=True)
 #        exitAct.setShortcut('Ctrl+l')
         self.viewStatAct.setStatusTip('View statusbar')
@@ -3023,80 +3049,67 @@ class MainWindow(QMainWindow):
         self.actShowNodesLayer.setStatusTip('View nodes layer')
         self.actShowNodesLayer.setChecked(self.viewNodesLayer)
         self.actShowNodesLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowNodesLayer)
 
         self.actShowShotsLayer = QAction('View shots layer', self, checkable=True)
         self.actShowShotsLayer.setStatusTip('View shots layer')
         self.actShowShotsLayer.setChecked(self.viewShotsLayer)
         self.actShowShotsLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowShotsLayer)
 
         self.actShowSailLayer = QAction('View sail layer', self, checkable=True)
         self.actShowSailLayer.setStatusTip('View sail layer')
         self.actShowSailLayer.setChecked(self.viewSailLayer)
         self.actShowSailLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowSailLayer)
 
         self.actShowGridLayer = QAction('View grid layer', self, checkable=True)
         self.actShowGridLayer.setStatusTip('View grid layer')
         self.actShowGridLayer.setChecked(self.viewGridLayer)
         self.actShowGridLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowGridLayer)
 
 
         self.actShowPolNodeLayer = QAction('View Polnode layer', self, checkable=True)
         self.actShowPolNodeLayer.setStatusTip('View Polnode layer')
         self.actShowPolNodeLayer.setChecked(self.viewPolNodeLayer)
         self.actShowPolNodeLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowPolNodeLayer)
 
         self.actShowPolShotLayer = QAction('View Polshot layer', self, checkable=True)
         self.actShowPolShotLayer.setStatusTip('View Polshot layer')
         self.actShowPolShotLayer.setChecked(self.viewPolShotLayer)
         self.actShowPolShotLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowPolShotLayer)
 
         self.actShowHaloLayer = QAction('View Halo layer', self, checkable=True)
         self.actShowHaloLayer.setStatusTip('View Halo (expanded nodes polygon) layer')
         self.actShowHaloLayer.setChecked(self.viewHaloLayer)
         self.actShowHaloLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowHaloLayer)
 
         self.actShowRingFenceLayer = QAction('View Ring Fence layer', self, checkable=True)
         self.actShowRingFenceLayer.setStatusTip('View Ring Fence (polygon) layer')
         self.actShowRingFenceLayer.setChecked(self.viewRingFenceLayer)
         self.actShowRingFenceLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowRingFenceLayer)
 
         self.actShowObsSurfLayer = QAction('View Obstrucoes Superficie layer', self, checkable=True)
         self.actShowObsSurfLayer.setStatusTip('View surface obstructions (points) layer')
         self.actShowObsSurfLayer.setChecked(self.viewObsSurfLayer)
         self.actShowObsSurfLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowObsSurfLayer)
 
         self.actShowObsSubsurfLayer = QAction('View Obstrucoes Subsuperficie layer', self, checkable=True)
         self.actShowObsSubsurfLayer.setStatusTip('View subsurface obstructions (points or lines) layer')
         self.actShowObsSubsurfLayer.setChecked(self.viewObsSubsurfLayer)
         self.actShowObsSubsurfLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowObsSubsurfLayer)
 
         self.actShowRasterBathyLayer = QAction('View raster bathymetry layer', self, checkable=True)
         self.actShowRasterBathyLayer.setStatusTip('View raster bathymetry layer')
         self.actShowRasterBathyLayer.setChecked(self.viewRasterBathyLayer)
         self.actShowRasterBathyLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowRasterBathyLayer)
 
         self.actShowFoldLayer = QAction('View fold map layer', self, checkable=True)
         self.actShowFoldLayer.setStatusTip('View fold map layer')
         self.actShowFoldLayer.setChecked(self.viewFoldLayer)
         self.actShowFoldLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowFoldLayer)
 
         self.actShowAzimuthLayer = QAction('View azimuth map layer', self, checkable=True)
         self.actShowAzimuthLayer.setStatusTip('View azimuth map layer')
         self.actShowAzimuthLayer.setChecked(self.viewAzimuthLayer)
         self.actShowAzimuthLayer.triggered.connect(self.showLayer)
-        viewMenu.addAction(self.actShowAzimuthLayer)
 
         viewMenu.addSeparator()
         self.actLayerOrder = QAction('Layer Order...', self)
@@ -3362,13 +3375,29 @@ class MainWindow(QMainWindow):
 
         layerPreferencesMenu.addMenu(azimuthTypeMenu)
 
-        # Preferences
-        preferencesMenu = menubar.addMenu('&Preferences')
+        # Keep direct references so Layer Order can open the same preference
+        # menu for whichever layer is selected there.
+        self.layerPreferenceMenus = {
+            'nodes': nodesTypeMenu,
+            'shots': shotsTypeMenu,
+            'sail': sailTypeMenu,
+            'pol2': polNodesTypeMenu,
+            'polshot': polShotsTypeMenu,
+            'halo': haloTypeMenu,
+            'ringfence': ringFenceTypeMenu,
+            'obs_surf': obsSurfTypeMenu,
+            'obs_subsurf': obsSubsurfTypeMenu,
+            'fold_map': foldTypeMenu,
+            'azimuth_map': azimuthTypeMenu,
+        }
+
+        # Background color lives directly under View. The old top-level
+        # Preferences menu is intentionally removed.
         colorAct = QAction(QIcon(":/icons/backgroundcolor.png"), 'Background color', self)
         colorAct.setShortcut('Ctrl+w')
         colorAct.setStatusTip('Background color')
-        preferencesMenu.addAction(colorAct)
         colorAct.triggered.connect(self.colorDialog)
+        viewMenu.addAction(colorAct)
 
         # "Data directory (input)" and "Output directory" both moved to
         # the File menu (see above).
@@ -3489,13 +3518,6 @@ class MainWindow(QMainWindow):
             'source vessel shooting, with the max-offset recovery rule (see Simulation Parameters below)')
         computationsMenu.addAction(self.vesselSimAct)
         self.vesselSimAct.triggered.connect(self.showVesselSimulation)
-
-        # Simulation Parameters -- opens a single editable dialog, like
-        # Nodes / Shots / Fold Map, rather than a submenu.
-        self.simParamsAct = QAction('Simulation Parameters...', self)
-        self.simParamsAct.setStatusTip('Editar todos os parametros usados pela simulacao dos navios')
-        computationsMenu.addAction(self.simParamsAct)
-        self.simParamsAct.triggered.connect(self.setSimParameters)
 
         # Design
         designMenu = menubar.addMenu('&Design')
@@ -3649,22 +3671,6 @@ class MainWindow(QMainWindow):
             'taken directly from the survey\'s own Design parameters')
         loadDesignMenu.addAction(loadAllGpkgAct)
         loadAllGpkgAct.triggered.connect(self.loadAllDesignLayersFromGpkg)
-        loadDesignMenu.addSeparator()
-
-        loadNodesGpkgAct = QAction('Nodes...', self)
-        loadNodesGpkgAct.setStatusTip('Load a previously generated Nodes Grid from its GPKG copy (output_dir/GPKG)')
-        loadDesignMenu.addAction(loadNodesGpkgAct)
-        loadNodesGpkgAct.triggered.connect(lambda: self.loadDesignLayerFromGpkg('nodes', 'Nodes'))
-
-        loadShotsGpkgAct = QAction('Shots...', self)
-        loadShotsGpkgAct.setStatusTip('Load a previously generated Shots Grid from its GPKG copy (output_dir/GPKG)')
-        loadDesignMenu.addAction(loadShotsGpkgAct)
-        loadShotsGpkgAct.triggered.connect(lambda: self.loadDesignLayerFromGpkg('shots', 'Shots'))
-
-        loadSailGpkgAct = QAction('Sail Lines...', self)
-        loadSailGpkgAct.setStatusTip('Load a previously generated Sail Lines from its GPKG copy (output_dir/GPKG)')
-        loadDesignMenu.addAction(loadSailGpkgAct)
-        loadSailGpkgAct.triggered.connect(lambda: self.loadDesignLayerFromGpkg('sail', 'Sail Lines'))
 
         designMenu.addMenu(loadDesignMenu)
 
@@ -3673,6 +3679,13 @@ class MainWindow(QMainWindow):
             'one editable dialog, instead of opening each Design submenu item one by one')
         designMenu.addAction(checkDesignParamsAct)
         checkDesignParamsAct.triggered.connect(self.checkDesignParameters)
+
+        # Reposition Design so it appears immediately after Load layers.
+        # The menu is built here because its actions depend on objects
+        # created later in initUI, but its visible position is controlled
+        # independently on the menu bar.
+        menubar.removeAction(designMenu.menuAction())
+        menubar.insertAction(editMenu.menuAction(), designMenu.menuAction())
 
         # Help
         helpMenu = menubar.addMenu('&Help')
@@ -3867,6 +3880,23 @@ class MainWindow(QMainWindow):
         # created earlier) -- just also on the toolbar for one-click
         # access, keeping menu/toolbar/shortcut all in sync.
         self.toolbar.addAction(self.actionCalcSurveyReport)
+
+        # Window controls -- added at the END of the main toolbar so they
+        # remain visible even when the toolbar is crowded.
+        self.toolbar.addSeparator()
+        self.toolbarMaximizeButton = QToolButton()
+        self.toolbarMaximizeButton.setText("MAX")
+        self.toolbarMaximizeButton.setToolTip("Maximize Window")
+        self.toolbarMaximizeButton.setFixedSize(42, 28)
+        self.toolbarMaximizeButton.clicked.connect(self.showMaximized)
+        self.toolbar.addWidget(self.toolbarMaximizeButton)
+
+        self.toolbarMinimizeButton = QToolButton()
+        self.toolbarMinimizeButton.setText("MIN")
+        self.toolbarMinimizeButton.setToolTip("Minimize Window")
+        self.toolbarMinimizeButton.setFixedSize(42, 28)
+        self.toolbarMinimizeButton.clicked.connect(self.showMinimized)
+        self.toolbar.addWidget(self.toolbarMinimizeButton)
 
         # Same QAction objects as View > Take Snapshot / Manage
         # Snapshots... above -- camera.png / rolo.png.
@@ -4300,6 +4330,31 @@ class MainWindow(QMainWindow):
 
         vbox.addWidget(listWidget)
 
+        # Right-click on a layer row opens its Layer Preferences. The row
+        # under the mouse becomes the current selection first, so the user
+        # can directly configure that layer without using the button below.
+        listWidget.setContextMenuPolicy(Qt.CustomContextMenu)
+
+        def _layerOrderContextMenu(pos):
+            item = listWidget.itemAt(pos)
+            if item is None:
+                return
+            listWidget.setCurrentItem(item)
+            key = item.data(Qt.UserRole)
+            menu = getattr(self, 'layerPreferenceMenus', {}).get(key)
+            if menu is None:
+                return
+            context = QMenu(listWidget)
+            prefAction = context.addAction('Layer Preferences...')
+            removeAction = context.addAction('Remove Layer')
+            chosen = context.exec_(listWidget.viewport().mapToGlobal(pos))
+            if chosen == prefAction:
+                menu.exec_(listWidget.viewport().mapToGlobal(pos))
+            elif chosen == removeAction:
+                _removeSelected()
+
+        listWidget.customContextMenuRequested.connect(_layerOrderContextMenu)
+
         # Explicit movement controls are easier to use than drag-and-drop,
         # especially with long layer names or a touchpad.
         moveRow = QHBoxLayout()
@@ -4310,6 +4365,14 @@ class MainWindow(QMainWindow):
         for btn in (topBtn, upBtn, downBtn, bottomBtn):
             moveRow.addWidget(btn)
         vbox.addLayout(moveRow)
+
+        # Preferences for the currently selected layer.  This keeps all
+        # layer styling controls in one place while reusing the exact same
+        # actions from the main Layer Preferences menu.
+        prefBtn = QPushButton("Layer Preferences...")
+        prefBtn.setEnabled(False)
+        prefBtn.setToolTip("Abrir as preferencias da camada selecionada")
+        vbox.addWidget(prefBtn)
 
         actionRow = QHBoxLayout()
         resetBtn = QPushButton("Reset Order")
@@ -4332,14 +4395,33 @@ class MainWindow(QMainWindow):
             item = listWidget.currentItem()
             return listWidget.row(item) if item is not None else -1
 
+        def _selectedKey():
+            item = listWidget.currentItem()
+            return item.data(Qt.UserRole) if item is not None else None
+
         def _refreshStatus():
             row = _selectedRow()
+            key = _selectedKey()
+            prefBtn.setEnabled(bool(key in getattr(self, 'layerPreferenceMenus', {})))
             if row >= 0:
                 statusLabel.setText(
                     "TOP  |  %d/%d  |  %s" %
                     (row + 1, listWidget.count(), listWidget.item(row).text()))
             else:
                 statusLabel.setText("Selecione uma camada para mover ou remover.")
+
+        def _openSelectedPreferences():
+            key = _selectedKey()
+            menu = getattr(self, 'layerPreferenceMenus', {}).get(key)
+            if menu is None:
+                QMessageBox.information(dlg, "Layer Preferences",
+                    "Nao ha preferencias de estilo configuradas para esta camada.")
+                return
+            prefBtn.setDown(True)
+            menu.exec_(prefBtn.mapToGlobal(prefBtn.rect().bottomLeft()))
+            prefBtn.setDown(False)
+
+        prefBtn.clicked.connect(_openSelectedPreferences)
 
         def _moveSelected(target_row):
             row = _selectedRow()
@@ -5739,7 +5821,7 @@ class MainWindow(QMainWindow):
         vbox.addWidget(buttons)
 
         if dlg.exec_() != QDialog.Accepted:
-            return
+            return False
 
         try:
             self.nodesDesignDx = _readNumericEdit(nodesDx, 0.1, 100000.0)
@@ -6097,7 +6179,9 @@ class MainWindow(QMainWindow):
             self._saveParams()
 
     def setSimParameters(self):
-        """Edit all Vessel Operations Simulation parameters in one dialog."""
+        """Edit all Vessel Operations Simulation parameters in one dialog.
+        Returns True when the user confirms, False on Cancel.
+        """
         dlg = QDialog(self)
         dlg.setWindowTitle("Simulation Parameters")
         dlg.setModal(True)
@@ -6151,6 +6235,7 @@ class MainWindow(QMainWindow):
         self.surveyMaxOffset = max_offset
         self.simMaxSoakHours = max_soak
         self._saveParams()
+        return True
 
     def setSimObnSpeed(self):
         val, ok = QInputDialog.getDouble(self, "Simulation Parameters",
@@ -6601,6 +6686,31 @@ class MainWindow(QMainWindow):
         lw.raise_()
         self._positionLayersLegend()
         self._positionLayerLegendDeleteButtons()
+
+    def _canvasLayersLegendContextMenu(self, pos):
+        """Show layer actions when right-clicking a layer in ACTIVE LAYERS."""
+        lw = getattr(self, 'layersLegendList', None)
+        if lw is None:
+            return
+        item = lw.itemAt(pos)
+        if item is None or not item.data(Qt.UserRole):
+            return
+
+        lw.setCurrentItem(item)
+        key = item.data(Qt.UserRole)
+        label = LAYER_ORDER_LABELS.get(key, key)
+
+        context = QMenu(lw)
+        pref_menu = getattr(self, 'layerPreferenceMenus', {}).get(key)
+        if pref_menu is not None:
+            context.addMenu(pref_menu)
+            context.addSeparator()
+
+        remove_action = context.addAction('Remove Layer')
+        chosen = context.exec_(lw.viewport().mapToGlobal(pos))
+
+        if chosen == remove_action:
+            self._deleteLayerFromCanvasLegend(key)
 
     def _positionLayerLegendDeleteButtons(self):
         """Keep the X button aligned with the right side of each visible row."""
@@ -8017,6 +8127,14 @@ class MainWindow(QMainWindow):
         return lines
 
     def showVesselSimulation(self):
+        """Open the Vessel Simulation parameters first, exactly like
+        Generate Nodes, Generate Shots and Fold Map: one click on the
+        shortcut opens one compact parameter dialog. Only after pressing
+        OK is the animated vessel simulation opened.
+        """
+        if not self.setSimParameters():
+            return
+
         """ Computations > Vessel Operations Simulation... -- builds a
         VesselSimEngine from the currently loaded 'nodes' and 'sail'
         layers (grouped into lines via their 'l'/'s' fields, see
