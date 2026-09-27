@@ -175,17 +175,17 @@ FOLD_COLOR_SCALE_DEFAULT = 'Jet (azul-vermelho)'
 # affected by changing either of those.
 PARAMS_FILENAME = "obn_design_params.json"
 
-# GISIS logo image, expected next to mapMenu.py -- used as the window/
+# PRIO logo image, expected next to mapMenu.py -- used as the window/
 # taskbar icon and as a corner overlay on the map canvas. If the file is
 # missing, the app runs normally with no logo shown (see __init__/initUI).
-LOGO_FILENAME = "gisis_logo.png"
+LOGO_FILENAME = "prio.png"
 
 HELP_HTML = """
 <h2>OBN Design -- Manual rapido</h2>
 <p>Ferramenta para desenho e QC de aquisicao sismica OBN: plotagem de nodes,
 shots, sail lines e poligonos de area, alem de calculo de fold, azimute e
-diagramas offset-azimute. O logo do GISIS fica sobreposto no <b>canto
-inferior esquerdo</b> do mapa (se o arquivo <code>gisis_logo.png</code>
+diagramas offset-azimute. O logo da PRIO fica sobreposto no <b>canto
+inferior esquerdo</b> do mapa (se o arquivo <code>prio.png</code>
 estiver na mesma pasta do programa) e se reposiciona sozinho quando a
 janela ou a legenda do fold/azimuth map muda de tamanho.</p>
 
@@ -542,9 +542,13 @@ so nao aparecem desenhadas.
   <li><i>Number of sources (flip-flop)</i> -- de 1 a 6, simula o padrao de
   disparo flip-flop/flip-flap-flop: cada fonte dispara em rodizio a um
   intervalo fixo -- o "pop" (intervalo real entre disparos de uma mesma
-  fonte) = intervalo de tiro / numero de fontes -- deslocando cada linha
-  ao longo do rumo por `(indice da linha mod numero de fontes) x pop`.
-  Com 1 fonte nao ha escalonamento.</li>
+  fonte) = intervalo de tiro / numero de fontes.</li>
+  <li><i>Stagger shots between source lines</i> (checkbox, padrao
+  <b>desmarcado</b>) -- marcado, cada linha de fonte e deslocada ao longo
+  do rumo por `(indice da linha mod numero de fontes) x pop`; desmarcado,
+  as fontes ficam separadas so lateralmente (dy), todas as linhas
+  comecando na mesma posicao ao longo do rumo. Com 1 fonte nao ha
+  escalonamento de qualquer forma.</li>
   <li><i>Include polygon boundary</i> (checkbox) -- mesmo sentido que em
   Nodes.</li>
   <li><i>Use expanded polygon (halo)</i> (checkbox) -- quando marcado,
@@ -651,7 +655,7 @@ cobertura extra pra gerar shots alem da borda dos nodes -- veja o checkbox
 <i>Use expanded polygon (halo)</i> em <i>Design > Shots Grid
 (Design)</i>.</li>
 <li><b>Survey Report (PDF)</b> (Ctrl+R, tambem na toolbar) -- gera um
-relatorio (com o logo do GISIS no topo) resumindo as camadas <i>nodes</i>,
+relatorio (com o logo da PRIO no topo) resumindo as camadas <i>nodes</i>,
 <i>shots</i> e <i>sail</i> que estiverem carregadas no momento (cada secao
 e pulada, com um aviso, se a camada correspondente nao estiver carregada).
 E uma acao de <b>um clique</b> -- os parametros usados (velocidade do
@@ -972,7 +976,8 @@ class ShotsSailGenWorker(QThread):
     PCT_DONE = 95
 
     def __init__(self, poly_geom, dims, dx, dy, azimuth, start_line, start_station,
-                 include_boundary, n_sources, shots_path, sail_path, parent=None):
+                 include_boundary, n_sources, shots_path, sail_path, parent=None,
+                 stagger=False):
         super().__init__(parent)
         self.poly_geom = poly_geom
         self.dims = dims
@@ -983,6 +988,7 @@ class ShotsSailGenWorker(QThread):
         self.start_station = start_station
         self.include_boundary = include_boundary
         self.n_sources = n_sources
+        self.stagger = bool(stagger)
         self.shots_path = shots_path
         self.sail_path = sail_path
 
@@ -1018,7 +1024,7 @@ class ShotsSailGenWorker(QThread):
             rows = _gridRowsPure(
                 self.poly_geom, self.dims, self.dx, self.dy,
                 self.start_line, self.start_station, self.include_boundary,
-                stagger_positions=self.n_sources,
+                stagger_positions=(self.n_sources if self.stagger else 1),
                 progress_cb=self._emitGridProgress)
             if not rows:
                 self.failed.emit("Nenhum ponto caiu dentro do poligono com esses parametros.")
@@ -1061,6 +1067,21 @@ class ShotsSailGenWorker(QThread):
             self.failed.emit(str(e))
 
 KNOTS_TO_MS = 0.514444
+
+# Vessel Operations Simulation -- when the OBN vessel may start
+# recovering nodes (see VesselSimEngine._buildRecoveryLegs):
+#   'offset'         -- a node line may only be recovered once EVERY
+#                       shot within max_offset of EVERY node of that
+#                       line has been fired -- full max-offset coverage
+#                       in all directions, not just "the source is far
+#                       away right now" (see _computeNodeReleaseTimes)
+#   'after_shooting' -- only after the source vessel has fired its very
+#                       last shot (whole survey shot first)
+SIM_RECOVERY_MODES = [
+    ('offset', 'Quando o no tiver todos os tiros ate o offset maximo (todas as direcoes)'),
+    ('after_shooting', 'Somente apos terminar todos os tiros'),
+]
+SIM_RECOVERY_MODE_DEFAULT = 'offset'
 
 class VesselSimEngine(object):
     """ Computations > Vessel Operations Simulation... -- precomputes a
@@ -1111,7 +1132,8 @@ class VesselSimEngine(object):
 
     def __init__(self, obn_lines, source_lines, obn_speed_kn, source_speed_kn,
                  max_offset_m, lines_before_shoot, max_soak_hours=None,
-                 obn_lines_per_pass=1):
+                 obn_lines_per_pass=1, recovery_mode=SIM_RECOVERY_MODE_DEFAULT,
+                 recovery_speed_kn=None, pickup_min_per_node=0.0):
         self.obn_lines = obn_lines
         self.source_lines = source_lines
         self.obn_speed = max(obn_speed_kn, 0.01) * KNOTS_TO_MS
@@ -1126,6 +1148,18 @@ class VesselSimEngine(object):
         # this size, in order, each block laid together along one
         # combined (centerline) pass instead of line by line
         self.obn_lines_per_pass = max(1, int(obn_lines_per_pass))
+        # see SIM_RECOVERY_MODES
+        self.recovery_mode = (recovery_mode if recovery_mode in dict(SIM_RECOVERY_MODES)
+                              else SIM_RECOVERY_MODE_DEFAULT)
+        # Recovery is usually much slower than deployment: the vessel
+        # sails between nodes at its own recovery speed (along the line),
+        # and additionally stops for pickup_min_per_node at each node
+        # (ROV/rope handling). None/0 keep the old behavior (recovery at
+        # obn_speed, no handling time). Repositioning between lines still
+        # uses obn_speed (transit).
+        rec_kn = recovery_speed_kn if (recovery_speed_kn and recovery_speed_kn > 0) else obn_speed_kn
+        self.recovery_speed = max(rec_kn, 0.01) * KNOTS_TO_MS
+        self.pickup_s = max(float(pickup_min_per_node or 0.0), 0.0) * 60.0
 
         self.obn_legs = []          # [{t0,t1,x0,y0,x1,y1,kind,line}]
         self.source_legs = []
@@ -1517,9 +1551,85 @@ class VesselSimEngine(object):
                 'kind': 'idle_wait_recovery', 'line': line_num})
         return wait_t
 
+    def _appendPickup(self, pos, t, line_num):
+        """ Time spent stopped on a node to pick it up (self.pickup_s,
+        see __init__) -- an idle leg at the node's position; the node is
+        counted as recovered at the END of it. Returns the new time. """
+        if self.pickup_s <= 0:
+            return t
+        self.obn_legs.append({'t0': t, 't1': t + self.pickup_s,
+            'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
+            'kind': 'pickup', 'line': line_num})
+        return t + self.pickup_s
+
+    def _computeNodeReleaseTimes(self):
+        """ For every deployed node, the time of the LAST shot fired
+        within max_offset of it -- i.e. the moment that node has
+        recorded its full max-offset coverage in ALL directions and may
+        be recovered. A node the source never comes within max_offset
+        of is released right away (0). Stored as p['release_t'] on each
+        self.obn_points entry.
+
+        Uses the fired sail points (self.shot_points), which are the
+        source vessel's real firing positions along its path. Sail
+        lines are fired one after another in time, so for each node the
+        sail lines are scanned from the LAST fired backwards and the
+        scan stops at the first one that passes within max_offset --
+        cheap bounding-box rejection keeps this fast on large surveys. """
+        R = self.max_offset
+        R2 = R * R
+
+        # sail lines in firing order, each with its points and bbox
+        lines = []
+        by_line = {}
+        order = []
+        for sp in self.shot_points:
+            key = sp['line']
+            if key not in by_line:
+                by_line[key] = []
+                order.append(key)
+            by_line[key].append((sp['x'], sp['y'], sp['fired_t']))
+        for key in order:
+            pts = by_line[key]
+            xs = [q[0] for q in pts]
+            ys = [q[1] for q in pts]
+            lines.append((min(xs) - R, max(xs) + R, min(ys) - R, max(ys) + R, pts))
+
+        n = max(1, len(self.obn_points))
+        for i, node in enumerate(self.obn_points):
+            if i % 200 == 0:
+                self._progress("recovery", 0.5 * i / n)
+            nx, ny = node['x'], node['y']
+            release = 0.0
+            for xmin, xmax, ymin, ymax, pts in reversed(lines):
+                if nx < xmin or nx > xmax or ny < ymin or ny > ymax:
+                    continue
+                last = None
+                for (x, y, ft) in pts:
+                    dx = x - nx
+                    dy = y - ny
+                    if dx * dx + dy * dy <= R2:
+                        if last is None or ft > last:
+                            last = ft
+                if last is not None:
+                    release = last
+                    break
+            node['release_t'] = release
+
     def _buildRecoveryLegs(self):
         t = self.deploy_end_t
         pos = self._obn_deploy_end_pos
+
+        if self.recovery_mode == 'after_shooting' and self.source_end_t > t:
+            # recovery only starts once the source vessel has finished
+            # shooting the whole survey -- the OBN vessel just waits
+            # where it finished deploying.
+            self.obn_legs.append({'t0': t, 't1': self.source_end_t,
+                'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
+                'kind': 'idle_wait_end_of_shooting', 'line': None})
+            t = self.source_end_t
+
+        self._computeNodeReleaseTimes()
 
         points_by_line = {}
         for p in self.obn_points:
@@ -1527,18 +1637,46 @@ class VesselSimEngine(object):
         for p_list in points_by_line.values():
             p_list.sort(key=lambda p: p['station'])
 
-        n_lines = max(1, len(self.obn_lines))
-        for li, (line_num, pts) in enumerate(self.obn_lines):
-            if li % 10 == 0:
-                self._progress("recovery", li / n_lines)
-            start_t = self._findRecoveryStart(pts, t)
-            if start_t > t:
-                # idle leg -- OBN vessel waits in place for the source
-                # vessel to clear max_offset of this line
-                self.obn_legs.append({'t0': t, 't1': start_t,
+        # a line is released once ALL of its nodes are (see
+        # _computeNodeReleaseTimes) -- then the source never shoots
+        # within max_offset of any node of that line again, so the OBN
+        # vessel can recover it without waiting mid-line inside the
+        # source's coverage area
+        line_release = {}
+        for line_num, pts in self.obn_lines:
+            infos = points_by_line.get(line_num, [])
+            line_release[line_num] = max([p['release_t'] for p in infos] or [0.0])
+
+        # Recover the lines in the order they become available (earliest
+        # possible start first, counting the transit to reach them; ties
+        # -> nearest), not necessarily in the order they were laid: with
+        # full-coverage release, the shooting pattern decides which lines
+        # free up first.
+        remaining = list(self.obn_lines)
+        n_lines = max(1, len(remaining))
+        done = 0
+        while remaining:
+            if done % 10 == 0:
+                self._progress("recovery", 0.5 + 0.5 * done / n_lines)
+            best = None
+            for idx, (line_num, pts) in enumerate(remaining):
+                d = min(math.hypot(pts[0][0] - pos[0], pts[0][1] - pos[1]),
+                        math.hypot(pts[-1][0] - pos[0], pts[-1][1] - pos[1]))
+                start = max(line_release[line_num], t + d / self.obn_speed)
+                key = (start, d)
+                if best is None or key < best[0]:
+                    best = (key, idx)
+            line_num, pts = remaining.pop(best[1])
+            done += 1
+
+            rel = line_release[line_num]
+            if rel > t:
+                # idle leg -- OBN vessel waits in place until every node
+                # of this line has its full max-offset coverage
+                self.obn_legs.append({'t0': t, 't1': rel,
                     'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
                     'kind': 'idle_wait_recovery', 'line': line_num})
-                t = start_t
+                t = rel
 
             # pick up from whichever end is closer, to minimize transit
             d_first = math.hypot(pts[0][0] - pos[0], pts[0][1] - pos[1])
@@ -1557,17 +1695,19 @@ class VesselSimEngine(object):
                 t += dur
                 pos = ordered[0]
 
+            t = self._appendPickup(ordered[0], t, line_num)
             ordered_info[0]['pickup_t'] = t
             for si in range(1, len(ordered)):
                 x0, y0 = ordered[si - 1]
                 x1, y1 = ordered[si]
                 t = self._appendObnWait((x0, y0), t, line_num)
                 dist = math.hypot(x1 - x0, y1 - y0)
-                dur = dist / self.obn_speed if dist > 0 else 0.0
+                dur = dist / self.recovery_speed if dist > 0 else 0.0
                 self.obn_legs.append({'t0': t, 't1': t + dur,
                     'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
                     'kind': 'recover', 'line': line_num})
                 t += dur
+                t = self._appendPickup((x1, y1), t, line_num)
                 ordered_info[si]['pickup_t'] = t
             pos = ordered[-1]
             self.obn_line_recover_end[line_num] = t
@@ -1753,7 +1893,9 @@ class VesselSimulationDialog(QDialog):
 
     def __init__(self, parent, obn_lines, source_lines, polygons,
                  obn_speed_kn, source_speed_kn, max_offset_m,
-                 lines_before_shoot, max_soak_hours, obn_lines_per_pass=1):
+                 lines_before_shoot, max_soak_hours, obn_lines_per_pass=1,
+                 recovery_mode=SIM_RECOVERY_MODE_DEFAULT,
+                 recovery_speed_kn=None, pickup_min_per_node=0.0):
         super().__init__(parent)
         self.obn_lines = obn_lines
         self.source_lines = source_lines
@@ -1824,6 +1966,22 @@ class VesselSimulationDialog(QDialog):
         paramGrid.addWidget(QLabel("Offset max:"), 2, 0)
         offset_box, self.maxOffsetEdit = _numericEdit(max_offset_m, 1.0, 1000000.0, 0, "m", self)
         paramGrid.addWidget(offset_box, 2, 1)
+
+        paramGrid.addWidget(QLabel("Recolhimento:"), 3, 0)
+        self.recoveryModeCombo = QComboBox(self)
+        for key, label in SIM_RECOVERY_MODES:
+            self.recoveryModeCombo.addItem(label, key)
+        idx = self.recoveryModeCombo.findData(recovery_mode)
+        self.recoveryModeCombo.setCurrentIndex(idx if idx >= 0 else 0)
+        paramGrid.addWidget(self.recoveryModeCombo, 3, 1, 1, 3)
+
+        paramGrid.addWidget(QLabel("Vel. recolhimento:"), 4, 0)
+        rec_box, self.recoverySpeedEdit = _numericEdit(
+            recovery_speed_kn if recovery_speed_kn else obn_speed_kn, 0.1, 30.0, 2, "kn", self)
+        paramGrid.addWidget(rec_box, 4, 1)
+        paramGrid.addWidget(QLabel("Tempo por no:"), 4, 2)
+        pick_box, self.pickupMinEdit = _numericEdit(pickup_min_per_node or 0.0, 0.0, 600.0, 1, "min", self)
+        paramGrid.addWidget(pick_box, 4, 3)
 
         recalcBtn = QPushButton("Recalcular")
         recalcBtn.clicked.connect(self._rebuildEngine)
@@ -1925,13 +2083,17 @@ class VesselSimulationDialog(QDialog):
             lines_before = _readNumericEdit(self.linesBeforeEdit, 1, 1000, integer=True)
             lines_per_pass = _readNumericEdit(self.linesPerPassEdit, 1, 10, integer=True)
             max_offset = _readNumericEdit(self.maxOffsetEdit, 1.0, 1000000.0)
+            recovery_speed = _readNumericEdit(self.recoverySpeedEdit, 0.1, 30.0)
+            pickup_min = _readNumericEdit(self.pickupMinEdit, 0.0, 600.0)
         except ValueError as exc:
             QMessageBox.warning(self, "Parametros da simulacao", str(exc))
             return
 
         engine = VesselSimEngine(self.obn_lines, self.source_lines,
             obn_speed, source_speed, max_offset, lines_before,
-            self.max_soak_hours, lines_per_pass)
+            self.max_soak_hours, lines_per_pass,
+            recovery_mode=self.recoveryModeCombo.currentData(),
+            recovery_speed_kn=recovery_speed, pickup_min_per_node=pickup_min)
 
         # the ENTIRE timeline (every leg, every offset-clearance check)
         # is computed here, in full, before Play is ever enabled --
@@ -2093,8 +2255,10 @@ class VesselSimulationDialog(QDialog):
             "font-weight: bold; color: #a04000;" if source_waiting else "font-weight: bold;")
 
         obn_waiting = obn_leg is not None and obn_leg['kind'].startswith('idle_wait')
+        obn_picking = obn_leg is not None and obn_leg['kind'] == 'pickup'
         self.obnSpeedDisplay.setText(
             ("%.2f nos (PARADO -- offset)" % obn_kn) if (obn_waiting and obn_kn == 0.0)
+            else ("%.2f nos (RECOLHENDO NO)" % obn_kn) if obn_picking
             else ("%.2f nos" % obn_kn) if obn_kn is not None else "-- nos")
         self.obnSpeedDisplay.setStyleSheet(
             "font-weight: bold; color: #a04000;" if obn_waiting else "font-weight: bold;")
@@ -2474,7 +2638,7 @@ class MainWindow(QMainWindow):
         global curr_dir
         curr_dir = os.path.dirname(os.path.realpath(__file__))
 
-        # GISIS logo -- window/taskbar icon, plus a corner overlay on the
+        # PRIO logo -- window/taskbar icon, plus a corner overlay on the
         # map canvas set up in initUI(). The image ships next to
         # mapMenu.py (LOGO_FILENAME); if it's missing, the app runs
         # normally with no logo shown.
@@ -2571,6 +2735,11 @@ class MainWindow(QMainWindow):
         self.shotsDesignStartStation = 1
         self.shotsDesignNSources = 2
         self.shotsDesignUseHalo = False
+        # Along-track stagger between source lines (flip-flop jog of
+        # (line mod n_sources) x pop). Default OFF: sources are separated
+        # only crossline (dy), every source line starts at the same
+        # along-track position.
+        self.shotsDesignStagger = False
         self.shotsOutputFilename = "shots_design.txt"
 
         # Survey Report parameters -- vessel speed and line-change time
@@ -2600,6 +2769,13 @@ class MainWindow(QMainWindow):
         self.simLinesBeforeShoot = 4
         self.simMaxSoakHours = 240.0    # h (10 dias)
         self.simObnLinesPerPass = 1
+        self.simRecoveryMode = SIM_RECOVERY_MODE_DEFAULT   # see SIM_RECOVERY_MODES
+        # OBN recovery pace -- slower than deployment in practice.
+        # simRecoverySpeed: vessel speed while recovering along a line
+        # (None = same as simObnSpeed); simPickupMinPerNode: minutes
+        # stopped on each node to pick it up.
+        self.simRecoverySpeed = None     # nos
+        self.simPickupMinPerNode = 0.0   # min/no
 
         # default layer styling (color/size/transparency/legend
         # visibility), can be changed via Layer Preferences menu -- also
@@ -2872,7 +3048,7 @@ class MainWindow(QMainWindow):
         # canvas, so it's always visible which project (if any) is
         # loaded. Updated by openProjectFile/saveProjectAs -- see
         # _updateProjectNameLabel. Repositioned on resize, same pattern
-        # as the GISIS logo below.
+        # as the PRIO logo below.
         self.projectNameLabel = QLabel(self.map_canvas)
         self.projectNameLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.projectNameLabel.setStyleSheet(
@@ -2969,14 +3145,14 @@ class MainWindow(QMainWindow):
         self._updateLayersLegend(self.map_canvas.layers())
 #
 #
-        # GISIS logo overlay -- bottom-left corner of the map canvas,
+        # PRIO logo overlay -- bottom-left corner of the map canvas,
         # repositioned on resize (see resizeEvent/_positionLogo below).
         # Mouse-transparent so it never blocks map interaction.
         self.logoLabel = None
         if os.path.exists(getattr(self, 'logo_path', '')):
             logo_pix = QPixmap(self.logo_path)
             if not logo_pix.isNull():
-                logo_pix = logo_pix.scaledToHeight(96, Qt.SmoothTransformation)
+                logo_pix = logo_pix.scaledToHeight(40, Qt.SmoothTransformation)
                 self.logoLabel = QLabel(self.map_canvas)
                 self.logoLabel.setPixmap(logo_pix)
                 self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -3026,7 +3202,7 @@ class MainWindow(QMainWindow):
 
         # Docking/undocking the azimuth legend resizes map_canvas without
         # resizing the main window itself, so our resizeEvent() override
-        # (which repositions the GISIS logo overlay) never fires and the
+        # (which repositions the PRIO logo overlay) never fires and the
         # logo is left wherever it was. visibilityChanged catches every
         # way the dock's visibility can change -- the toggle action/
         # toolbar button, AND the dock's own close button ("x") -- and
@@ -3172,7 +3348,7 @@ class MainWindow(QMainWindow):
         readAct3.setShortcut('Ctrl+p')
         readAct3.setStatusTip('Read pol2 file')
         readAct4 = QAction(QIcon(":/icons/polygon.png"),'Shot Polygon', self)
-        readAct4.setShortcut('Ctrl+q')
+        # no shortcut: Ctrl+Q is Exit (File menu)
         readAct4.setStatusTip('Read polshot file')
         readAct11 = QAction(QIcon(":/icons/sail.png"),'Grid', self)
         readAct11.setShortcut('Ctrl+a')
@@ -3234,7 +3410,7 @@ class MainWindow(QMainWindow):
         readAct9.setStatusTip('Read polshot file')
 
         readAct12 = QAction(QIcon(":/icons/sail.png"),'Grid', self)
-        readAct12.setShortcut('Ctrl+k')
+        # no shortcut: Ctrl+K is already Layers > ascii files > Sail
         readAct12.setStatusTip('Read Grid file')
 
 
@@ -3978,6 +4154,13 @@ class MainWindow(QMainWindow):
         shotsDesignMenu.addAction(self.actShotsDesignUseHalo)
         self.actShotsDesignUseHalo.triggered.connect(self.toggleShotsDesignUseHalo)
 
+        self.actShotsDesignStagger = QAction('Stagger shots between source lines', self, checkable=True)
+        self.actShotsDesignStagger.setStatusTip('Checked: each source line shifted along-track by '
+            '(line mod n_sources) x pop. Unchecked (default): crossline source separation only')
+        self.actShotsDesignStagger.setChecked(self.shotsDesignStagger)
+        shotsDesignMenu.addAction(self.actShotsDesignStagger)
+        self.actShotsDesignStagger.triggered.connect(self.toggleShotsDesignStagger)
+
         actShotsOutputFilename = QAction('Output filename', self)
         actShotsOutputFilename.setStatusTip('Name of the file saved to output_dir when generating the shots grid')
         shotsDesignMenu.addAction(actShotsOutputFilename)
@@ -4220,22 +4403,32 @@ class MainWindow(QMainWindow):
         # access, keeping menu/toolbar/shortcut all in sync.
         self.toolbar.addAction(self.actionCalcSurveyReport)
 
-        # Window controls -- added at the END of the main toolbar so they
-        # remain visible even when the toolbar is crowded.
-        self.toolbar.addSeparator()
-        self.toolbarMaximizeButton = QToolButton()
-        self.toolbarMaximizeButton.setText("MAX")
-        self.toolbarMaximizeButton.setToolTip("Maximize Window")
-        self.toolbarMaximizeButton.setFixedSize(42, 28)
-        self.toolbarMaximizeButton.clicked.connect(self.showMaximized)
-        self.toolbar.addWidget(self.toolbarMaximizeButton)
+        # Window controls -- top-right corner of the main window's menu
+        # bar (same row as File/Load layers/Design/...), always visible
+        # regardless of how crowded the toolbar gets. Minimize, and a
+        # single Maximize/Restore toggle whose label follows the window
+        # state (see changeEvent/_updateWindowButtons).
+        windowCtrl = QWidget(self)
+        windowCtrlLayout = QHBoxLayout(windowCtrl)
+        windowCtrlLayout.setContentsMargins(0, 0, 6, 0)
+        windowCtrlLayout.setSpacing(4)
 
-        self.toolbarMinimizeButton = QToolButton()
-        self.toolbarMinimizeButton.setText("MIN")
+        self.toolbarMinimizeButton = QToolButton(windowCtrl)
+        self.toolbarMinimizeButton.setText("\u2013")
         self.toolbarMinimizeButton.setToolTip("Minimize Window")
-        self.toolbarMinimizeButton.setFixedSize(42, 28)
+        self.toolbarMinimizeButton.setFixedSize(30, 22)
+        self.toolbarMinimizeButton.setAutoRaise(True)
         self.toolbarMinimizeButton.clicked.connect(self.showMinimized)
-        self.toolbar.addWidget(self.toolbarMinimizeButton)
+        windowCtrlLayout.addWidget(self.toolbarMinimizeButton)
+
+        self.toolbarMaximizeButton = QToolButton(windowCtrl)
+        self.toolbarMaximizeButton.setFixedSize(30, 22)
+        self.toolbarMaximizeButton.setAutoRaise(True)
+        self.toolbarMaximizeButton.clicked.connect(self._toggleMaximizeWindow)
+        windowCtrlLayout.addWidget(self.toolbarMaximizeButton)
+
+        self.menuBar().setCornerWidget(windowCtrl, Qt.TopRightCorner)
+        self._updateWindowButtons()
 
         # Same QAction objects as View > Take Snapshot / Manage
         # Snapshots... above -- camera.png / rolo.png.
@@ -4248,7 +4441,8 @@ class MainWindow(QMainWindow):
         # above), so it's still the very last, right-most button.
         self.toolbar.addSeparator()
         exitAct1 = QAction(QIcon(":/icons/quit.png"), 'Exit', self)
-        exitAct1.setShortcut('Ctrl+Q')
+        # Ctrl+Q already bound to File > Exit -- a second binding here made
+        # Qt treat it as ambiguous and disable both
         exitAct1.triggered.connect(qApp.quit)
         exitAct1.setStatusTip('Quit')
         self.toolbar.addAction(exitAct1)
@@ -4268,6 +4462,32 @@ class MainWindow(QMainWindow):
         # Event
 
         self.statusBar()
+
+    def _toggleMaximizeWindow(self):
+        """ Top-right Maximize/Restore button: maximizes the main
+        window, or restores it if it's already maximized. """
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _updateWindowButtons(self):
+        """ Keep the Maximize/Restore button's symbol and tooltip in
+        sync with the current window state. """
+        btn = getattr(self, 'toolbarMaximizeButton', None)
+        if btn is None:
+            return
+        if self.isMaximized():
+            btn.setText("\u2750")
+            btn.setToolTip("Restore Window")
+        else:
+            btn.setText("\u25a1")
+            btn.setToolTip("Maximize Window")
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.WindowStateChange:
+            self._updateWindowButtons()
+        QMainWindow.changeEvent(self, event)
 
     def _reprojectIncomingVectorLayer(self, layer):
         """Return a copy of an incoming vector layer transformed to the
@@ -5632,6 +5852,9 @@ class MainWindow(QMainWindow):
         if isinstance(params.get('shots_design_use_halo'), bool):
             self.shotsDesignUseHalo = params['shots_design_use_halo']
 
+        if isinstance(params.get('shots_design_stagger'), bool):
+            self.shotsDesignStagger = params['shots_design_stagger']
+
         name = self._paramFilename(params, 'shots_output_filename')
         if name:
             self.shotsOutputFilename = name
@@ -5679,6 +5902,18 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'sim_obn_lines_per_pass')
         if val is not None and val >= 1:
             self.simObnLinesPerPass = int(val)
+
+        val = self._paramNumber(params, 'sim_recovery_speed')
+        if val is not None and val > 0:
+            self.simRecoverySpeed = val
+
+        val = self._paramNumber(params, 'sim_pickup_min_per_node')
+        if val is not None and val >= 0:
+            self.simPickupMinPerNode = val
+
+        mode = params.get('sim_recovery_mode')
+        if mode in dict(SIM_RECOVERY_MODES):
+            self.simRecoveryMode = mode
 
         # Layer Preferences: nodes/shots/sail color+size, pol2/polshot/
         # halo polygon outline color+width, fold/azimuth map opacity and
@@ -5906,6 +6141,7 @@ class MainWindow(QMainWindow):
             'shots_design_start_station': self.shotsDesignStartStation,
             'shots_design_n_sources': self.shotsDesignNSources,
             'shots_design_use_halo': self.shotsDesignUseHalo,
+            'shots_design_stagger': self.shotsDesignStagger,
             'shots_output_filename': self.shotsOutputFilename,
             'survey_vessel_speed': self.surveyVesselSpeed,
             'survey_turn_time': self.surveyTurnTime,
@@ -5917,6 +6153,9 @@ class MainWindow(QMainWindow):
             'sim_lines_before_shoot': self.simLinesBeforeShoot,
             'sim_max_soak_hours': self.simMaxSoakHours,
             'sim_obn_lines_per_pass': self.simObnLinesPerPass,
+            'sim_recovery_mode': self.simRecoveryMode,
+            'sim_recovery_speed': self.simRecoverySpeed,
+            'sim_pickup_min_per_node': self.simPickupMinPerNode,
             'nodes_color': self.nodesColor.name(),
             'nodes_size': self.nodesSize,
             'nodes_opacity': self.nodesOpacity,
@@ -6192,10 +6431,11 @@ class MainWindow(QMainWindow):
         lines.append("<h3>Shots Grid (Design)</h3>")
         lines.append("<p>dx: %.2f m &nbsp; dy: %.2f m &nbsp; azimuth: %.1f&deg; &nbsp; "
             "n. sources: %d<br>start line: %d &nbsp; start station: %d &nbsp; "
-            "use halo boundary: %s<br>include boundary: %s &nbsp; output filename: %s</p>" % (
+            "use halo boundary: %s &nbsp; stagger: %s<br>include boundary: %s &nbsp; output filename: %s</p>" % (
             p['shots_design_dx'], p['shots_design_dy'], p['shots_design_azimuth'],
             p['shots_design_n_sources'], p['shots_design_start_line'], p['shots_design_start_station'],
-            onoff(p['shots_design_use_halo']), onoff(p['shots_include_boundary']),
+            onoff(p['shots_design_use_halo']), onoff(p['shots_design_stagger']),
+            onoff(p['shots_include_boundary']),
             p['shots_output_filename']))
 
         lines.append("<h3>Survey Report</h3>")
@@ -6341,6 +6581,9 @@ class MainWindow(QMainWindow):
         shotsUseHalo = QCheckBox(); shotsUseHalo.setChecked(self.shotsDesignUseHalo)
         shotsForm.addRow("Use expanded polygon (halo):", shotsUseHalo)
 
+        shotsStagger = QCheckBox(); shotsStagger.setChecked(self.shotsDesignStagger)
+        shotsForm.addRow("Stagger shots between source lines:", shotsStagger)
+
         shotsOutFilename = QLineEdit(self.shotsOutputFilename)
         shotsForm.addRow("Output filename:", shotsOutFilename)
 
@@ -6388,6 +6631,9 @@ class MainWindow(QMainWindow):
             return
         self.shotsIncludeBoundary = shotsIncludeBoundary.isChecked()
         self.shotsDesignUseHalo = shotsUseHalo.isChecked()
+        self.shotsDesignStagger = shotsStagger.isChecked()
+        if hasattr(self, 'actShotsDesignStagger'):
+            self.actShotsDesignStagger.setChecked(self.shotsDesignStagger)
         name = shotsOutFilename.text().strip()
         if name:
             name = os.path.basename(name)
@@ -6648,6 +6894,10 @@ class MainWindow(QMainWindow):
             self.shotsDesignNSources = val
             self._saveParams()
 
+    def toggleShotsDesignStagger(self, checked):
+        self.shotsDesignStagger = checked
+        self._saveParams()
+
     def toggleShotsDesignUseHalo(self, checked):
         self.shotsDesignUseHalo = checked
         self._saveParams()
@@ -6740,6 +6990,21 @@ class MainWindow(QMainWindow):
         soak_box, soak_edit = _numericEdit(self.simMaxSoakHours, 0.1, 100000.0, 1, "h", dlg)
         form.addRow("Maximum OBN soak time:", soak_box)
 
+        recovery_combo = QComboBox(dlg)
+        for key, label in SIM_RECOVERY_MODES:
+            recovery_combo.addItem(label, key)
+        idx = recovery_combo.findData(self.simRecoveryMode)
+        recovery_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        form.addRow("Recolher OBNs:", recovery_combo)
+
+        rec_box, rec_edit = _numericEdit(
+            self.simRecoverySpeed if self.simRecoverySpeed else self.simObnSpeed,
+            0.1, 30.0, 2, "kn", dlg)
+        form.addRow("Recovery speed (along line):", rec_box)
+
+        pick_box, pick_edit = _numericEdit(self.simPickupMinPerNode, 0.0, 600.0, 1, "min", dlg)
+        form.addRow("Pickup time per node:", pick_box)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
@@ -6755,6 +7020,8 @@ class MainWindow(QMainWindow):
             lines_per_pass = _readNumericEdit(pass_edit, 1, 10, integer=True)
             max_offset = _readNumericEdit(offset_edit, 1.0, 1000000.0)
             max_soak = _readNumericEdit(soak_edit, 0.1, 100000.0)
+            rec_speed = _readNumericEdit(rec_edit, 0.1, 30.0)
+            pick_min = _readNumericEdit(pick_edit, 0.0, 600.0)
         except ValueError as exc:
             QMessageBox.warning(self, "Simulation Parameters", str(exc))
             return
@@ -6765,6 +7032,9 @@ class MainWindow(QMainWindow):
         self.simObnLinesPerPass = lines_per_pass
         self.surveyMaxOffset = max_offset
         self.simMaxSoakHours = max_soak
+        self.simRecoveryMode = recovery_combo.currentData()
+        self.simRecoverySpeed = rec_speed
+        self.simPickupMinPerNode = pick_min
         self._saveParams()
         return True
 
@@ -7053,7 +7323,7 @@ class MainWindow(QMainWindow):
             self.showVisibleMapLayers()
 
     def _positionLogo(self):
-        """ Keep the GISIS logo overlay pinned to the bottom-left corner
+        """ Keep the PRIO logo overlay pinned to the bottom-left corner
         of the map canvas, with a small margin. """
         if not getattr(self, 'logoLabel', None):
             return
@@ -8718,7 +8988,10 @@ class MainWindow(QMainWindow):
 
         dlg = VesselSimulationDialog(self, obn_lines, source_lines, polygons,
             self.simObnSpeed, self.surveyVesselSpeed, self.surveyMaxOffset,
-            self.simLinesBeforeShoot, self.simMaxSoakHours, self.simObnLinesPerPass)
+            self.simLinesBeforeShoot, self.simMaxSoakHours, self.simObnLinesPerPass,
+            recovery_mode=self.simRecoveryMode,
+            recovery_speed_kn=self.simRecoverySpeed,
+            pickup_min_per_node=self.simPickupMinPerNode)
         if dlg.engine is None:
             return   # engine build failed -- dlg already showed the warning
         dlg.exec_()
@@ -9219,6 +9492,13 @@ class MainWindow(QMainWindow):
         halo_cb.setChecked(self.shotsDesignUseHalo)
         form.addRow('Poligono:', halo_cb)
 
+        stagger_cb = QCheckBox('Alternar (escalonar) shots entre linhas de fonte', dlg)
+        stagger_cb.setChecked(self.shotsDesignStagger)
+        stagger_cb.setToolTip('Marcado: cada linha de fonte e deslocada ao longo do rumo por '
+            '(linha mod n fontes) x pop.\nDesmarcado (padrao): fontes separadas so '
+            'lateralmente (dy), sem deslocamento ao longo da linha.')
+        form.addRow('Escalonar:', stagger_cb)
+
         filename_edit = QLineEdit(self.shotsOutputFilename, dlg)
         form.addRow('Arquivo de saida:', filename_edit)
 
@@ -9250,6 +9530,7 @@ class MainWindow(QMainWindow):
             return
         include_boundary = boundary_cb.isChecked()
         use_halo = halo_cb.isChecked()
+        stagger = stagger_cb.isChecked()
         output_name = os.path.basename(filename_edit.text().strip())
         if not output_name:
             output_name = 'shots.txt'
@@ -9266,6 +9547,9 @@ class MainWindow(QMainWindow):
         self.shotsDesignNSources = n_sources
         self.shotsIncludeBoundary = include_boundary
         self.shotsDesignUseHalo = use_halo
+        self.shotsDesignStagger = stagger
+        if hasattr(self, 'actShotsDesignStagger'):
+            self.actShotsDesignStagger.setChecked(stagger)
         self.shotsOutputFilename = output_name
         self._saveParams()
 
@@ -9303,7 +9587,8 @@ class MainWindow(QMainWindow):
         self.genProgressBar.setVisible(True)
 
         worker = ShotsSailGenWorker(poly_geom, dims, dx, dy, azimuth, start_line, start_station,
-            include_boundary, n_sources, shots_path, sail_path, parent=self)
+            include_boundary, n_sources, shots_path, sail_path, parent=self,
+            stagger=stagger)
         worker.progress.connect(self._onShotsSailGenProgress)
         worker.progress_pct.connect(self.genProgressBar.setValue)
         worker.finished_ok.connect(self._onShotsSailGenFinished)
@@ -9496,6 +9781,10 @@ class MainWindow(QMainWindow):
         speed_edit = add_numeric_row(
             'Velocidade media do navio:', 4.5, 0.1, 30.0, 2, 'kn')
 
+        diag_stagger_cb = QCheckBox('Alternar (escalonar) shots entre linhas de fonte', dlg)
+        diag_stagger_cb.setChecked(True)   # diagram defaults to staggered (flip-flop jog); Shots grid default stays off
+        form.addRow('Escalonar:', diag_stagger_cb)
+
         hint = QLabel(
             'Ajuste os valores acima e clique em Gerar. O diagrama e o Blending serao recalculados.')
         hint.setWordWrap(True)
@@ -9518,6 +9807,7 @@ class MainWindow(QMainWindow):
             n_passes = _readNumericEdit(passes_edit, 1, 50, integer=True)
             along_extent = _readNumericEdit(extent_edit, 1.0, 1000000.0)
             speed_kn = _readNumericEdit(speed_edit, 0.1, 30.0)
+            stagger = diag_stagger_cb.isChecked()
         except ValueError as exc:
             QMessageBox.warning(self, title, str(exc))
             return
@@ -9553,7 +9843,7 @@ class MainWindow(QMainWindow):
             for s in range(n_sources):
                 line_x = base_x + s * dy
                 color = palette[s % len(palette)]
-                s_offset = s * pop
+                s_offset = s * pop if stagger else 0.0
                 ys = [s_offset + k * dx for k in range(n_pts)]
                 xs = [line_x] * len(ys)
                 ax.plot(xs, ys, linestyle='--', linewidth=1, color=color, zorder=1)
@@ -9583,14 +9873,14 @@ class MainWindow(QMainWindow):
                  va='bottom', ha='right', fontsize=9,
                  bbox=dict(boxstyle='round', facecolor='white', edgecolor='#888888', alpha=0.9))
 
-        # GISIS logo -- top-right corner, outside the axes box (reuses
+        # PRIO logo -- top-right corner, outside the axes box (reuses
         # the same logo file as the rest of the app; silently skipped
         # if it's missing so the diagram still works without it).
         try:
             if os.path.exists(getattr(self, 'logo_path', '')):
                 import matplotlib.image as mpimg
                 logo_img = mpimg.imread(self.logo_path)
-                logo_ax = fig.add_axes([0.80, 0.88, 0.15, 0.10])
+                logo_ax = fig.add_axes([0.88, 0.92, 0.07, 0.05])
                 logo_ax.imshow(logo_img)
                 logo_ax.axis('off')
         except Exception:
@@ -10067,7 +10357,7 @@ class MainWindow(QMainWindow):
             html.append(
                 '<table width="100%%" cellspacing="0" cellpadding="0"><tr>'
                 '<td valign="middle"><h1>Survey Report</h1></td>'
-                '<td align="right" valign="middle"><img src="%s" height="60"/></td>'
+                '<td align="right" valign="middle"><img src="%s" height="30"/></td>'
                 '</tr></table>' % self.logo_path)
         else:
             html.append("<h1>Survey Report</h1>")
@@ -10705,7 +10995,7 @@ class MainWindow(QMainWindow):
             self.shotsNSources = self.shotsDesignNSources
         if 'Sail Lines' in loaded:
             self.sailAzimuth = self.shotsDesignAzimuth
-            self.sailDx = self.shotsDesignDx
+            self.sailDx = self.shotsDesignDx / max(1, self.shotsDesignNSources)   # pop
             self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
 
         msg = []
@@ -10777,7 +11067,7 @@ class MainWindow(QMainWindow):
             # Design > Generate Shots itself uses, see
             # _computeSailLinesFromShots) instead of ever asking
             self.sailAzimuth = self.shotsDesignAzimuth
-            self.sailDx = self.shotsDesignDx
+            self.sailDx = self.shotsDesignDx / max(1, self.shotsDesignNSources)   # pop
             self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
 
         QMessageBox.information(self, friendly_name, "%s carregado de:\n%s" % (friendly_name, path))
