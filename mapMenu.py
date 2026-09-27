@@ -175,10 +175,10 @@ FOLD_COLOR_SCALE_DEFAULT = 'Jet (azul-vermelho)'
 # affected by changing either of those.
 PARAMS_FILENAME = "obn_design_params.json"
 
-# PRIO logo image, expected next to mapMenu.py -- used as the window/
+# UFF  logo image, expected next to mapMenu.py -- used as the window/
 # taskbar icon and as a corner overlay on the map canvas. If the file is
 # missing, the app runs normally with no logo shown (see __init__/initUI).
-LOGO_FILENAME = "prio.png"
+LOGO_FILENAME = "gisis_logo.png"
 
 HELP_HTML = """
 <h2>OBN Design -- Manual rapido</h2>
@@ -3152,7 +3152,7 @@ class MainWindow(QMainWindow):
         if os.path.exists(getattr(self, 'logo_path', '')):
             logo_pix = QPixmap(self.logo_path)
             if not logo_pix.isNull():
-                logo_pix = logo_pix.scaledToHeight(40, Qt.SmoothTransformation)
+                logo_pix = logo_pix.scaledToHeight(64, Qt.SmoothTransformation)
                 self.logoLabel = QLabel(self.map_canvas)
                 self.logoLabel.setPixmap(logo_pix)
                 self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -9880,7 +9880,7 @@ class MainWindow(QMainWindow):
             if os.path.exists(getattr(self, 'logo_path', '')):
                 import matplotlib.image as mpimg
                 logo_img = mpimg.imread(self.logo_path)
-                logo_ax = fig.add_axes([0.88, 0.92, 0.07, 0.05])
+                logo_ax = fig.add_axes([0.84, 0.90, 0.11, 0.08])
                 logo_ax.imshow(logo_img)
                 logo_ax.axis('off')
         except Exception:
@@ -10357,7 +10357,7 @@ class MainWindow(QMainWindow):
             html.append(
                 '<table width="100%%" cellspacing="0" cellpadding="0"><tr>'
                 '<td valign="middle"><h1>Survey Report</h1></td>'
-                '<td align="right" valign="middle"><img src="%s" height="30"/></td>'
+                '<td align="right" valign="middle"><img src="%s" height="45"/></td>'
                 '</tr></table>' % self.logo_path)
         else:
             html.append("<h1>Survey Report</h1>")
