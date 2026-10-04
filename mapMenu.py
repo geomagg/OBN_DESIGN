@@ -88,6 +88,15 @@ APP_PROJECT = "UFF / SHELL"
 # as the vector format this app reads via QgsVectorLayer(path, name, 'ogr')
 # -- that call is format-agnostic, so only the filter/labels change here.
 GEOPACKAGE_FILE_FILTER = "GeoPackage (*.gpkg);;All files (*)"
+
+# Project subfolders (under the working directory) separating the
+# GeoPackages the app READS (inputs: bathymetry, nodes/shots received
+# from outside, polygons...) from the ones it WRITES (Design-generated
+# nodes/shots/sail). GPKG is the pre-split single folder, still read as
+# a fallback for older projects (see _designGpkgPath).
+GPKG_IN_SUBDIR = "GPKG_in"
+GPKG_OUT_SUBDIR = "GPKG_out"
+GPKG_LEGACY_SUBDIR = "GPKG"
 ASCII_FILE_FILTER = "ASCII / txt (*.txt);;All files (*)"
 
 # Layers > ascii files (was "txtfiles") -- default filename suggested in
@@ -179,6 +188,8 @@ PARAMS_FILENAME = "obn_design_params.json"
 # taskbar icon and as a corner overlay on the map canvas. If the file is
 # missing, the app runs normally with no logo shown (see __init__/initUI).
 LOGO_FILENAME = "gisis_logo.png"
+# Height (px) of the logo overlay in the bottom-left corner of the map.
+LOGO_HEIGHT_PX = 110
 
 HELP_HTML = """
 <h2>OBN Design -- Manual rapido</h2>
@@ -248,8 +259,11 @@ dialogos "Open file" do menu <i>Layers</i>, usada pra carregar
 automaticamente pol2.txt/polshot.txt quando o programa abre, E TAMBEM
 onde vao os arquivos gerados pelo programa -- os grids de <i>Design >
 Generate Nodes/Shots</i> (incluindo o sail.txt automatico e as copias
-GeoPackage em GPKG/), o cache <i>CMP File</i>, o PDF do <i>Survey
-Report</i> e as subpastas RASTER/SNAPS/GPKG. E perguntada (ou
+GeoPackage em GPKG_out/), o cache <i>CMP File</i>, o PDF do <i>Survey
+Report</i> e as subpastas RASTER/SNAPS/GPKG_out. As camadas de
+ENTRADA em GeoPackage (batimetria, nodes, shots, poligonos...) ficam
+em GPKG_in/, onde os dialogos de <i>Load layers > GeoPackage</i> ja
+abrem. E perguntada (ou
 confirmada) toda vez que o programa abre, alem de poder ser trocada
 aqui a qualquer momento.</li>
 <li><b>Set Project CRS</b> -- escolhe o sistema de referencia de
@@ -304,6 +318,26 @@ Grid, Node Polygon, Shot Polygon. Os poligonos (pol2/polshot) sao montados
 automaticamente a partir de uma lista ordenada de vertices. Recarregar
 qualquer uma dessas camadas <b>substitui</b> a anterior (nao fica a antiga
 "escondida" por baixo) e ja exibe a nova automaticamente.</p>
+<p><b>Entrada x saida.</b> Dentro da pasta de trabalho ha duas subpastas
+de GeoPackage: <i>GPKG_in</i>, para as camadas de <b>entrada</b>
+(batimetria, nodes/shots recebidos, poligonos, bloco, ring fence,
+obstrucoes), e <i>GPKG_out</i>, onde o programa grava o que ele mesmo
+<b>gera</b> em <i>Design</i> (nodes.gpkg, shots.gpkg, sail.gpkg). O
+submenu <i>GeoPackage (input - GPKG_in)</i> e o raster de batimetria ja
+abrem em GPKG_in; o submenu <i>Design output (GPKG_out)</i> carrega as
+camadas geradas (todas de uma vez, ou uma a uma). Na janela <i>Layer
+Order</i>, cada camada mostra de onde veio: <i>[GPKG_in]</i> ou
+<i>[GPKG_out]</i>. Projetos antigos que ainda tem a pasta <i>GPKG</i>
+continuam carregando dela enquanto nao houver o arquivo em GPKG_out.</p>
+<p><b>Carregamento rapido.</b> Na barra de ferramentas ha tres botoes com
+o selo verde <i>OUT</i> (Nodes, Shots, Sail Lines): um clique carrega
+direto o nodes.gpkg / shots.gpkg / sail.gpkg de GPKG_out, sem dialogo
+nem perguntas. Para tirar tudo do mapa de uma vez: <i>View > Unload All
+Layers</i>, o botao <i>Unload all</i> na caixa ACTIVE LAYERS, ou
+<i>Remove All</i> na janela Layer Order (os arquivos no disco nao sao
+apagados). Mostrar/esconder ou reordenar camadas nao muda mais o zoom:
+o mapa so volta para a extensao total quando uma camada nova aparece
+pela primeira vez.</p>
 <p>No submenu <i>ascii files</i>, o dialogo de abrir arquivo ja vem com um
 nome de arquivo sugerido por camada: <i>nodes.txt</i> (Nodes), <i>shot.txt</i>
 (Shots), <i>pol2.txt</i> (Node Polygon) e <i>pol3.txt</i> (Shot Polygon) --
@@ -2635,6 +2669,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("OBN Design v%s" % APP_VERSION)
         self.setGeometry(500, 500, 1400, 800)
         self.project = QgsProject()
+        # layer key ('nodes', 'shots', ...) -> 'GPKG_in' / 'GPKG_out' / ''
+        # (where the currently loaded layer came from; shown in Layer Order)
+        self.layerOrigin = {}
+        # render-speed caches for showVisibleMapLayers (see _styleChanged)
+        self._styleCache = {}
+        self._zoomedLayerIds = set()
+        self._lineCountCache = {}
+        self._restyledKeys = set()
         global curr_dir
         curr_dir = os.path.dirname(os.path.realpath(__file__))
 
@@ -3125,6 +3167,10 @@ class MainWindow(QMainWindow):
         self.layersLegendList.setMinimumHeight(105)
         self.layersLegendList.setMaximumHeight(360)
         legendLayout.addWidget(self.layersLegendList)
+        unloadAllBtn = QPushButton("Unload all")
+        unloadAllBtn.setToolTip("Descarregar todas as camadas do mapa (arquivos no disco nao sao apagados)")
+        unloadAllBtn.clicked.connect(self.unloadAllLayers)
+        legendLayout.addWidget(unloadAllBtn)
         self.layersLegendList.itemChanged.connect(self._onCanvasLegendVisibilityChanged)
         self.layersLegendList.model().rowsMoved.connect(self._onCanvasLegendOrderChanged)
 
@@ -3152,13 +3198,20 @@ class MainWindow(QMainWindow):
         if os.path.exists(getattr(self, 'logo_path', '')):
             logo_pix = QPixmap(self.logo_path)
             if not logo_pix.isNull():
-                logo_pix = logo_pix.scaledToHeight(64, Qt.SmoothTransformation)
+                logo_pix = logo_pix.scaledToHeight(LOGO_HEIGHT_PX, Qt.SmoothTransformation)
                 self.logoLabel = QLabel(self.map_canvas)
                 self.logoLabel.setPixmap(logo_pix)
                 self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
                 self.logoLabel.adjustSize()
                 self.logoLabel.raise_()
                 self._positionLogo()
+                # Follow the CANVAS size itself (not only the main
+                # window's resizeEvent): at startup the canvas gets its
+                # final size only after the window is shown/maximized and
+                # docks/toolbars are laid out, which left the logo
+                # stranded mid-canvas. The filter repositions it on every
+                # canvas Resize/Show.
+                self.map_canvas.installEventFilter(self)
 #
         # Fold map legend -- overlay widget inside the map canvas itself
         # (top-right corner), not a separate dock, so it stays with the
@@ -3260,7 +3313,7 @@ class MainWindow(QMainWindow):
         # location for the "Open file" dialogs (Layers menu), and used
         # to auto-load pol2/polshot when the program starts) and output
         # (generated files: design grids, sail.txt, CMP cache, survey
-        # report, plus the RASTER/SNAPS/GPKG subfolders). Used to be two
+        # report, plus the RASTER/SNAPS/GPKG_in/GPKG_out subfolders). Used to be two
         # separate menu items/folders (Data directory (input) / Output
         # directory) -- merged into one at the user's request, since
         # this app always uses the same folder for both anyway.
@@ -3271,7 +3324,7 @@ class MainWindow(QMainWindow):
         workDirAct = QAction('Working directory...', self)
         workDirAct.setStatusTip('Folder used for both input (Open file dialogs, pol2/polshot '
             'auto-load at startup) and output (generated files: grids, sail, CMP, report, '
-            'RASTER/SNAPS/GPKG)')
+            'RASTER/SNAPS/GPKG_in/GPKG_out)')
         workDirAct.triggered.connect(self.setWorkDir)
         fileMenu.addAction(workDirAct)
 
@@ -3331,7 +3384,7 @@ class MainWindow(QMainWindow):
 
         # Shapefiles
         layerMenu = menubar.addMenu('Load layers')
-        typeMenu = QMenu('GeoPackage', self)
+        typeMenu = QMenu('GeoPackage (input - GPKG_in)', self)
         typeMenu1 = QMenu('ascii files', self)
         typeMenu2 = QMenu('raster files', self)
 
@@ -3380,6 +3433,28 @@ class MainWindow(QMainWindow):
         typeMenu.addAction(readAct15)
 
         layerMenu.addMenu(typeMenu)
+
+        # Layers the app itself generated in Design (nodes/shots/sail),
+        # saved to <working dir>/GPKG_out -- kept as a separate submenu
+        # from the GeoPackage INPUT one above (GPKG_in), so it's always
+        # clear which is which. Same actions as Design > Load Design
+        # Layer (GPKG_out).
+        outMenu = QMenu('Design output (GPKG_out)', self)
+        outAllAct = QAction('All (Nodes + Shots + Sail)', self)
+        outAllAct.setStatusTip('Load Nodes, Shots and Sail Lines generated in Design, from GPKG_out')
+        outAllAct.triggered.connect(self.loadAllDesignLayersFromGpkg)
+        outMenu.addAction(outAllAct)
+        outMenu.addSeparator()
+        for _key, _label, _icon in (('nodes', 'Nodes', ':/icons/nodes.png'),
+                                    ('shots', 'Shots', ':/icons/shot.png'),
+                                    ('sail', 'Sail Lines', ':/icons/sail.png')):
+            _act = QAction(QIcon(_icon), _label + '...', self)
+            _act.setStatusTip('Load a Design-generated %s GeoPackage from GPKG_out' % _label)
+            _act.triggered.connect(
+                lambda checked=False, k=_key, l=_label: self.loadDesignLayerFromGpkg(k, l))
+            outMenu.addAction(_act)
+        layerMenu.addMenu(outMenu)
+
         readAct.triggered.connect(self.ogrNodesInput)
         readAct1.triggered.connect(self.ogrShotsInput)
         readAct2.triggered.connect(self.ogrSailInput)
@@ -3633,6 +3708,12 @@ class MainWindow(QMainWindow):
             'or delete (unload) them -- Ctrl+Shift+L')
         self.actLayerOrder.triggered.connect(self.showLayerOrderDialog)
         viewMenu.addAction(self.actLayerOrder)
+
+        self.actUnloadAllLayers = QAction('Unload All Layers', self)
+        self.actUnloadAllLayers.setStatusTip('Remove every loaded layer from the map '
+            '(files on disk are not deleted)')
+        self.actUnloadAllLayers.triggered.connect(self.unloadAllLayers)
+        viewMenu.addAction(self.actUnloadAllLayers)
 
         # Snapshots -- camera.png/rolo.png are loaded as plain files (like
         # fold.png/report.png elsewhere in this file), not through the
@@ -4178,18 +4259,18 @@ class MainWindow(QMainWindow):
         designMenu.addSeparator()
 
         # Load a previously generated Design layer (nodes/shots/sail)
-        # back from its GeoPackage copy in output_dir/GPKG (see
+        # back from its GeoPackage copy in output_dir/GPKG_out (see
         # _exportDesignLayerToGpkg/_gpkgDir) -- e.g. after reopening the
         # project, or to bring back a design whose in-memory layer was
         # replaced by a newer Design > .../Generate run. No keyboard
         # shortcuts, same reasoning as the Ring Fence/Obstrucoes items
         # (Layers > GeoPackage) -- avoids the app's existing Ctrl+key
         # collisions.
-        loadDesignMenu = QMenu('Load Design Layer (GPKG)', self)
+        loadDesignMenu = QMenu('Load Design Layer (GPKG_out)', self)
 
         loadAllGpkgAct = QAction('All (Nodes + Shots + Sail)', self)
         loadAllGpkgAct.setStatusTip('Load Nodes, Shots and Sail Lines together from their auto-saved '
-            'GPKG copies (output_dir/GPKG) -- no file dialogs, no azimuth/spacing questions, geometry '
+            'GPKG copies (output_dir/GPKG_out) -- no file dialogs, no azimuth/spacing questions, geometry '
             'taken directly from the survey\'s own Design parameters')
         loadDesignMenu.addAction(loadAllGpkgAct)
         loadAllGpkgAct.triggered.connect(self.loadAllDesignLayersFromGpkg)
@@ -4359,6 +4440,26 @@ class MainWindow(QMainWindow):
         # as plain files (like backgroundcolor.png elsewhere in this
         # file), not through the compiled :/icons/ resource -- just drop
         # them next to mapMenu.py for the icons to show up.
+        # Quick-load buttons for the Design layers saved in GPKG_out
+        # (one click, no file dialog, no questions -- see
+        # quickLoadDesignLayer). Their icons get a small green "OUT"
+        # badge so they're not confused with the Calculate Nodes/Shots
+        # buttons on the right, which GENERATE new grids.
+        self.toolbar.addSeparator()
+        self.quickLoadActions = {}
+        for _key, _label, _icon in (('nodes', 'Nodes', ':/icons/nodes.png'),
+                                    ('shots', 'Shots', ':/icons/shot.png'),
+                                    ('sail', 'Sail Lines', ':/icons/sail.png')):
+            _act = QAction(self._badgedIcon(_icon, 'OUT'),
+                           'Load %s from GPKG_out' % _label, self)
+            _act.setToolTip('Load %s (GPKG_out)\nCarrega %s.gpkg gerado no Design, sem dialogo'
+                            % (_label, _key))
+            _act.setStatusTip('Quick-load the Design-generated %s layer from GPKG_out/%s.gpkg'
+                              % (_label, _key))
+            _act.triggered.connect(lambda checked=False, k=_key: self.quickLoadDesignLayer(k))
+            self.toolbar.addAction(_act)
+            self.quickLoadActions[_key] = _act
+
         toolbarSpacer = QWidget()
         toolbarSpacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.toolbar.addWidget(toolbarSpacer)
@@ -4537,6 +4638,13 @@ class MainWindow(QMainWindow):
         """Remove the previous layer and add the incoming vector layer.
         Every externally loaded vector layer is transformed to the project
         CRS first; the source file itself is never changed."""
+        # remember where it came from (GPKG_in / GPKG_out / other) BEFORE
+        # reprojecting -- the reprojected copy is a memory layer and no
+        # longer knows its source file
+        try:
+            self.layerOrigin[name] = self._originTagForPath(new_layer.source())
+        except Exception:
+            self.layerOrigin[name] = ''
         if isinstance(new_layer, QgsVectorLayer):
             new_layer = self._reprojectIncomingVectorLayer(new_layer)
 
@@ -4602,16 +4710,18 @@ class MainWindow(QMainWindow):
      # handed to the canvas, instead of the old fixed nodes/shots/sail/
      # grid/pol2/polshot/halo/bathymetry/fold_map/azimuth_map order.
      styled = {}
+     self._restyledKeys = set()
      self.project.instance().addMapLayers(lay)
 
      if (next((x for x in lay if x.name() == 'nodes'), None)):
        layer=next((x for x in lay if x.name() == 'nodes'), None)
        if self.actShowNodesLayer.isChecked():
-         isymbol = QgsMarkerSymbol.createSimple({'color' : self.nodesColor.name(),
-                  'size' : str(self.nodesSize), 'name' : "circle" })
-         renderer = QgsSingleSymbolRenderer(isymbol)
-         layer.setRenderer(renderer)
-         layer.setOpacity(self.nodesOpacity)
+         if self._styleChanged('nodes', layer, (self.nodesColor.name(), self.nodesSize, self.nodesOpacity)):
+           isymbol = QgsMarkerSymbol.createSimple({'color' : self.nodesColor.name(),
+                    'size' : str(self.nodesSize), 'name' : "circle" })
+           renderer = QgsSingleSymbolRenderer(isymbol)
+           layer.setRenderer(renderer)
+           layer.setOpacity(self.nodesOpacity)
          styled['nodes'] = layer
      else:
        if self.actShowNodesLayer.isChecked():
@@ -4620,18 +4730,19 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'shots'), None)):
        layer=next((x for x in lay if x.name() == 'shots'), None)
        if self.actShowShotsLayer.isChecked():
-         # Point Cluster renderer was tried here and reverted: it turned
-         # every shot into a plain colored circle ("bolotas azuis"),
-         # losing the star shape, AND didn't actually reduce plotting
-         # time -- meaning the slowness isn't from painting individual
-         # symbols (which clustering would fix) but from something else
-         # in reading/rendering the layer itself, so this needs a
-         # different fix. Back to the plain single symbol for now.
-         isymbol = QgsMarkerSymbol.createSimple({'color' : self.shotsColor.name(),
-                  'size' : str(self.shotsSize), 'name' : "star" })
-         renderer = QgsSingleSymbolRenderer(isymbol)
-         layer.setRenderer(renderer)
-         layer.setOpacity(self.shotsOpacity)
+         if self._styleChanged('shots', layer, (self.shotsColor.name(), self.shotsSize, self.shotsOpacity)):
+           # Point Cluster renderer was tried here and reverted: it turned
+           # every shot into a plain colored circle ("bolotas azuis"),
+           # losing the star shape, AND didn't actually reduce plotting
+           # time -- meaning the slowness isn't from painting individual
+           # symbols (which clustering would fix) but from something else
+           # in reading/rendering the layer itself, so this needs a
+           # different fix. Back to the plain single symbol for now.
+           isymbol = QgsMarkerSymbol.createSimple({'color' : self.shotsColor.name(),
+                    'size' : str(self.shotsSize), 'name' : "star" })
+           renderer = QgsSingleSymbolRenderer(isymbol)
+           layer.setRenderer(renderer)
+           layer.setOpacity(self.shotsOpacity)
          styled['shots'] = layer
 
      else:
@@ -4643,11 +4754,12 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'sail'), None)):
        layer=next((x for x in lay if x.name() == 'sail'), None)
        if self.actShowSailLayer.isChecked():
-          isymbol = QgsMarkerSymbol.createSimple({'color' : self.sailColor.name(),
-                  'size' : str(self.sailSize), 'name' : "square" })
-          renderer = QgsSingleSymbolRenderer(isymbol)
-          layer.setRenderer(renderer)
-          layer.setOpacity(self.sailOpacity)
+          if self._styleChanged('sail', layer, (self.sailColor.name(), self.sailSize, self.sailOpacity)):
+            isymbol = QgsMarkerSymbol.createSimple({'color' : self.sailColor.name(),
+                    'size' : str(self.sailSize), 'name' : "square" })
+            renderer = QgsSingleSymbolRenderer(isymbol)
+            layer.setRenderer(renderer)
+            layer.setOpacity(self.sailOpacity)
           styled['sail'] = layer
      else:
        if self.actShowSailLayer.isChecked():
@@ -4658,10 +4770,11 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'grid'), None)):
        layer=next((x for x in lay if x.name() == 'grid'), None)
        if self.actShowGridLayer.isChecked():
-          isymbol = QgsMarkerSymbol.createSimple({'color' : "255,0,5",
-                  'size' : ".5", 'name' : "circle" })
-          renderer = QgsSingleSymbolRenderer(isymbol)
-          layer.setRenderer(renderer)
+          if self._styleChanged('grid', layer, ()):
+            isymbol = QgsMarkerSymbol.createSimple({'color' : "255,0,5",
+                    'size' : ".5", 'name' : "circle" })
+            renderer = QgsSingleSymbolRenderer(isymbol)
+            layer.setRenderer(renderer)
           styled['grid'] = layer
      else:
        if self.actShowGridLayer.isChecked():
@@ -4675,18 +4788,19 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'pol2'), None)):
        layer=next((x for x in lay if x.name() == 'pol2'), None)
        if self.actShowPolNodeLayer.isChecked():
-         fill_color = QColor(self.polNodeColor.red(), self.polNodeColor.green(),
-                     self.polNodeColor.blue(), 60)
-         symbol_layer = QgsSimpleFillSymbolLayer()
-         symbol_layer.setColor(fill_color)
-         symbol_layer.setStrokeColor(self.polNodeColor)
-         symbol_layer.setStrokeWidth(self.polNodeOutlineWidth)
-         isymbol = QgsFillSymbol()
-         isymbol.changeSymbolLayer(0, symbol_layer)
-         renderer = QgsSingleSymbolRenderer(isymbol)
-         layer.setRenderer(renderer)
-         layer.setOpacity(self.polNodeOpacity)
-         layer.triggerRepaint()
+         if self._styleChanged('pol2', layer, (self.polNodeColor.name(), self.polNodeOutlineWidth, self.polNodeOpacity)):
+           fill_color = QColor(self.polNodeColor.red(), self.polNodeColor.green(),
+                       self.polNodeColor.blue(), 60)
+           symbol_layer = QgsSimpleFillSymbolLayer()
+           symbol_layer.setColor(fill_color)
+           symbol_layer.setStrokeColor(self.polNodeColor)
+           symbol_layer.setStrokeWidth(self.polNodeOutlineWidth)
+           isymbol = QgsFillSymbol()
+           isymbol.changeSymbolLayer(0, symbol_layer)
+           renderer = QgsSingleSymbolRenderer(isymbol)
+           layer.setRenderer(renderer)
+           layer.setOpacity(self.polNodeOpacity)
+           layer.triggerRepaint()
          styled['pol2'] = layer
      else:
        if self.actShowPolNodeLayer.isChecked():
@@ -4695,18 +4809,19 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'polshot'), None)):
        layer=next((x for x in lay if x.name() == 'polshot'), None)
        if self.actShowPolShotLayer.isChecked():
-        fill_color = QColor(self.polShotColor.red(), self.polShotColor.green(),
-                    self.polShotColor.blue(), 60)
-        symbol_layer = QgsSimpleFillSymbolLayer()
-        symbol_layer.setColor(fill_color)
-        symbol_layer.setStrokeColor(self.polShotColor)
-        symbol_layer.setStrokeWidth(self.polShotOutlineWidth)
-        isymbol = QgsFillSymbol()
-        isymbol.changeSymbolLayer(0, symbol_layer)
-        renderer = QgsSingleSymbolRenderer(isymbol)
-        layer.setRenderer(renderer)
-        layer.setOpacity(self.polShotOpacity)
-        layer.triggerRepaint()
+        if self._styleChanged('polshot', layer, (self.polShotColor.name(), self.polShotOutlineWidth, self.polShotOpacity)):
+          fill_color = QColor(self.polShotColor.red(), self.polShotColor.green(),
+                      self.polShotColor.blue(), 60)
+          symbol_layer = QgsSimpleFillSymbolLayer()
+          symbol_layer.setColor(fill_color)
+          symbol_layer.setStrokeColor(self.polShotColor)
+          symbol_layer.setStrokeWidth(self.polShotOutlineWidth)
+          isymbol = QgsFillSymbol()
+          isymbol.changeSymbolLayer(0, symbol_layer)
+          renderer = QgsSingleSymbolRenderer(isymbol)
+          layer.setRenderer(renderer)
+          layer.setOpacity(self.polShotOpacity)
+          layer.triggerRepaint()
         styled['polshot'] = layer
      else:
        if self.actShowPolShotLayer.isChecked():
@@ -4715,18 +4830,19 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'halo'), None)):
        layer=next((x for x in lay if x.name() == 'halo'), None)
        if self.actShowHaloLayer.isChecked():
-        fill_color = QColor(self.haloColor.red(), self.haloColor.green(),
-                    self.haloColor.blue(), 0)
-        symbol_layer = QgsSimpleFillSymbolLayer()
-        symbol_layer.setColor(fill_color)
-        symbol_layer.setStrokeColor(self.haloColor)
-        symbol_layer.setStrokeWidth(self.haloOutlineWidth)
-        isymbol = QgsFillSymbol()
-        isymbol.changeSymbolLayer(0, symbol_layer)
-        renderer = QgsSingleSymbolRenderer(isymbol)
-        layer.setRenderer(renderer)
-        layer.setOpacity(self.haloOpacity)
-        layer.triggerRepaint()
+        if self._styleChanged('halo', layer, (self.haloColor.name(), self.haloOutlineWidth, self.haloOpacity)):
+          fill_color = QColor(self.haloColor.red(), self.haloColor.green(),
+                      self.haloColor.blue(), 0)
+          symbol_layer = QgsSimpleFillSymbolLayer()
+          symbol_layer.setColor(fill_color)
+          symbol_layer.setStrokeColor(self.haloColor)
+          symbol_layer.setStrokeWidth(self.haloOutlineWidth)
+          isymbol = QgsFillSymbol()
+          isymbol.changeSymbolLayer(0, symbol_layer)
+          renderer = QgsSingleSymbolRenderer(isymbol)
+          layer.setRenderer(renderer)
+          layer.setOpacity(self.haloOpacity)
+          layer.triggerRepaint()
         styled['halo'] = layer
      else:
        if self.actShowHaloLayer.isChecked():
@@ -4735,18 +4851,19 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'ringfence'), None)):
        layer=next((x for x in lay if x.name() == 'ringfence'), None)
        if self.actShowRingFenceLayer.isChecked():
-        fill_color = QColor(self.ringFenceColor.red(), self.ringFenceColor.green(),
-                    self.ringFenceColor.blue(), 0)
-        symbol_layer = QgsSimpleFillSymbolLayer()
-        symbol_layer.setColor(fill_color)
-        symbol_layer.setStrokeColor(self.ringFenceColor)
-        symbol_layer.setStrokeWidth(self.ringFenceOutlineWidth)
-        isymbol = QgsFillSymbol()
-        isymbol.changeSymbolLayer(0, symbol_layer)
-        renderer = QgsSingleSymbolRenderer(isymbol)
-        layer.setRenderer(renderer)
-        layer.setOpacity(self.ringFenceOpacity)
-        layer.triggerRepaint()
+        if self._styleChanged('ringfence', layer, (self.ringFenceColor.name(), self.ringFenceOutlineWidth, self.ringFenceOpacity)):
+          fill_color = QColor(self.ringFenceColor.red(), self.ringFenceColor.green(),
+                      self.ringFenceColor.blue(), 0)
+          symbol_layer = QgsSimpleFillSymbolLayer()
+          symbol_layer.setColor(fill_color)
+          symbol_layer.setStrokeColor(self.ringFenceColor)
+          symbol_layer.setStrokeWidth(self.ringFenceOutlineWidth)
+          isymbol = QgsFillSymbol()
+          isymbol.changeSymbolLayer(0, symbol_layer)
+          renderer = QgsSingleSymbolRenderer(isymbol)
+          layer.setRenderer(renderer)
+          layer.setOpacity(self.ringFenceOpacity)
+          layer.triggerRepaint()
         styled['ringfence'] = layer
      else:
        if self.actShowRingFenceLayer.isChecked():
@@ -4755,11 +4872,12 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'obs_surf'), None)):
        layer=next((x for x in lay if x.name() == 'obs_surf'), None)
        if self.actShowObsSurfLayer.isChecked():
-         isymbol = QgsMarkerSymbol.createSimple({'color' : self.obsSurfColor.name(),
-                  'size' : str(self.obsSurfSize), 'name' : "triangle" })
-         renderer = QgsSingleSymbolRenderer(isymbol)
-         layer.setRenderer(renderer)
-         layer.setOpacity(self.obsSurfOpacity)
+         if self._styleChanged('obs_surf', layer, (self.obsSurfColor.name(), self.obsSurfSize, self.obsSurfOpacity)):
+           isymbol = QgsMarkerSymbol.createSimple({'color' : self.obsSurfColor.name(),
+                    'size' : str(self.obsSurfSize), 'name' : "triangle" })
+           renderer = QgsSingleSymbolRenderer(isymbol)
+           layer.setRenderer(renderer)
+           layer.setOpacity(self.obsSurfOpacity)
          styled['obs_surf'] = layer
      else:
        if self.actShowObsSurfLayer.isChecked():
@@ -4768,18 +4886,19 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'obs_subsurf'), None)):
        layer=next((x for x in lay if x.name() == 'obs_subsurf'), None)
        if self.actShowObsSubsurfLayer.isChecked():
-         # This one can be points OR lines depending on what was loaded
-         # (see ogrObsSubsurfInput) -- pick the matching symbol type at
-         # style time instead of assuming one geometry.
-         if layer.geometryType() == QgsWkbTypes.LineGeometry:
-           isymbol = QgsLineSymbol.createSimple({'color' : self.obsSubsurfColor.name(),
-                    'width' : str(self.obsSubsurfWidth)})
-         else:
-           isymbol = QgsMarkerSymbol.createSimple({'color' : self.obsSubsurfColor.name(),
-                    'size' : str(self.obsSubsurfSize), 'name' : "diamond" })
-         renderer = QgsSingleSymbolRenderer(isymbol)
-         layer.setRenderer(renderer)
-         layer.setOpacity(self.obsSubsurfOpacity)
+         if self._styleChanged('obs_subsurf', layer, (self.obsSubsurfColor.name(), self.obsSubsurfSize, self.obsSubsurfWidth, self.obsSubsurfOpacity)):
+           # This one can be points OR lines depending on what was loaded
+           # (see ogrObsSubsurfInput) -- pick the matching symbol type at
+           # style time instead of assuming one geometry.
+           if layer.geometryType() == QgsWkbTypes.LineGeometry:
+             isymbol = QgsLineSymbol.createSimple({'color' : self.obsSubsurfColor.name(),
+                      'width' : str(self.obsSubsurfWidth)})
+           else:
+             isymbol = QgsMarkerSymbol.createSimple({'color' : self.obsSubsurfColor.name(),
+                      'size' : str(self.obsSubsurfSize), 'name' : "diamond" })
+           renderer = QgsSingleSymbolRenderer(isymbol)
+           layer.setRenderer(renderer)
+           layer.setOpacity(self.obsSubsurfOpacity)
          styled['obs_subsurf'] = layer
      else:
        if self.actShowObsSubsurfLayer.isChecked():
@@ -4789,22 +4908,23 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'bathymetry'), None)):
        layer=next((x for x in lay if x.name() == 'bathymetry'), None)
        if self.actShowRasterBathyLayer.isChecked():
+         if self._styleChanged('bathymetry', layer, ()):
 
-         fcn = QgsColorRampShader()
-         fcn.setColorRampType(QgsColorRampShader.Interpolated)
-         lst = [ QgsColorRampShader.ColorRampItem(0, QColor(255,0,0)), \
-         QgsColorRampShader.ColorRampItem(50, QColor(255,140,0)), \
-         QgsColorRampShader.ColorRampItem(100, QColor(255,250,205)), \
-         QgsColorRampShader.ColorRampItem(155, QColor(144,238,144)), \
-         QgsColorRampShader.ColorRampItem(255, QColor(100,249,237)) ]
+           fcn = QgsColorRampShader()
+           fcn.setColorRampType(QgsColorRampShader.Interpolated)
+           lst = [ QgsColorRampShader.ColorRampItem(0, QColor(255,0,0)), \
+           QgsColorRampShader.ColorRampItem(50, QColor(255,140,0)), \
+           QgsColorRampShader.ColorRampItem(100, QColor(255,250,205)), \
+           QgsColorRampShader.ColorRampItem(155, QColor(144,238,144)), \
+           QgsColorRampShader.ColorRampItem(255, QColor(100,249,237)) ]
 
-         fcn.setColorRampItemList(lst)
-         shader = QgsRasterShader()
-         shader.setRasterShaderFunction(fcn)
+           fcn.setColorRampItemList(lst)
+           shader = QgsRasterShader()
+           shader.setRasterShaderFunction(fcn)
 
-         renderer = QgsSingleBandPseudoColorRenderer(layer.dataProvider(), 1, shader)
-         layer.setRenderer(renderer)
-         layer.renderer().setOpacity(0.6)
+           renderer = QgsSingleBandPseudoColorRenderer(layer.dataProvider(), 1, shader)
+           layer.setRenderer(renderer)
+           layer.renderer().setOpacity(0.6)
 
          styled['bathymetry'] = layer
 
@@ -4816,7 +4936,8 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'fold_map'), None)):
        layer=next((x for x in lay if x.name() == 'fold_map'), None)
        if self.actShowFoldLayer.isChecked():
-         self.applyFoldRenderer(layer)
+         if self._styleChanged('fold_map', layer, (self.foldColorScale, self.foldOpacity, getattr(self, 'foldShowGrid', True))):
+           self.applyFoldRenderer(layer)
          styled['fold_map'] = layer
      else:
        if self.actShowFoldLayer.isChecked():
@@ -4834,19 +4955,20 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'bloco'), None)):
        layer = next((x for x in lay if x.name() == 'bloco'), None)
        if self.actShowBlocoLayer.isChecked():
-         if layer.geometryType() == QgsWkbTypes.PointGeometry:
-           symbol = QgsMarkerSymbol.createSimple({
-               'color': '#ff7f00', 'size': '3.0', 'name': 'circle'})
-           layer.setRenderer(QgsSingleSymbolRenderer(symbol))
-         elif layer.geometryType() == QgsWkbTypes.LineGeometry:
-           symbol = QgsLineSymbol.createSimple({
-               'color': '#ff7f00', 'width': '0.8'})
-           layer.setRenderer(QgsSingleSymbolRenderer(symbol))
-         else:
-           symbol = QgsFillSymbol.createSimple({
-               'color': '#ff7f00', 'outline_color': '#000000',
-               'outline_width': '0.6'})
-           layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+         if self._styleChanged('bloco', layer, ()):
+           if layer.geometryType() == QgsWkbTypes.PointGeometry:
+             symbol = QgsMarkerSymbol.createSimple({
+                 'color': '#ff7f00', 'size': '3.0', 'name': 'circle'})
+             layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+           elif layer.geometryType() == QgsWkbTypes.LineGeometry:
+             symbol = QgsLineSymbol.createSimple({
+                 'color': '#ff7f00', 'width': '0.8'})
+             layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+           else:
+             symbol = QgsFillSymbol.createSimple({
+                 'color': '#ff7f00', 'outline_color': '#000000',
+                 'outline_width': '0.6'})
+             layer.setRenderer(QgsSingleSymbolRenderer(symbol))
          styled['bloco'] = layer
        else:
          # The layer exists but is hidden. Keep the View checkbox as the
@@ -4860,7 +4982,8 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'azimuth_map'), None)):
        layer=next((x for x in lay if x.name() == 'azimuth_map'), None)
        if self.actShowAzimuthLayer.isChecked():
-         self.applyAzimuthRenderer(layer)
+         if self._styleChanged('azimuth_map', layer, (self.azimuthOpacity,)):
+           self.applyAzimuthRenderer(layer)
          styled['azimuth_map'] = layer
      else:
        if self.actShowAzimuthLayer.isChecked():
@@ -4877,13 +5000,84 @@ class MainWindow(QMainWindow):
              lay1.append(styled[key])
 
      self.project.instance().addMapLayers(lay1)
-     self.map_canvas.setLayers(lay1)
+
+     # Zoom to full extent only when a layer reaches the canvas for the
+     # FIRST time (just loaded/generated/recomputed). Plain show/hide or
+     # reorder keeps the current view: re-zooming on every toggle changed
+     # the extent, which threw away QGIS's per-layer render cache and
+     # forced every visible layer (shots especially) to redraw from
+     # scratch -- the main reason toggling felt slow.
+     shown_ids = set(l.id() for l in lay1)
+     needs_zoom = bool(shown_ids - self._zoomedLayerIds)
+     self._zoomedLayerIds |= shown_ids
+
+     if [l.id() for l in self.map_canvas.layers()] != [l.id() for l in lay1]:
+       self.map_canvas.setLayers(lay1)
+     # repaint ONLY the layers whose style really changed (their cached
+     # image is stale); everything else is reused from the render cache
+     for key in self._restyledKeys:
+       if key in styled:
+         styled[key].triggerRepaint()
      self._updateLayersLegend(lay1)
      self._updateSurveyInfoLegend()
 
-
-     self.map_canvas.zoomToFullExtent()
+     if needs_zoom:
+       self.map_canvas.zoomToFullExtent()
 ###
+
+    def unloadAllLayers(self):
+        """ Remove EVERY loaded layer from the map at once (View > Unload
+        All Layers, the "Unload all" button in ACTIVE LAYERS, and Layer
+        Order's "Remove All"). Same cleanup as removing them one by one
+        (_unloadLayer); files on disk are never touched. """
+        keys = []
+        for x in list(lay):
+            if x.name() not in keys:
+                keys.append(x.name())
+        if not keys:
+            QMessageBox.information(self, "Unload All Layers", "Nenhuma camada carregada.")
+            return
+        labels = ", ".join(LAYER_ORDER_LABELS.get(k, k) for k in keys)
+        reply = QMessageBox.question(self, "Unload All Layers",
+            "Descarregar TODAS as camadas do mapa?\n\n%s\n\n"
+            "Os arquivos no disco nao serao apagados." % labels,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        for k in keys:
+            self._unloadLayer(k)
+        self.layerOrigin.clear()
+        self._styleCache.clear()
+        self._lineCountCache.clear()
+        self._zoomedLayerIds.clear()
+        self.cmp_file = None
+        self.cmp_max_offset = None
+        self.cmp_extent = None
+        for name in ('foldLegendWidget', 'azimuthLegendDock'):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.hide()
+        self.showVisibleMapLayers()
+        self.map_canvas.refresh()
+        self._saveParams()
+        self.statusbar.showMessage("Todas as camadas foram descarregadas.", 4000)
+
+    def _styleChanged(self, key, layer, signature):
+        """ True when `layer` (the one currently registered under `key`)
+        needs its renderer (re)applied: it's a different layer object
+        than last time, or its Layer Preferences changed. Lets
+        showVisibleMapLayers skip setRenderer/setOpacity/triggerRepaint
+        on layers whose look didn't change, so QGIS can reuse their
+        cached render instead of redrawing them on every show/hide. """
+        try:
+            token = (layer.id(), tuple(signature))
+        except Exception:
+            return True
+        if self._styleCache.get(key) == token:
+            return False
+        self._styleCache[key] = token
+        self._restyledKeys.add(key)
+        return True
 
     def _unloadLayer(self, key):
         """ View > Layer Order... > Delete -- fully remove a loaded layer
@@ -4950,6 +5144,9 @@ class MainWindow(QMainWindow):
 
         def _addRow(key):
             label = LAYER_ORDER_LABELS.get(key, key)
+            origin = self.layerOrigin.get(key, '')
+            if origin and any(x.name() == key for x in lay):
+                label = "%s   [%s]" % (label, origin)
             act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, key)
@@ -5016,6 +5213,10 @@ class MainWindow(QMainWindow):
         actionRow.addWidget(resetBtn)
         actionRow.addStretch()
         actionRow.addWidget(deleteBtn)
+        removeAllBtn = QPushButton("Remove All")
+        removeAllBtn.setToolTip("Descarregar todas as camadas ao clicar em Apply "
+            "(arquivos no disco nao sao apagados)")
+        actionRow.addWidget(removeAllBtn)
         vbox.addLayout(actionRow)
 
         statusLabel = QLabel()
@@ -5122,6 +5323,24 @@ class MainWindow(QMainWindow):
             _refreshStatus()
 
         deleteBtn.clicked.connect(_removeSelected)
+
+        def _removeAll():
+            keys = [listWidget.item(i).data(Qt.UserRole) for i in range(listWidget.count())]
+            keys = [k for k in keys if k]
+            if not keys:
+                return
+            reply = QMessageBox.question(
+                dlg, "Remove All",
+                "Descarregar TODAS as %d camadas quando clicar em Apply?\n\n"
+                "Os arquivos no disco nao serao apagados." % len(keys),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            staged_removed.update(keys)
+            listWidget.clear()
+            _refreshStatus()
+
+        removeAllBtn.clicked.connect(_removeAll)
         listWidget.currentRowChanged.connect(lambda _row: _refreshStatus())
         _refreshStatus()
 
@@ -5177,7 +5396,7 @@ class MainWindow(QMainWindow):
         dlg.exec_()
 
     def ogrNodesInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            (name, ext) = os.path.basename(path[0]).split('.')
@@ -5192,7 +5411,7 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Nodes GeoPackage NOT loaded")
 
     def ogrShotsInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'shots', 'ogr')
@@ -5206,7 +5425,7 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Shot GeoPackage NOT loaded")
 
     def ogrSailInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'sail', 'ogr')
@@ -5220,7 +5439,7 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Sail GeoPackage NOT loaded")
 
     def ogrGridInput(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'grid', 'ogr')
@@ -5265,7 +5484,7 @@ class MainWindow(QMainWindow):
         layer should be loaded. The selected layer is kept as-is.
         """
         path = QFileDialog.getOpenFileName(
-            self, 'Open Bloco GeoPackage', self.input_dir,
+            self, 'Open Bloco GeoPackage', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if not path[0]:
             return
@@ -5338,7 +5557,7 @@ class MainWindow(QMainWindow):
                 "Nao foi possivel carregar a camada '{}' do GeoPackage.".format(layer_name))
 
     def ogrPol2Input(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            raw_layer = QgsVectorLayer(path[0], 'pol2', 'ogr')
@@ -5360,7 +5579,7 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Pol2 GeoPackage NOT loaded")
 
     def ogrPol3Input(self):
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            raw_layer = QgsVectorLayer(path[0], 'polshot', 'ogr')
@@ -5387,7 +5606,7 @@ class MainWindow(QMainWindow):
         same idea as Node Polygon/Shot Polygon: goes through
         toPolygonLayer so a GeoPackage already holding a closed polygon
         passes through as-is. """
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            raw_layer = QgsVectorLayer(path[0], 'ringfence', 'ogr')
@@ -5408,7 +5627,7 @@ class MainWindow(QMainWindow):
         """ Layers > GeoPackage > Obstrucoes Superficie -- point layer
         (surface obstructions: platforms, buoys, wrecks, etc.), loaded
         as-is like Nodes/Shots -- no polygon construction needed. """
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'obs_surf', 'ogr')
@@ -5426,7 +5645,7 @@ class MainWindow(QMainWindow):
         EITHER points or lines depending on the source file -- loaded
         as-is either way (see showVisibleMapLayers, which picks the
         matching symbol type at render time). """
-        path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir,
+        path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(),
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if path[0]:
            layer = QgsVectorLayer(path[0], 'obs_subsurf', 'ogr')
@@ -5555,11 +5774,12 @@ class MainWindow(QMainWindow):
              QMessageBox.about(self, "LAYER NOT LOADED", "Polshot txt-delimited NOT loaded")
 
     def rasterBathymetry(self):
-       path = QFileDialog.getOpenFileName(self, 'Open file', self.input_dir, options=QFileDialog.DontUseNativeDialog)
+       path = QFileDialog.getOpenFileName(self, 'Open file', self._gpkgInDir(), options=QFileDialog.DontUseNativeDialog)
        if path[0]:
            layer = QgsRasterLayer(path[0], "bathymetry")
            if layer.isValid():
              lay.append(layer)
+             self.layerOrigin['bathymetry'] = self._originTagForPath(path[0])
              QMessageBox.about(self, "LAYER LOADED!", "Bathymetry raster layer loaded")
            else:
              QMessageBox.about(self, "LAYER NOT LOADED", "Bathymetry raster NOT loaded")
@@ -6740,7 +6960,7 @@ class MainWindow(QMainWindow):
         shots/sail/grid/pol2/pol3, and auto-loading pol2.txt/
         polshot.txt at startup) and output (generated files: design
         grids, sail.txt, cmp_cache.cmp, survey_report.pdf, RASTER/
-        SNAPS/GPKG). self.input_dir and self.output_dir stay two
+        SNAPS/GPKG_in/GPKG_out). self.input_dir and self.output_dir stay two
         separate attributes internally -- most of the app still reads
         one or the other by name -- but from here on they're always
         set to the same value together, so there's nothing left to
@@ -7331,6 +7551,8 @@ class MainWindow(QMainWindow):
         x = margin
         y = max(self.map_canvas.height() - self.logoLabel.height() - margin, 0)
         self.logoLabel.move(x, y)
+        self.logoLabel.show()
+        self.logoLabel.raise_()
 
     def _updateProjectNameLabel(self):
         """ Refresh the top-left canvas overlay with the name of the
@@ -7597,7 +7819,12 @@ class MainWindow(QMainWindow):
         self.showVisibleMapLayers()
 
     def eventFilter(self, obj, event):
-        """Allow the ACTIVE LAYERS title bar to drag the whole overlay."""
+        """Allow the ACTIVE LAYERS title bar to drag the whole overlay.
+        Also keeps the logo pinned bottom-left whenever the map canvas
+        is resized/shown (see initUI)."""
+        if obj is getattr(self, 'map_canvas', None) and event.type() in (QEvent.Resize, QEvent.Show):
+            self._positionLogo()
+            return False
         title = getattr(self, 'layersLegendTitle', None)
         widget = getattr(self, 'layersLegendLabel', None)
         frame = getattr(self, 'mapFrame', None)
@@ -7706,9 +7933,17 @@ class MainWindow(QMainWindow):
             l_idx = self._findFieldIndex(layer, 'l')
             if l_idx < 0:
                 return None
+            # cached per layer object + feature count: this runs on every
+            # show/hide, and walking every feature of a big sail/nodes
+            # layer each time was noticeable
+            ck = (layer.id(), layer.featureCount())
+            if ck in self._lineCountCache:
+                return self._lineCountCache[ck]
+            req = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry).setSubsetOfAttributes([l_idx])
             vals = set()
-            for feat in layer.getFeatures():
+            for feat in layer.getFeatures(req):
                 vals.add(feat.attribute(l_idx))
+            self._lineCountCache[ck] = len(vals)
             return len(vals)
 
         n_obn = nodes_layer.featureCount() if nodes_layer is not None else None
@@ -7756,6 +7991,12 @@ class MainWindow(QMainWindow):
             return
         self.lblCRS.setText(self.projectCRS)
         self.lblCRS.setToolTip("Project CRS: %s (File > Set Project CRS...)" % self.projectCRS)
+
+    def showEvent(self, event):
+        QMainWindow.showEvent(self, event)
+        # final layout only settles after the first show -- reposition
+        # the logo on the next event-loop tick, once sizes are real
+        QTimer.singleShot(0, self._positionLogo)
 
     def resizeEvent(self, event):
         QMainWindow.resizeEvent(self, event)
@@ -10903,23 +11144,72 @@ class MainWindow(QMainWindow):
         return raster_dir
 
     def _gpkgDir(self):
-        """ <output_dir>/GPKG -- the project subfolder every Design-
+        """ <output_dir>/GPKG_out -- the project subfolder every Design-
         generated vector layer (Nodes Grid, Shots Grid, and the Sail
         Lines derived from it) is ALSO saved to, as a GeoPackage,
         alongside the plain "x y s l" .txt file each already gets
-        (nodesOutputFilename/shotsOutputFilename/sail.txt) -- same
-        output_dir convention as RASTER (Fold Map) and SNAPS
-        (snapshots), see _rasterDir/_snapsDir. Created on demand. """
-        gpkg_dir = os.path.join(self.output_dir, "GPKG")
+        (nodesOutputFilename/shotsOutputFilename/sail.txt). Kept apart
+        from GPKG_in (see _gpkgInDir), where the INPUT layers live
+        (bathymetry, nodes/shots received from outside, polygons...), so
+        what the app generated never gets mixed up with what was given
+        to it. Same output_dir convention as RASTER (Fold Map) and SNAPS
+        (snapshots), see _rasterDir/_snapsDir. Created on demand. Older
+        projects used a single GPKG/ subfolder -- see _designGpkgPath
+        for the read-only fallback to it. """
+        gpkg_dir = os.path.join(self.output_dir, GPKG_OUT_SUBDIR)
         try:
             os.makedirs(gpkg_dir, exist_ok=True)
         except OSError:
             pass
         return gpkg_dir
 
+    def _gpkgInDir(self):
+        """ <input_dir>/GPKG_in -- where the INPUT GeoPackages/rasters
+        are expected (bathymetry, nodes, shots, sail, polygons, bloco,
+        ring fence, obstructions): every Load layers > GeoPackage dialog
+        (and the bathymetry raster one) opens here. Only a default
+        starting folder -- any file elsewhere can still be picked.
+        Created on demand; falls back to input_dir if it can't be. """
+        gpkg_in = os.path.join(self.input_dir, GPKG_IN_SUBDIR)
+        try:
+            os.makedirs(gpkg_in, exist_ok=True)
+        except OSError:
+            return self.input_dir
+        return gpkg_in
+
+    def _designGpkgPath(self, layer_name):
+        """ Path of the saved Design GeoPackage for `layer_name`
+        ('nodes'/'shots'/'sail'): GPKG_out/<name>.gpkg, or -- only when
+        that doesn't exist yet -- the old GPKG/<name>.gpkg from before
+        the GPKG_in/GPKG_out split, so projects generated with the older
+        version still load. Never writes to the legacy folder. """
+        path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
+        if not os.path.exists(path):
+            legacy = os.path.join(self.output_dir, GPKG_LEGACY_SUBDIR, "%s.gpkg" % layer_name)
+            if os.path.exists(legacy):
+                return legacy
+        return path
+
+    def _originTagForPath(self, source):
+        """ 'GPKG_in' / 'GPKG_out' if `source` (a layer source string or
+        file path, possibly with a '|layername=...' suffix) lives inside
+        that project subfolder, '' otherwise. The legacy GPKG/ folder
+        only ever held Design output, so it counts as GPKG_out. """
+        if not source:
+            return ''
+        path = os.path.realpath(str(source).split('|')[0])
+        for tag, base, sub in (
+                (GPKG_OUT_SUBDIR, self.output_dir, GPKG_OUT_SUBDIR),
+                (GPKG_OUT_SUBDIR, self.output_dir, GPKG_LEGACY_SUBDIR),
+                (GPKG_IN_SUBDIR, self.input_dir, GPKG_IN_SUBDIR)):
+            folder = os.path.realpath(os.path.join(base, sub))
+            if path == folder or path.startswith(folder + os.sep):
+                return tag
+        return ''
+
     def _exportDesignLayerToGpkg(self, layer, layer_name):
         """ Save `layer` (a just-generated/reloaded Design layer --
-        nodes/shots/sail) as <output_dir>/GPKG/<layer_name>.gpkg,
+        nodes/shots/sail) as <output_dir>/GPKG_out/<layer_name>.gpkg,
         OVERWRITING any previous GeoPackage of the same name: this
         always mirrors the CURRENT design, not a history of every run
         (unlike the timestamped Fold Map rasters in RASTER -- there's
@@ -10939,15 +11229,16 @@ class MainWindow(QMainWindow):
                 layer, gpkg_path, "UTF-8", layer.crs(), "GPKG")
             err_code = write_result[0] if isinstance(write_result, tuple) else write_result
             if err_code == QgsVectorFileWriter.NoError:
+                self.layerOrigin[layer_name] = GPKG_OUT_SUBDIR
                 return gpkg_path
         except Exception:
             pass
         return None
 
     def loadAllDesignLayersFromGpkg(self):
-        """ Design > Load Design Layer (GPKG) > All (Nodes + Shots +
+        """ Design > Load Design Layer (GPKG_out) > All (Nodes + Shots +
         Sail) -- loads all three Design-generated layers at once from
-        their auto-saved GPKG copies in output_dir/GPKG (nodes.gpkg,
+        their auto-saved GPKG copies in output_dir/GPKG_out (nodes.gpkg,
         shots.gpkg, sail.gpkg), with NO file dialog and NO azimuth/dx/
         dy/n_sources questions: since these are already-generated
         Design layers, their real geometry is exactly known from the
@@ -10962,7 +11253,7 @@ class MainWindow(QMainWindow):
         n_sources * shots line spacing. Any layer whose GPKG file isn't
         there yet is just skipped (reported at the end), the other(s)
         still load normally. """
-        title = "Load Design Layers (GPKG)"
+        title = "Load Design Layers (GPKG_out)"
         gpkg_dir = self._gpkgDir()
         specs = [
             ('nodes', 'Nodes', self.actShowNodesLayer),
@@ -10972,7 +11263,7 @@ class MainWindow(QMainWindow):
         loaded = []
         missing = []
         for layer_name, friendly_name, view_checkbox in specs:
-            path = os.path.join(gpkg_dir, "%s.gpkg" % layer_name)
+            path = self._designGpkgPath(layer_name)
             layer = QgsVectorLayer(path, layer_name, 'ogr') if os.path.exists(path) else None
             if layer is None or not layer.isValid():
                 missing.append(friendly_name)
@@ -11009,10 +11300,89 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, title, "Nenhum arquivo GPKG encontrado em:\n%s" % gpkg_dir)
 
+    def _badgedIcon(self, icon_path, text):
+        """ Copy of the icon at `icon_path` with a small colored text
+        badge in its lower-right corner (used for the GPKG_out quick-load
+        toolbar buttons). Falls back to the plain icon on any problem. """
+        base = QIcon(icon_path)
+        try:
+            size = 48
+            pix = base.pixmap(size, size)
+            if pix.isNull():
+                pix = QPixmap(size, size)
+                pix.fill(Qt.transparent)
+            pix = pix.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            painter = QPainter(pix)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            font = QFont()
+            font.setBold(True)
+            font.setPixelSize(15)
+            painter.setFont(font)
+            w = painter.fontMetrics().width(text) + 6
+            h = 17
+            rect_x = size - w
+            rect_y = size - h
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 140, 70))
+            painter.drawRoundedRect(rect_x, rect_y, w, h, 4, 4)
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(rect_x, rect_y, w, h, Qt.AlignCenter, text)
+            painter.end()
+            return QIcon(pix)
+        except Exception:
+            return base
+
+    def quickLoadDesignLayer(self, layer_name):
+        """ Toolbar quick-load: load GPKG_out/<layer_name>.gpkg (nodes/
+        shots/sail) straight onto the map -- no file dialog, no
+        azimuth/spacing questions (geometry comes from the Design
+        parameters, exactly like Load layers > Design output > All), and
+        no popup on success, just a status-bar message. """
+        friendly = {'nodes': 'Nodes', 'shots': 'Shots', 'sail': 'Sail Lines'}.get(layer_name, layer_name)
+        path = self._designGpkgPath(layer_name)
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly,
+                "Arquivo nao encontrado:\n%s\n\nGere a camada pelo Design antes." % path)
+            return
+        layer = QgsVectorLayer(path, layer_name, 'ogr')
+        if not layer.isValid():
+            QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly,
+                "Nao foi possivel abrir o arquivo:\n%s" % path)
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.replaceLayerInLay(layer_name, layer)
+            view_checkbox = {
+                'nodes': self.actShowNodesLayer,
+                'shots': self.actShowShotsLayer,
+                'sail': self.actShowSailLayer,
+            }.get(layer_name)
+            if view_checkbox is not None:
+                view_checkbox.setChecked(True)
+            if layer_name == 'nodes':
+                self.nodesAzimuth = self.nodesDesignAzimuth
+                self.nodesDx = self.nodesDesignDx
+                self.nodesDy = self.nodesDesignDy
+            elif layer_name == 'shots':
+                self.shotsAzimuth = self.shotsDesignAzimuth
+                self.shotsDx = self.shotsDesignDx
+                self.shotsDy = self.shotsDesignDy
+                self.shotsNSources = self.shotsDesignNSources
+            elif layer_name == 'sail':
+                self.sailAzimuth = self.shotsDesignAzimuth
+                self.sailDx = self.shotsDesignDx / max(1, self.shotsDesignNSources)   # pop
+                self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
+            self.showVisibleMapLayers()
+            self._saveParams()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.statusbar.showMessage("%s carregado de %s (%d pontos)"
+            % (friendly, path, layer.featureCount()), 6000)
+
     def loadDesignLayerFromGpkg(self, layer_name, friendly_name):
-        """ Design > Load Design Layer (GPKG) > Nodes/Shots/Sail Lines...
+        """ Design > Load Design Layer (GPKG_out) > Nodes/Shots/Sail Lines...
         -- reload a Design-generated layer from its auto-saved
-        GeoPackage copy in output_dir/GPKG (see
+        GeoPackage copy in output_dir/GPKG_out (see
         _exportDesignLayerToGpkg/_gpkgDir), e.g. after reopening the
         project without the .txt/in-memory layer still around. The
         file dialog defaults straight into that GPKG folder (unlike
@@ -11021,9 +11391,9 @@ class MainWindow(QMainWindow):
         otherwise this does the same replaceLayerInLay + View-checkbox
         + geometry-resolution steps as those, so Survey Report/CMP/etc.
         pick up dx/dy/azimuth the same as any other load path. """
-        default_path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
+        default_path = self._designGpkgPath(layer_name)
         start_path = default_path if os.path.exists(default_path) else self._gpkgDir()
-        path, _ = QFileDialog.getOpenFileName(self, 'Load %s (GPKG)' % friendly_name, start_path,
+        path, _ = QFileDialog.getOpenFileName(self, 'Load %s (GPKG_out)' % friendly_name, start_path,
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
