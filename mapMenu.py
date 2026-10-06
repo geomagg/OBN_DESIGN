@@ -4,12 +4,12 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QGridLayout,QFileDialog, QTextEdit, QFrame, QActionGroup,
                              QMessageBox, QColorDialog, QStatusBar, QInputDialog,
                              QDockWidget, QWidget, QProgressDialog, QDialog, QSizePolicy,
-                             QTableWidget, QTableWidgetItem, QProgressBar, QComboBox,
+                             QTableWidget, QTableWidgetItem, QProgressBar, QComboBox, QTextBrowser,
                              QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
                              QFormLayout, QDoubleSpinBox, QToolButton, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
-from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap,
+from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap, QImage,
                           QPainter, QPen, QBrush, QPolygonF, QDoubleValidator, QIntValidator)
-from PyQt5.QtCore import Qt, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent, QVariant
+from PyQt5.QtCore import Qt, QUrl, QFile, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent, QVariant
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand,
@@ -30,6 +30,7 @@ from map_tool import PointPickTool
 from map_tool import MoveSelectionTool
 from map_tool import CircleSelectTool
 import math
+import re
 import bisect
 import time
 import urllib.parse
@@ -79,7 +80,7 @@ CMP_HEADER_SIZE = struct.calcsize(CMP_HEADER_FMT)
 CMP_RECORD_FMT = '<4d'   # mx, my, offset, azimuth
 CMP_RECORD_SIZE = struct.calcsize(CMP_RECORD_FMT)
 
-APP_VERSION = "2.6"
+APP_VERSION = "1.0"
 APP_PROJECT = "UFF / SHELL"
 
 # Layers > GeoPackage (was "Shapefiles") -- file dialog filter shared by
@@ -175,7 +176,212 @@ FOLD_COLOR_SCALES = {
     'Escala de cinza': [
         QColor(235, 235, 235), QColor(180, 180, 180), QColor(120, 120, 120),
         QColor(70, 70, 70), QColor(10, 10, 10)],
+    # The scales below are anchor colors -- the actual number of classes
+    # comes from min/max/interval (Layer Preferences > Fold Map Layer >
+    # Color scale) and the colors are interpolated between these anchors.
+    'Turbo (azul-vermelho, suave)': [
+        QColor(48, 18, 59), QColor(70, 117, 237), QColor(27, 207, 212),
+        QColor(97, 252, 108), QColor(210, 233, 53), QColor(254, 155, 45),
+        QColor(217, 56, 6), QColor(122, 4, 3)],
+    'Verdes (claro-escuro)': [
+        QColor(247, 252, 245), QColor(199, 233, 192), QColor(161, 217, 155),
+        QColor(116, 196, 118), QColor(65, 171, 93), QColor(35, 139, 69),
+        QColor(0, 90, 50), QColor(0, 60, 30)],
+    'Azul-Verde (claro-escuro)': [
+        QColor(247, 252, 240), QColor(204, 235, 197), QColor(123, 204, 196),
+        QColor(67, 162, 202), QColor(8, 104, 172), QColor(8, 64, 129)],
+    'Amarelo-Verde-Azul': [
+        QColor(255, 255, 204), QColor(194, 230, 153), QColor(120, 198, 121),
+        QColor(49, 163, 84), QColor(0, 104, 55), QColor(0, 69, 41)],
+    'Azuis (claro-escuro)': [
+        QColor(247, 251, 255), QColor(198, 219, 239), QColor(107, 174, 214),
+        QColor(33, 113, 181), QColor(8, 48, 107)],
+    'Plasma (azul-amarelo)': [
+        QColor(13, 8, 135), QColor(126, 3, 168), QColor(204, 71, 120),
+        QColor(248, 149, 64), QColor(240, 249, 33)],
+    'Inferno (preto-amarelo)': [
+        QColor(0, 0, 4), QColor(87, 16, 110), QColor(188, 55, 84),
+        QColor(249, 142, 9), QColor(252, 255, 164)],
+    'Magma (preto-branco)': [
+        QColor(0, 0, 4), QColor(81, 18, 124), QColor(183, 55, 121),
+        QColor(252, 137, 97), QColor(252, 253, 191)],
+    'Cividis (azul-amarelo)': [
+        QColor(0, 34, 78), QColor(65, 77, 107), QColor(124, 123, 120),
+        QColor(188, 175, 111), QColor(253, 234, 69)],
+    'Hot (preto-vermelho-branco)': [
+        QColor(10, 0, 0), QColor(180, 0, 0), QColor(255, 90, 0),
+        QColor(255, 210, 0), QColor(255, 255, 255)],
+    'Terreno': [
+        QColor(51, 51, 153), QColor(0, 153, 255), QColor(0, 204, 102),
+        QColor(255, 255, 153), QColor(153, 102, 51), QColor(255, 255, 255)],
 }
+
+# Fold Map color range modes (Layer Preferences > Fold Map Layer > Color
+# scale): 'theoretical' = 0 .. maximum theoretical fold of the survey,
+# pi * (Xmax^2 - Xmin^2) / (4 * node_dx * node_dy) -- for Xmin = 0 that's
+# (Xmax / (2*d))^2 * pi with a square node grid d x d; 'data' = min/max of
+# the computed map; 'manual' = min/max/interval typed by the user.
+FOLD_RANGE_MODES = [
+    ('theoretical', 'Fold maximo teorico do levantamento'),
+    ('data', 'Minimo/maximo do mapa calculado'),
+    ('manual', 'Manual (minimo, maximo e intervalo)'),
+]
+FOLD_MAX_CLASSES = 60
+
+
+def _logoFilePath():
+    """ Absolute path of the GISIS logo (LOGO_FILENAME next to
+    mapMenu.py), or None if it isn't there -- printed to the terminal
+    either way so a missing logo is easy to diagnose. """
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), LOGO_FILENAME)
+    if os.path.exists(path):
+        return path
+    print("[logo] arquivo nao encontrado: %s" % path)
+    return None
+
+
+_LOGO_IMAGE_CACHE = []
+
+
+def _logoImage():
+    """ The logo as a QImage (cached), or None. """
+    if _LOGO_IMAGE_CACHE:
+        return _LOGO_IMAGE_CACHE[0]
+    path = _logoFilePath()
+    img = QImage(path) if path else QImage()
+    if img.isNull():
+        if path:
+            print("[logo] nao foi possivel ler a imagem: %s" % path)
+        return None
+    _LOGO_IMAGE_CACHE.append(img)
+    return img
+
+
+class _ReportDocument(QTextDocument):
+    """ QTextDocument that serves the logo for REPORT_LOGO_URL itself
+    (setHtml() wipes resources added with addResource(), so the image
+    has to be provided on demand instead). Used for the PDF. """
+    def loadResource(self, rtype, url):
+        if rtype == QTextDocument.ImageResource and url.toString().endswith(REPORT_LOGO_URL):
+            img = _logoImage()
+            if img is not None:
+                return img
+        return super().loadResource(rtype, url)
+
+
+class _ReportBrowser(QTextBrowser):
+    """ Same as _ReportDocument, for the on-screen report window. """
+    def loadResource(self, rtype, url):
+        if rtype == QTextDocument.ImageResource and url.toString().endswith(REPORT_LOGO_URL):
+            img = _logoImage()
+            if img is not None:
+                return img
+        return super().loadResource(rtype, url)
+
+
+def _reportLineTable(key, caption, lengths_km, points=None):
+    """ Per-line table of the Survey Report wrapped in collapse
+    markers (<!--COLLAPSE:key:caption--> ... <!--/COLLAPSE:key-->):
+    the report window shows it collapsed with a click-to-expand link
+    (see _renderReportCollapsed); the PDF and an external browser show
+    it in full. """
+    has_pts = bool(points) and len(points) == len(lengths_km)
+    head = "<tr><th>Line</th><th>Km</th>%s</tr>" % ("<th>Points</th>" if has_pts else "")
+    body = "".join(
+        "<tr><td>%d</td><td>%.2f</td>%s</tr>"
+        % (i + 1, km, ("<td>%d</td>" % points[i]) if has_pts else "")
+        for i, km in enumerate(lengths_km))
+    cap = "%s (%d linhas)" % (caption, len(lengths_km))
+    return ("<!--COLLAPSE:%s:%s-->"
+            "<table border='1' cellspacing='0' cellpadding='4'>%s%s</table>"
+            "<!--/COLLAPSE:%s-->" % (key, cap, head, body, key))
+
+
+_REPORT_COLLAPSE_RE = re.compile(r"<!--COLLAPSE:(\w+):(.*?)-->(.*?)<!--/COLLAPSE:\1-->", re.S)
+
+
+def _reportAddToc(html):
+    """ Give every <h2> chapter an anchor and put a linked table of
+    contents (Indice) right after the report header. Each chapter also
+    gets a small 'topo' link back to the index. """
+    titles = []
+
+    def _anchor(m):
+        i = len(titles) + 1
+        titles.append(m.group(1))
+        return ('<a name="sec%d"></a><h2>%s <small><a href="#toc">&#8593; indice</a></small></h2>'
+                % (i, m.group(1)))
+
+    body = re.sub(r"<h2>(.*?)</h2>", _anchor, html)
+    if not titles:
+        return html
+    toc = ('<a name="toc"></a><p><b>Indice</b><br/>'
+           + "<br/>".join('&nbsp;&nbsp;%d. <a href="#sec%d">%s</a>' % (i + 1, i + 1, t)
+                          for i, t in enumerate(titles))
+           + "</p>")
+    first = body.find('<a name="sec1">')
+    return body[:first] + toc + body[first:]
+
+
+def _renderReportCollapsed(html, expanded):
+    """ Report HTML for the on-screen window: each COLLAPSE block is
+    shown as a clickable header (link 'toggle:<key>') and its table only
+    when its key is in `expanded`. """
+    def _sub(m):
+        key, cap, inner = m.group(1), m.group(2), m.group(3)
+        if key in expanded:
+            return ('<p><a href="toggle:%s"><b>&#9660; %s</b></a> '
+                    '<small>(clique para recolher)</small></p>%s' % (key, cap, inner))
+        return ('<p><a href="toggle:%s"><b>&#9654; %s</b></a> '
+                '<small>(clique para expandir)</small></p>' % (key, cap))
+    return _REPORT_COLLAPSE_RE.sub(_sub, html)
+
+
+def _resIcon(name):
+    """ QIcon for `name` from the compiled resource (:/icons/<name>,
+    icons.qrc -> icons.py); if icons.py hasn't been rebuilt yet with that
+    file, fall back to the PNG next to mapMenu.py so the button still
+    shows its image (looks in ICONS/ first, then next to mapMenu.py). """
+    res = ':/icons/%s' % name
+    if QFile.exists(res):
+        return QIcon(res)
+    here = os.path.dirname(os.path.realpath(__file__))
+    local = os.path.join(here, 'ICONS', name)
+    if not os.path.exists(local):
+        local = os.path.join(here, name)
+    if os.path.exists(local):
+        print("Aviso: '%s' nao esta compilado em icons.py -- usando o arquivo %s "
+              "(rode ./icon.sh)" % (name, local))
+        return QIcon(local)
+    print("Aviso: icone '%s' nao encontrado (nem em icons.py nem na pasta)" % name)
+    return QIcon()
+
+
+def _niceStep(span, target_classes=10):
+    """ A 'round' class interval (1/2/2.5/5 x 10^n) giving roughly
+    target_classes classes over `span`. """
+    if span <= 0:
+        return 1.0
+    raw = span / float(target_classes)
+    mag = 10 ** math.floor(math.log10(raw))
+    cands = [m * mag for m in (1.0, 2.0, 2.5, 5.0, 10.0)]
+    # the round interval whose class count is closest to the target
+    return min(cands, key=lambda st: abs(span / st - target_classes))
+
+
+def _interpRamp(anchors, t):
+    """ Color at position t (0..1) linearly interpolated between the
+    anchor QColors of a FOLD_COLOR_SCALES ramp. """
+    if len(anchors) == 1:
+        return QColor(anchors[0])
+    t = min(max(t, 0.0), 1.0)
+    pos = t * (len(anchors) - 1)
+    i = min(int(pos), len(anchors) - 2)
+    f = pos - i
+    a, b = anchors[i], anchors[i + 1]
+    return QColor(int(round(a.red() + (b.red() - a.red()) * f)),
+                  int(round(a.green() + (b.green() - a.green()) * f)),
+                  int(round(a.blue() + (b.blue() - a.blue()) * f)))
 FOLD_COLOR_SCALE_DEFAULT = 'Jet (azul-vermelho)'
 
 # Small JSON file, next to mapMenu.py, holding persisted app settings --
@@ -188,6 +394,9 @@ PARAMS_FILENAME = "obn_design_params.json"
 # taskbar icon and as a corner overlay on the map canvas. If the file is
 # missing, the app runs normally with no logo shown (see __init__/initUI).
 LOGO_FILENAME = "gisis_logo.png"
+# Name the logo is registered under in report QTextDocuments
+# (see _ReportDocument / _ReportBrowser).
+REPORT_LOGO_URL = "gisislogo.png"
 # Height (px) of the logo overlay in the bottom-left corner of the map.
 LOGO_HEIGHT_PX = 110
 
@@ -195,8 +404,9 @@ HELP_HTML = """
 <h2>OBN Design -- Manual rapido</h2>
 <p>Ferramenta para desenho e QC de aquisicao sismica OBN: plotagem de nodes,
 shots, sail lines e poligonos de area, alem de calculo de fold, azimute e
-diagramas offset-azimute. O logo da PRIO fica sobreposto no <b>canto
-inferior esquerdo</b> do mapa (se o arquivo <code>prio.png</code>
+diagramas offset-azimute. O logo da GISIS fica sobreposto no <b>canto
+inferior esquerdo</b> do mapa e da animacao da Vessel Operations
+Simulation (se o arquivo <code>gisis_logo.png</code>
 estiver na mesma pasta do programa) e se reposiciona sozinho quando a
 janela ou a legenda do fold/azimuth map muda de tamanho.</p>
 
@@ -286,7 +496,21 @@ de <i>Layer Preferences</i> e o que esta marcado no menu <i>View</i>.
 Util pra manter um arquivo de configuracao por projeto/levantamento,
 em vez de um unico conjunto de preferencias compartilhado entre todos.
 NAO salva as camadas em si (nodes/shots/sail/...) -- carregue-as
-normalmente (menu Layers) depois de abrir o projeto. Depois de abrir um
+normalmente (menu Layers ou botoes OUT) depois de abrir o projeto.
+<b>Open Project substitui o projeto atual no mapa</b>: todas as camadas
+do projeto anterior saem do mapa e entram so os <b>poligonos de nodes e
+de tiro</b> deste projeto (os arquivos de onde foram carregados, gravados
+no projeto; ou pol2.txt / polshot.txt da pasta do projeto). O projeto
+tambem lembra o <b>seu</b> ultimo Fold Map calculado: o botao Fold OUT
+carrega esse, e nunca o fold de outro projeto que esteja na mesma pasta
+RASTER.
+Do mesmo jeito, com um projeto aberto, os Nodes/Shots/Sail gerados no
+Design sao gravados em <i>GPKG_out/&lt;nome do projeto&gt;/</i> e o
+projeto guarda esses arquivos <b>e a geometria com que foram gerados</b>
+(azimute, espacamentos, numero de fontes). Os botoes OUT e o menu
+<i>Design output</i> carregam sempre os do projeto aberto. Projeto antigo
+sem esse registro: gere de novo, ou carregue o arquivo certo uma vez por
+<i>Load layers > Design output > Nodes/Shots/Sail Lines...</i>. Depois de abrir um
 projeto, carregar Nodes/Shots pelo Layers usa a direcao/espacamento/
 numero de fontes que ja estao no projeto direto, sem perguntar (ver
 Menu Layers acima). O nome do projeto aberto/salvo aparece sempre no
@@ -329,10 +553,12 @@ camadas geradas (todas de uma vez, ou uma a uma). Na janela <i>Layer
 Order</i>, cada camada mostra de onde veio: <i>[GPKG_in]</i> ou
 <i>[GPKG_out]</i>. Projetos antigos que ainda tem a pasta <i>GPKG</i>
 continuam carregando dela enquanto nao houver o arquivo em GPKG_out.</p>
-<p><b>Carregamento rapido.</b> Na barra de ferramentas ha tres botoes com
+<p><b>Carregamento rapido.</b> Na barra de ferramentas ha botoes com
 o selo verde <i>OUT</i> (Nodes, Shots, Sail Lines): um clique carrega
 direto o nodes.gpkg / shots.gpkg / sail.gpkg de GPKG_out, sem dialogo
-nem perguntas. Para tirar tudo do mapa de uma vez: <i>View > Unload All
+nem perguntas. Um quarto botao OUT, com o icone do Fold, carrega o
+<b>ultimo Fold Map calculado</b> (o fold_map_*.gpkg mais recente da pasta
+RASTER), ja com a escala de cores e a legenda. Para tirar tudo do mapa de uma vez: <i>View > Unload All
 Layers</i>, o botao <i>Unload all</i> na caixa ACTIVE LAYERS, ou
 <i>Remove All</i> na janela Layer Order (os arquivos no disco nao sao
 apagados). Mostrar/esconder ou reordenar camadas nao muda mais o zoom:
@@ -488,12 +714,20 @@ tambem fica gravada no arquivo de parametros.</p>
 <li><b>Fold Map Layer</b>:
   <ul>
   <li><i>Transparency</i> -- opacidade da camada.</li>
-  <li><b>Color scale</b> -- escolhe entre 5 escalas de cor prontas
-  (<i>Jet</i>, <i>Espectral</i>, <i>Viridis</i>,
-  <i>Vermelho-Amarelo-Verde</i>, <i>Escala de cinza</i>). Atalho
-  <b>Ctrl+B</b>. Ao contrario dos outros itens desta secao, <b>essa
-  escolha NAO fica gravada</b> no arquivo de parametros -- toda vez que o
-  programa abre, volta pra <i>Jet</i>.</li>
+  <li><b>Color scale</b> (<b>Ctrl+B</b>) -- uma janela so com: a
+  <i>escala</i> (Jet, Turbo, Espectral, Viridis, Plasma, Inferno, Magma,
+  Cividis, Verdes, Azul-Verde, Amarelo-Verde-Azul, Azuis,
+  Vermelho-Amarelo-Verde, Hot, Terreno, Cinza; com opcao de inverter) e a
+  <i>faixa</i> das classes: <b>Fold maximo teorico</b> (padrao: de 0 ate
+  &pi;&middot;(Xmax&sup2;&minus;Xmin&sup2;)/(4&middot;dx&middot;dy), com
+  Xmax/Xmin = offsets usados no calculo do fold e dx/dy = espacamento dos
+  nodes -- ex.: 8000 m e nodes 400x400 m da (8000/800)&sup2;&middot;&pi;
+  = 314), <b>minimo/maximo do mapa</b>, ou <b>Manual</b> com minimo,
+  maximo e intervalo. O numero de classes sai de (max&minus;min)/intervalo
+  (ate 60) e as cores sao interpoladas na escala. Valores abaixo do
+  minimo ou acima do maximo entram na primeira/ultima classe
+  (&lt; x / &gt;= x). A faixa e o intervalo ficam gravados; o nome da
+  escala continua voltando pra <i>Jet</i> quando o programa abre.</li>
   <li><i>Show bin grid lines</i> (checkbox) -- liga/desliga o contorno
   preto em volta de cada celula (bin) do fold map: marcado, fica com
   aparencia de grade; desmarcado, uma superficie de cor mais continua.</li>
@@ -531,6 +765,13 @@ cada acao no proprio menu Design -- ajuste-os uma vez (cada item abre uma
 caixa pequena, ou funciona como um checkbox) e eles ficam valendo, ja
 gravados automaticamente no arquivo de parametros, para todas as proximas
 vezes que voce clicar em Generate Nodes/Generate Shots.</p>
+<p><b>Generate Nodes / Generate Shots so CALCULAM e GRAVAM</b> (txt +
+GeoPackage do projeto em GPKG_out) -- <b>nao plotam</b> nada no mapa, porque
+plotar uma camada grande e o que mais demora. No fim aparece o resumo e o
+tempo; para ver as camadas use os botoes <b>Nodes OUT</b>, <b>Shots OUT</b>
+e <b>Sail OUT</b> da barra de ferramentas. Nodes/Shots/Sail antigos que
+estivessem no mapa sao retirados, ja que deixaram de corresponder ao
+desenho novo.</p>
 <ul>
 <li><b>Generate Nodes (grid in Polygon)</b> -- cria um grid regular de nodes
 dentro do poligono <i>pol2</i> (Node Polygon), usando os parametros
@@ -667,18 +908,18 @@ de bins do Fold Map.</li>
 <li><b>Fold Rose (Azimuth)</b> -- diagrama polar offset x azimute: angulo =
 azimute (0 = Norte, sentido horario), raio = offset (aneis), cor = fold.
 Requer a biblioteca <i>matplotlib</i> instalada no Python do QGIS.</li>
-<li><b>CMP File</b> -- cache em disco (formato binario .cmp, compacto e
+<li><b>Cache CMP (automatico)</b> -- cache em disco (formato binario .cmp, compacto e
 rapido de ler/escrever) dos pares fonte-receptor (midpoint, offset,
 azimute). Gerado e atualizado automaticamente na primeira vez que voce
 calcula Fold/Azimuth/Rose; calculos seguintes com offset menor ou igual ao
 ja calculado reaproveitam o arquivo, sem refazer a busca espacial nem
 estourar memoria em levantamentos grandes (os pares sao gravados direto no
 disco conforme sao calculados, nunca ficam todos na RAM de uma vez). O
-cache e reconhecido automaticamente entre sessoes (mesmo fechando e
-reabrindo o programa) e e invalidado sozinho se voce recarregar
-nodes/shots com dados diferentes. Normalmente voce nao precisa mexer
-neste submenu -- ele existe pra quem quiser gerar/salvar/carregar o cache
-manualmente.</li>
+cache fica em GPKG_out/&lt;projeto&gt;/ (um por projeto), e reaproveitado
+sozinho quando voce recarrega os MESMOS arquivos de nodes/shots do projeto
+(inclusive depois de fechar e reabrir o programa) e e descartado sozinho se
+eles mudarem. Nao ha nada para fazer manualmente -- por isso nao existe
+mais um submenu para ele.</li>
 <li><b>Nodes Halo (Expand Polygon)</b> -- expande (buffer pra fora) o
 poligono <i>pol2</i> (Node Polygon) por uma distancia fixa que voce
 informa (em metros), de modo que todo ponto da nova borda fique exatamente
@@ -689,31 +930,28 @@ cobertura extra pra gerar shots alem da borda dos nodes -- veja o checkbox
 <i>Use expanded polygon (halo)</i> em <i>Design > Shots Grid
 (Design)</i>.</li>
 <li><b>Survey Report (PDF)</b> (Ctrl+R, tambem na toolbar) -- gera um
-relatorio (com o logo da PRIO no topo) resumindo as camadas <i>nodes</i>,
+relatorio (com o logo da GISIS no topo) resumindo as camadas <i>nodes</i>,
 <i>shots</i> e <i>sail</i> que estiverem carregadas no momento (cada secao
 e pulada, com um aviso, se a camada correspondente nao estiver carregada).
 E uma acao de <b>um clique</b> -- os parametros usados (velocidade do
 navio, tempo de mudanca de linha, offset maximo do levantamento, tempo de
-registro e amostragem) vem direto do submenu <b>Survey Report
-(Parameters)</b>, logo abaixo, sem
+registro e amostragem) vem de <b>Survey Operation Parameters</b> e de
+<b>Design > Check Design Parameters</b>, sem
 nenhum dialogo perguntado na hora de gerar -- inclusive o PDF e salvo
 direto no arquivo configurado, sem pedir onde salvar. Abre numa
 <b>janela</b> assim que e calculado, alem de ser salvo em <b>PDF</b> (a
 janela aparece mesmo que o PDF nao seja salvo por algum erro).
-<p><b>Survey Report (Parameters)</b> (submenu):</p>
+<p><b>O Survey Report nao tem parametros proprios</b> -- ele usa:</p>
   <ul>
-  <li><i>Vessel speed (knots)</i> -- usada no calculo de tempo das
-  sail lines e no tempo de contaminacao dos shots.</li>
-  <li><i>Line-change time (min)</i> -- tempo medio de virada
-  entre sail lines, usado no tempo total estimado.</li>
-  <li><i>Survey maximum offset (m)</i>, <i>Record length
-  (s)</i> e <i>Sample rate (ms)</i> -- parametros de projeto do
-  levantamento, mostrados na nova secao <b>Survey Design</b> no topo do
-  relatorio (nao entram em nenhum calculo de fold/azimute -- sao so
-  informativos no relatorio; pra calcular Fold Map/Azimuth Map/Fold Rose
-  com um offset especifico, use os campos proprios desses itens).</li>
-  <li><i>Output filename (PDF)</i> -- nome do arquivo salvo em
-  output_dir ao gerar o relatorio (padrao <i>survey_report.pdf</i>).</li>
+  <li><b>Computations > Survey Operation Parameters...</b> (a mesma janela
+  da Vessel Operations Simulation): velocidade do navio fonte (tempo das
+  sail lines e tempo de contaminacao dos shots), tempo de mudanca de linha,
+  standby dos tiros (% somado ao total), velocidades/tempos do navio OBN.</li>
+  <li><b>Design > Check Design Parameters...</b>: grids de nodes e shots,
+  numero de fontes, e a secao <i>Acquisition</i> -- offset maximo, record
+  length e sample rate.</li>
+  <li>O PDF e salvo como <i>&lt;projeto&gt;_survey_report.pdf</i> na pasta de
+  trabalho (com uma copia .html para <i>Open Last Survey Report</i>).</li>
   </ul>
 <p>A secao <b>Survey Design</b> tambem mostra o <b>Blending time</b> ("pop"
 -- intervalo de tiro dividido pelo numero de fontes, configurado em
@@ -725,7 +963,7 @@ de shots real, quando ela estiver carregada.</p>
 <p>Logo apos a secao <b>Sources (Shots)</b>, uma nova secao <b>Fold</b>
 lista o fold nominal estimado em faixas de offset de 1000 em 1000 m
 (0-1000, 0-2000, ... ate 0-<i>offset maximo do levantamento</i>
-configurado em Survey Report (Parameters) -- a ultima linha da tabela
+configurado em Design > Check Design Parameters -- a ultima linha da tabela
 sempre bate exatamente com esse valor, mesmo que nao seja multiplo de
 1000). Formula: <b>Fold = PI &times; Foldx &times; Foldy</b>, onde
 <b>Foldx = offset / (2 &times; espacamento X dos nodes)</b> e <b>Foldy =
@@ -775,9 +1013,20 @@ pontos, espacamento X/Y, numero de linhas, km total e comprimento medio
 (sem area de poligono, ja que reaproveita o poligono de Shots), mais o
 tempo total navegando as sail lines, o numero de mudancas de linha, o
 tempo total de mudanca de linha/virada (numero de mudancas x tempo medio
-por mudanca) e o tempo total estimado (soma dos dois) -- todos os tempos
+por mudanca) e o tempo total estimado (soma dos dois), mais o standby
+(% do total) e o total com standby -- todos os tempos
 em horas, com os dias equivalentes entre parenteses (1 dia = 24 h).</li>
 </ul>
+<p><b>Vessel Operations Simulation -- mudancas de linha.</b> Cada troca
+de linha vira um trecho "MUDANDO DE LINHA" que dura o MAIOR entre o tempo
+de mudanca de linha configurado e o transito em linha reta ate o inicio
+da proxima linha. Navio Fonte: <i>Line-change time</i> do Survey Report;
+navio OBN (entre passadas de lancamento e entre linhas recolhidas):
+<i>Line change -- OBN vessel</i>. Com <i>Alternar sentido das linhas</i>
+marcado (padrao), as linhas sao feitas em vai-e-volta; desmarcado, toda
+linha comeca pela mesma ponta (o navio volta o comprimento inteiro). O
+<i>standby</i> e somado por cima do tempo total simulado (nao para os
+navios na animacao).</p>
 
 <h3>Dica de fluxo de trabalho</h3>
 <ol>
@@ -800,9 +1049,9 @@ se quiser visualizar rapido antes de gerar os dados reais.</li>
 <li>Calcule Fold Map, Azimuth Map ou Fold Rose em Computations -- o cache
 
 CMP cuida de deixar os calculos seguintes rapidos.</li>
-<li>Ajuste, se precisar, a <b>Survey Report (Parameters)</b> em
-Computations (velocidade do navio, tempo de mudanca de linha, offset
-maximo, tempo de registro, amostragem) e gere o <b>Survey Report
+<li>Ajuste, se precisar, <b>Survey Operation Parameters</b> (velocidades,
+mudanca de linha, standby) e <b>Check Design Parameters</b> (offset maximo,
+tempo de registro, amostragem) e gere o <b>Survey Report
 (PDF)</b> pra um resumo final -- tambem um clique so, sem dialogos.</li>
 </ol>
 """
@@ -979,6 +1228,62 @@ def _writeGridRowsFile(path, rows, progress_cb=None):
     if progress_cb:
         progress_cb(n, n)
 
+def _writeGridRowsGpkg(path, rows, crs_authid, layer_name, progress_cb=None):
+    """ Writes rows (x, y, station, line) as a point GeoPackage with
+    fields x, y, s, l -- plain GDAL/OGR, no QGIS layer objects, so it's
+    safe in the background worker (moves the slow GeoPackage export
+    off the main thread). Overwrites `path`. Returns True on success,
+    False if GDAL's Python bindings aren't available or anything fails
+    (the caller then falls back to the main-thread export). """
+    try:
+        from osgeo import ogr, osr
+    except Exception:
+        return False
+    try:
+        drv = ogr.GetDriverByName('GPKG')
+        if drv is None:
+            return False
+        if os.path.exists(path):
+            drv.DeleteDataSource(path)
+        ds = drv.CreateDataSource(path)
+        if ds is None:
+            return False
+        srs = osr.SpatialReference()
+        if not crs_authid or srs.SetFromUserInput(str(crs_authid)) != 0:
+            srs = None
+        try:
+            srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        except Exception:
+            pass
+        layer = ds.CreateLayer(layer_name, srs, ogr.wkbPoint)
+        for name, ftype in (('x', ogr.OFTReal), ('y', ogr.OFTReal),
+                            ('s', ogr.OFTInteger), ('l', ogr.OFTInteger)):
+            layer.CreateField(ogr.FieldDefn(name, ftype))
+        defn = layer.GetLayerDefn()
+        n = len(rows)
+        layer.StartTransaction()
+        for i, (x, y, st, ln) in enumerate(rows):
+            feat = ogr.Feature(defn)
+            feat.SetField('x', float(x))
+            feat.SetField('y', float(y))
+            feat.SetField('s', int(st))
+            feat.SetField('l', int(ln))
+            pt = ogr.Geometry(ogr.wkbPoint)
+            pt.AddPoint_2D(float(x), float(y))
+            feat.SetGeometry(pt)
+            layer.CreateFeature(feat)
+            feat = None
+            if progress_cb and i % 5000 == 0:
+                progress_cb(i, n)
+        layer.CommitTransaction()
+        ds = None
+        if progress_cb:
+            progress_cb(n, n)
+        return True
+    except Exception:
+        return False
+
+
 class ShotsSailGenWorker(QThread):
     """ Runs Shots grid generation + the derived Sail Lines calculation
     off the main thread (Gallotti asked for Generate Shots/Sail to run
@@ -1003,16 +1308,23 @@ class ShotsSailGenWorker(QThread):
     # most of the range; writing each file and the sail-line calc get
     # a smaller slice each. Loading the layers back on the main thread
     # (see _onShotsSailGenFinished) takes it from PCT_DONE to 100.
-    PCT_GRID_START, PCT_GRID_END = 0, 65
-    PCT_WRITE_SHOTS_START, PCT_WRITE_SHOTS_END = 65, 70
-    PCT_SAIL_START, PCT_SAIL_END = 70, 90
-    PCT_WRITE_SAIL_START, PCT_WRITE_SAIL_END = 90, 95
-    PCT_DONE = 95
+    PCT_GRID_START, PCT_GRID_END = 0, 45
+    PCT_WRITE_SHOTS_START, PCT_WRITE_SHOTS_END = 45, 50
+    PCT_GPKG_SHOTS_START, PCT_GPKG_SHOTS_END = 50, 65
+    PCT_SAIL_START, PCT_SAIL_END = 65, 74
+    PCT_WRITE_SAIL_START, PCT_WRITE_SAIL_END = 74, 77
+    PCT_GPKG_SAIL_START, PCT_GPKG_SAIL_END = 77, 85
+    # 85 -> 100: recording/reporting on the main thread (layers are NOT
+    # loaded on the map anymore -- see _onShotsSailGenFinished)
+    PCT_DONE = 85
 
     def __init__(self, poly_geom, dims, dx, dy, azimuth, start_line, start_station,
                  include_boundary, n_sources, shots_path, sail_path, parent=None,
-                 stagger=False):
+                 stagger=False, shots_gpkg_path=None, sail_gpkg_path=None, crs_authid=None):
         super().__init__(parent)
+        self.shots_gpkg_path = shots_gpkg_path
+        self.sail_gpkg_path = sail_gpkg_path
+        self.crs_authid = crs_authid
         self.poly_geom = poly_geom
         self.dims = dims
         self.dx = dx
@@ -1069,7 +1381,16 @@ class ShotsSailGenWorker(QThread):
                 progress_cb=lambda i, n: self._emitWriteProgress(
                     "shots.txt", self.PCT_WRITE_SHOTS_START, self.PCT_WRITE_SHOTS_END, i, n))
 
+            shots_gpkg_ok = False
+            if self.shots_gpkg_path:
+                self.progress.emit("Salvando shots.gpkg (GPKG_out)...")
+                shots_gpkg_ok = _writeGridRowsGpkg(
+                    self.shots_gpkg_path, rows, self.crs_authid, 'shots',
+                    progress_cb=lambda i, n: self._emitWriteProgress(
+                        "shots.gpkg", self.PCT_GPKG_SHOTS_START, self.PCT_GPKG_SHOTS_END, i, n))
+
             pop = self.dx / self.n_sources
+            sail_gpkg_ok = False
             sail_rows = None
             sail_path_written = None
             sail_error = None
@@ -1084,6 +1405,12 @@ class ShotsSailGenWorker(QThread):
                         progress_cb=lambda i, n: self._emitWriteProgress(
                             "sail.txt", self.PCT_WRITE_SAIL_START, self.PCT_WRITE_SAIL_END, i, n))
                     sail_path_written = self.sail_path
+                    if self.sail_gpkg_path:
+                        self.progress.emit("Salvando sail.gpkg (GPKG_out)...")
+                        sail_gpkg_ok = _writeGridRowsGpkg(
+                            self.sail_gpkg_path, sail_rows, self.crs_authid, 'sail',
+                            progress_cb=lambda i, n: self._emitWriteProgress(
+                                "sail.gpkg", self.PCT_GPKG_SAIL_START, self.PCT_GPKG_SAIL_END, i, n))
             except ValueError as e:
                 # Not enough shot lines to derive sail lines from -- the
                 # shots themselves are still fine, so this doesn't fail
@@ -1095,6 +1422,8 @@ class ShotsSailGenWorker(QThread):
             self.finished_ok.emit({
                 'rows': rows, 'shots_path': self.shots_path,
                 'sail_rows': sail_rows, 'sail_path': sail_path_written,
+                'shots_gpkg': self.shots_gpkg_path if shots_gpkg_ok else None,
+                'sail_gpkg': self.sail_gpkg_path if sail_gpkg_ok else None,
                 'sail_error': sail_error, 'pop': pop,
             })
         except Exception as e:
@@ -1167,7 +1496,9 @@ class VesselSimEngine(object):
     def __init__(self, obn_lines, source_lines, obn_speed_kn, source_speed_kn,
                  max_offset_m, lines_before_shoot, max_soak_hours=None,
                  obn_lines_per_pass=1, recovery_mode=SIM_RECOVERY_MODE_DEFAULT,
-                 recovery_speed_kn=None, pickup_min_per_node=0.0):
+                 recovery_speed_kn=None, pickup_min_per_node=0.0,
+                 source_turn_min=0.0, obn_turn_min=0.0, alternate_lines=True,
+                 standby_pct=0.0):
         self.obn_lines = obn_lines
         self.source_lines = source_lines
         self.obn_speed = max(obn_speed_kn, 0.01) * KNOTS_TO_MS
@@ -1194,6 +1525,23 @@ class VesselSimEngine(object):
         rec_kn = recovery_speed_kn if (recovery_speed_kn and recovery_speed_kn > 0) else obn_speed_kn
         self.recovery_speed = max(rec_kn, 0.01) * KNOTS_TO_MS
         self.pickup_s = max(float(pickup_min_per_node or 0.0), 0.0) * 60.0
+        # Line change: minimum time from the end of one line to the
+        # start of the next (turn + run-in), per vessel. The 'turn' leg
+        # takes max(turn time, straight transit at cruise speed), so a
+        # long transit is never shortened by a short turn time.
+        self.source_turn_s = max(float(source_turn_min or 0.0), 0.0) * 60.0
+        self.obn_turn_s = max(float(obn_turn_min or 0.0), 0.0) * 60.0
+        # alternate line direction (line 1 forward, line 2 backward, ...)
+        # for the source vessel and the OBN deployment passes -- the
+        # normal "vai-e-volta" pattern, instead of sailing back the whole
+        # line length before every line
+        self.alternate_lines = bool(alternate_lines)
+        # shooting standby (weather, equipment, fishing, ...) as a
+        # percentage of the total simulated time -- reported on top of
+        # the simulated timeline, not inserted into it
+        self.standby_pct = max(float(standby_pct or 0.0), 0.0)
+        self.n_source_turns = 0
+        self.n_obn_turns = 0
 
         self.obn_legs = []          # [{t0,t1,x0,y0,x1,y1,kind,line}]
         self.source_legs = []
@@ -1289,22 +1637,36 @@ class VesselSimEngine(object):
                 ys = [pts[i][1] for _, pts in block if i < len(pts)]
                 center.append((sum(xs) / len(xs), sum(ys) / len(ys)))
 
-            if (pos[0], pos[1]) != (center[0][0], center[0][1]):
-                dist = math.hypot(center[0][0] - pos[0], center[0][1] - pos[1])
+            # station-index order of this pass: forward, or backward on
+            # every other pass when alternating direction
+            order = list(range(max_len))
+            if self.alternate_lines and bi % 2 == 1:
+                order.reverse()
+            first = center[order[0]]
+
+            if (pos[0], pos[1]) != (first[0], first[1]):
+                dist = math.hypot(first[0] - pos[0], first[1] - pos[1])
                 dur = dist / self.obn_speed
+                kind = 'reposition'
+                if bi > 0:
+                    dur = max(dur, self.obn_turn_s)
+                    kind = 'turn'
+                    self.n_obn_turns += 1
                 self.obn_legs.append({'t0': t, 't1': t + dur,
-                    'x0': pos[0], 'y0': pos[1], 'x1': center[0][0], 'y1': center[0][1],
-                    'kind': 'reposition', 'line': block_label})
+                    'x0': pos[0], 'y0': pos[1], 'x1': first[0], 'y1': first[1],
+                    'kind': kind, 'line': block_label})
                 t += dur
-                pos = center[0]
+                pos = first
 
+            i0 = order[0]
             for line_num, pts in block:
-                if len(pts) > 0:
-                    self.obn_points.append({'x': pts[0][0], 'y': pts[0][1],
-                        'line': line_num, 'station': 0, 'deposit_t': t, 'pickup_t': None})
+                if i0 < len(pts):
+                    self.obn_points.append({'x': pts[i0][0], 'y': pts[i0][1],
+                        'line': line_num, 'station': i0, 'deposit_t': t, 'pickup_t': None})
 
-            for i in range(1, max_len):
-                x0, y0 = center[i - 1]
+            for k in range(1, max_len):
+                i = order[k]
+                x0, y0 = center[order[k - 1]]
                 x1, y1 = center[i]
                 dist = math.hypot(x1 - x0, y1 - y0)
                 dur = dist / self.obn_speed if dist > 0 else 0.0
@@ -1317,7 +1679,7 @@ class VesselSimEngine(object):
                         self.obn_points.append({'x': pts[i][0], 'y': pts[i][1],
                             'line': line_num, 'station': i, 'deposit_t': t, 'pickup_t': None})
 
-            pos = center[-1]
+            pos = center[order[-1]]
             for line_num, _ in block:
                 self.obn_line_deploy_end[line_num] = t
 
@@ -1411,13 +1773,20 @@ class VesselSimEngine(object):
         for li, (line_num, pts) in enumerate(self.source_lines):
             if li % 10 == 0:
                 self._progress("source", li / n_lines)
+            if self.alternate_lines and li % 2 == 1:
+                pts = list(reversed(pts))
             if (pos[0], pos[1]) != (pts[0][0], pts[0][1]):
                 t = self._appendSourceWait(pos, t, line_num)
                 dist = math.hypot(pts[0][0] - pos[0], pts[0][1] - pos[1])
                 dur = dist / self.source_speed
+                kind = 'reposition'
+                if li > 0:
+                    dur = max(dur, self.source_turn_s)
+                    kind = 'turn'
+                    self.n_source_turns += 1
                 self.source_legs.append({'t0': t, 't1': t + dur,
                     'x0': pos[0], 'y0': pos[1], 'x1': pts[0][0], 'y1': pts[0][1],
-                    'kind': 'reposition', 'line': line_num})
+                    'kind': kind, 'line': line_num})
                 t += dur
                 pos = pts[0]
 
@@ -1722,10 +2091,11 @@ class VesselSimEngine(object):
             if (pos[0], pos[1]) != (ordered[0][0], ordered[0][1]):
                 t = self._appendObnWait(pos, t, line_num)
                 dist = math.hypot(ordered[0][0] - pos[0], ordered[0][1] - pos[1])
-                dur = dist / self.obn_speed
+                dur = max(dist / self.obn_speed, self.obn_turn_s)
+                self.n_obn_turns += 1
                 self.obn_legs.append({'t0': t, 't1': t + dur,
                     'x0': pos[0], 'y0': pos[1], 'x1': ordered[0][0], 'y1': ordered[0][1],
-                    'kind': 'reposition', 'line': line_num})
+                    'kind': 'turn', 'line': line_num})
                 t += dur
                 pos = ordered[0]
 
@@ -1770,6 +2140,13 @@ class VesselSimCanvas(QWidget):
         self.polygons = polygons
         self.max_offset = max_offset
         self.setMinimumSize(500, 420)
+        # GISIS logo, bottom-left corner of the animation (same file as
+        # the main map's overlay); silently skipped if missing
+        self._logoPix = None
+        img = _logoImage()
+        if img is not None:
+            self._logoPix = QPixmap.fromImage(img).scaledToHeight(80, Qt.SmoothTransformation)
+            print("[logo] animacao dos navios: usando %s" % _logoFilePath())
         self.setStyleSheet("background-color: #dce9f0;")
 
         self.obn_pos = None
@@ -1890,6 +2267,9 @@ class VesselSimCanvas(QWidget):
         if self.source_pos is not None:
             self._drawShip(painter, self.source_pos, QColor(0, 60, 200))
 
+        if self._logoPix is not None:
+            painter.drawPixmap(10, self.height() - self._logoPix.height() - 10, self._logoPix)
+
         painter.end()
 
     def _drawPath(self, painter, pts, color):
@@ -1929,7 +2309,9 @@ class VesselSimulationDialog(QDialog):
                  obn_speed_kn, source_speed_kn, max_offset_m,
                  lines_before_shoot, max_soak_hours, obn_lines_per_pass=1,
                  recovery_mode=SIM_RECOVERY_MODE_DEFAULT,
-                 recovery_speed_kn=None, pickup_min_per_node=0.0):
+                 recovery_speed_kn=None, pickup_min_per_node=0.0,
+                 source_turn_min=0.0, obn_turn_min=0.0, alternate_lines=True,
+                 standby_pct=0.0, n_sources=None):
         super().__init__(parent)
         self.obn_lines = obn_lines
         self.source_lines = source_lines
@@ -1952,6 +2334,27 @@ class VesselSimulationDialog(QDialog):
             'Circulo tracejado = offset maximo (no navio OBN ate iniciar o recolhimento, '
             'depois no navio Fonte)')
         vbox.addWidget(legendLabel)
+
+        # Survey geometry actually being simulated: sail-line interval
+        # MEASURED on the loaded Sail Lines (not taken from the Design
+        # parameters), plus the number of sources -- so it's obvious
+        # right away if the sail layer on the map doesn't match the
+        # number of sources you think you're using.
+        sail_dy = self._medianLineSpacing(source_lines)
+        node_dy = self._medianLineSpacing(obn_lines)
+        geo = ["Sail lines: <b>%d</b>" % len(source_lines),
+               "intervalo entre sail lines: <b>%s</b>"
+               % (("%.1f m" % sail_dy) if sail_dy else "--")]
+        if n_sources:
+            geo.append("fontes: <b>%d</b>" % n_sources)
+            if sail_dy:
+                geo.append("intervalo entre linhas de tiro: <b>%.1f m</b>" % (sail_dy / n_sources))
+        geo.append("linhas de nodes: <b>%d</b> (intervalo %s)"
+                   % (len(obn_lines), ("%.1f m" % node_dy) if node_dy else "--"))
+        self.geometryLabel = QLabel(" &nbsp;|&nbsp; ".join(geo))
+        self.geometryLabel.setTextFormat(Qt.RichText)
+        self.geometryLabel.setStyleSheet("background: #eef4fb; padding: 3px 6px; border-radius: 4px;")
+        vbox.addWidget(self.geometryLabel)
 
         self.canvas = VesselSimCanvas(obn_lines, source_lines, polygons, max_offset_m, self)
         vbox.addWidget(self.canvas, 1)
@@ -2016,6 +2419,20 @@ class VesselSimulationDialog(QDialog):
         paramGrid.addWidget(QLabel("Tempo por no:"), 4, 2)
         pick_box, self.pickupMinEdit = _numericEdit(pickup_min_per_node or 0.0, 0.0, 600.0, 1, "min", self)
         paramGrid.addWidget(pick_box, 4, 3)
+
+        paramGrid.addWidget(QLabel("Mud. linha Fonte:"), 5, 0)
+        sturn_box, self.sourceTurnEdit = _numericEdit(source_turn_min or 0.0, 0.0, 1440.0, 1, "min", self)
+        paramGrid.addWidget(sturn_box, 5, 1)
+        paramGrid.addWidget(QLabel("Mud. linha OBN:"), 5, 2)
+        oturn_box, self.obnTurnEdit = _numericEdit(obn_turn_min or 0.0, 0.0, 1440.0, 1, "min", self)
+        paramGrid.addWidget(oturn_box, 5, 3)
+
+        self.alternateChk = QCheckBox("Alternar sentido das linhas (vai-e-volta)", self)
+        self.alternateChk.setChecked(bool(alternate_lines))
+        paramGrid.addWidget(self.alternateChk, 6, 0, 1, 2)
+        paramGrid.addWidget(QLabel("Standby:"), 6, 2)
+        sb_box, self.standbyEdit = _numericEdit(standby_pct or 0.0, 0.0, 500.0, 1, "%", self)
+        paramGrid.addWidget(sb_box, 6, 3)
 
         recalcBtn = QPushButton("Recalcular")
         recalcBtn.clicked.connect(self._rebuildEngine)
@@ -2119,6 +2536,9 @@ class VesselSimulationDialog(QDialog):
             max_offset = _readNumericEdit(self.maxOffsetEdit, 1.0, 1000000.0)
             recovery_speed = _readNumericEdit(self.recoverySpeedEdit, 0.1, 30.0)
             pickup_min = _readNumericEdit(self.pickupMinEdit, 0.0, 600.0)
+            source_turn = _readNumericEdit(self.sourceTurnEdit, 0.0, 1440.0)
+            obn_turn = _readNumericEdit(self.obnTurnEdit, 0.0, 1440.0)
+            standby = _readNumericEdit(self.standbyEdit, 0.0, 500.0)
         except ValueError as exc:
             QMessageBox.warning(self, "Parametros da simulacao", str(exc))
             return
@@ -2127,7 +2547,9 @@ class VesselSimulationDialog(QDialog):
             obn_speed, source_speed, max_offset, lines_before,
             self.max_soak_hours, lines_per_pass,
             recovery_mode=self.recoveryModeCombo.currentData(),
-            recovery_speed_kn=recovery_speed, pickup_min_per_node=pickup_min)
+            recovery_speed_kn=recovery_speed, pickup_min_per_node=pickup_min,
+            source_turn_min=source_turn, obn_turn_min=obn_turn,
+            alternate_lines=self.alternateChk.isChecked(), standby_pct=standby)
 
         # the ENTIRE timeline (every leg, every offset-clearance check)
         # is computed here, in full, before Play is ever enabled --
@@ -2284,6 +2706,7 @@ class VesselSimulationDialog(QDialog):
         source_waiting = source_leg is not None and source_leg['kind'].startswith('idle_wait')
         self.sourceSpeedDisplay.setText(
             ("%.2f nos (PARADO -- offset)" % source_kn) if (source_waiting and source_kn == 0.0)
+            else ("MUDANDO DE LINHA") if (source_leg is not None and source_leg['kind'] == 'turn')
             else ("%.2f nos" % source_kn) if source_kn is not None else "-- nos")
         self.sourceSpeedDisplay.setStyleSheet(
             "font-weight: bold; color: #a04000;" if source_waiting else "font-weight: bold;")
@@ -2293,6 +2716,7 @@ class VesselSimulationDialog(QDialog):
         self.obnSpeedDisplay.setText(
             ("%.2f nos (PARADO -- offset)" % obn_kn) if (obn_waiting and obn_kn == 0.0)
             else ("%.2f nos (RECOLHENDO NO)" % obn_kn) if obn_picking
+            else ("MUDANDO DE LINHA") if (obn_leg is not None and obn_leg['kind'] == 'turn')
             else ("%.2f nos" % obn_kn) if obn_kn is not None else "-- nos")
         self.obnSpeedDisplay.setStyleSheet(
             "font-weight: bold; color: #a04000;" if obn_waiting else "font-weight: bold;")
@@ -2302,6 +2726,30 @@ class VesselSimulationDialog(QDialog):
             self.vesselDistanceDisplay.setText("%.0f m (offset max: %.0f m)" % (d, engine.max_offset))
         else:
             self.vesselDistanceDisplay.setText("--")
+
+    @staticmethod
+    def _medianLineSpacing(lines):
+        """ Median perpendicular distance (m) between consecutive lines
+        of a [(line_num, [(x, y), ...]), ...] list: line direction from
+        the longest line's end points, each line's centroid projected on
+        the perpendicular, sorted, median of the gaps. None if it can't
+        be measured. """
+        lines = [pts for _, pts in lines if len(pts) >= 1]
+        if len(lines) < 2:
+            return None
+        longest = max(lines, key=lambda pts: math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]))
+        dx = longest[-1][0] - longest[0][0]
+        dy = longest[-1][1] - longest[0][1]
+        n = math.hypot(dx, dy)
+        if n <= 0:
+            return None
+        vx, vy = -dy / n, dx / n
+        proj = sorted(sum(p[0] for p in pts) / len(pts) * vx + sum(p[1] for p in pts) / len(pts) * vy
+                      for pts in lines)
+        gaps = sorted(b - a for a, b in zip(proj, proj[1:]) if b - a > 1e-6)
+        if not gaps:
+            return None
+        return gaps[len(gaps) // 2]
 
     @staticmethod
     def _legSpeedFromLeg(leg):
@@ -2330,7 +2778,10 @@ class VesselSimulationDialog(QDialog):
         shot = sum(1 for lt in engine.source_line_end.values() if lt <= t)
         return ("Linhas de Nodes lancadas: <b>%d/%d</b> (recolhidas: <b>%d/%d</b>) "
             "&nbsp;&nbsp;|&nbsp;&nbsp; Sail Lines: <b>%d/%d</b>"
-            % (laid, n_obn, recovered, n_obn, shot, n_source))
+            "&nbsp;&nbsp;|&nbsp;&nbsp; Mudancas de linha: Fonte %d x %.0f min, OBN %d x %.0f min"
+            % (laid, n_obn, recovered, n_obn, shot, n_source,
+               engine.n_source_turns, engine.source_turn_s / 60.0,
+               engine.n_obn_turns, engine.obn_turn_s / 60.0))
 
     def _statusText(self, t):
         # Per user request, this line shows only the elapsed simulated
@@ -2338,7 +2789,15 @@ class VesselSimulationDialog(QDialog):
         # here but were removed (they're still visible via the
         # sourceSpeedDisplay/obnSpeedDisplay/vesselDistanceDisplay row).
         elapsed_h = t / 3600.0
-        return "Tempo simulado: %.1f h (%.1f dias)" % (elapsed_h, elapsed_h / 24.0)
+        txt = "Tempo simulado: %.1f h (%.1f dias)" % (elapsed_h, elapsed_h / 24.0)
+        engine = self.engine
+        if engine is not None and engine.total_t > 0:
+            total_h = engine.total_t / 3600.0
+            sb_h = total_h * engine.standby_pct / 100.0
+            txt += (" &nbsp;|&nbsp; Total operacao: %.1f h + standby %.0f%% (%.1f h) = "
+                    "<span style='color:#004a99'>%.1f h (%.1f dias)</span>"
+                    % (total_h, engine.standby_pct, sb_h, total_h + sb_h, (total_h + sb_h) / 24.0))
+        return txt
 
     @staticmethod
     def _legAt(legs, t):
@@ -2672,6 +3131,9 @@ class MainWindow(QMainWindow):
         # layer key ('nodes', 'shots', ...) -> 'GPKG_in' / 'GPKG_out' / ''
         # (where the currently loaded layer came from; shown in Layer Order)
         self.layerOrigin = {}
+        # layer key -> file it was loaded from (before any reprojection),
+        # used to tell whether the CMP cache still matches nodes/shots
+        self.layerSourceFile = {}
         # render-speed caches for showVisibleMapLayers (see _styleChanged)
         self._styleCache = {}
         self._zoomedLayerIds = set()
@@ -2680,7 +3142,7 @@ class MainWindow(QMainWindow):
         global curr_dir
         curr_dir = os.path.dirname(os.path.realpath(__file__))
 
-        # PRIO logo -- window/taskbar icon, plus a corner overlay on the
+        # GISIS logo -- window/taskbar icon, plus a corner overlay on the
         # map canvas set up in initUI(). The image ships next to
         # mapMenu.py (LOGO_FILENAME); if it's missing, the app runs
         # normally with no logo shown.
@@ -2818,6 +3280,31 @@ class MainWindow(QMainWindow):
         # stopped on each node to pick it up.
         self.simRecoverySpeed = None     # nos
         self.simPickupMinPerNode = 0.0   # min/no
+        # line change of the OBN vessel (between deployment passes and
+        # between recovered lines); the source vessel's line change is
+        # surveyTurnTime (Survey Report parameters), shared with the report
+        self.simObnTurnMin = 30.0        # min
+        # where this project's polygons came from ({'path', 'kind':
+        # 'txt'|'ogr'}), and its last calculated Fold Map file -- both
+        # saved in the project .json so File > Open Project brings back
+        # exactly this project's polygons and fold, never another's
+        self.polygonSources = {'pol2': None, 'polshot': None}
+        self.lastFoldPath = None
+        # this project's own generated Design layers: {'nodes'|'shots'|
+        # 'sail': {'path', 'azimuth', 'dx', 'dy', 'n_sources'}} -- the
+        # OUT buttons / Design output loaders use these, never another
+        # project's files sitting in the same GPKG_out
+        self.designLayerPaths = {}
+        self.lastReportPath = None   # this project's last Survey Report (.html)
+        # this project's CMP cache and the exact nodes/shots files it was
+        # built from: {'path', 'max_offset', 'nodes': [file, mtime, size],
+        # 'shots': [...]} -- reused automatically whenever those same
+        # files are loaded again (see _tryAdoptProjectCmpCache)
+        self.cmpCacheMeta = None
+        self.simAlternateLines = True    # vai-e-volta
+        # shooting standby as % of total operation time (simulation and
+        # Survey Report)
+        self.surveyStandbyPct = 0.0
 
         # default layer styling (color/size/transparency/legend
         # visibility), can be changed via Layer Preferences menu -- also
@@ -2857,6 +3344,16 @@ class MainWindow(QMainWindow):
         self.foldRanges = []
         self.foldLegendVisible = False
         self.foldShowGrid = True   # outline each fold bin cell (the "grid" look) or not
+        # Fold Map color range (see FOLD_RANGE_MODES / setFoldColorScale)
+        self.foldRangeMode = 'theoretical'
+        self.foldRangeMin = 0.0
+        self.foldRangeMax = 100.0
+        self.foldRangeStep = 10.0
+        self.foldScaleReverse = False
+        # offsets used by the last Fold Map computation (feed the
+        # theoretical maximum fold); None -> Survey Report max offset
+        self.foldLastMinOffset = None
+        self.foldLastMaxOffset = None
         self.foldColorScale = FOLD_COLOR_SCALE_DEFAULT
         self.azimuthOpacity = 0.6
         self.azimuthRanges = []
@@ -2991,42 +3488,11 @@ class MainWindow(QMainWindow):
         # tambem pergunta o azimute/espacamento das linhas, ver
         # _askLineGeometry).
 
-        pol2path = "/pol2.txt"
-        filename = "file://"+curr_d+pol2path
-        uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
-        raw_layer = QgsVectorLayer(uri, "pol2", "delimitedtext")
-        pol2_ok = raw_layer.isValid()
-        if pol2_ok:
-            poly_layer = self.toPolygonLayer(raw_layer, "pol2")
-            if poly_layer:
-                lay.append(poly_layer)
-            else:
-                pol2_ok = False
-        # if invalid/unavailable, silently skip -- the app opens fine without it
-
-        pol3path = "/polshot.txt"
-        filename = "file://"+curr_d+pol3path
-        uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
-        raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
-        if not raw_layer.isValid():
-            # fallback: some setups name this file "pol3.txt" instead of "polshot.txt"
-            pol3path_alt = "/pol3.txt"
-            filename = "file://"+curr_d+pol3path_alt
-            uri=filename+"?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s" % ("  ", self._crsParam(), "L", "S", "X", "Y")
-            raw_layer = QgsVectorLayer(uri, "polshot", "delimitedtext")
-        polshot_ok = raw_layer.isValid()
-        if polshot_ok:
-            poly_layer = self.toPolygonLayer(raw_layer, "polshot")
-            if poly_layer:
-                lay.append(poly_layer)
-            else:
-                polshot_ok = False
-        # if invalid/unavailable, silently skip -- the app opens fine without it
-
-        # show whichever polygons actually loaded; nodes/shots/sail/grid are
-        # only loaded (and shown) once the user brings them in via Layers
-        self.actShowPolNodeLayer.setChecked(pol2_ok)
-        self.actShowPolShotLayer.setChecked(polshot_ok)
+        # Node/shot polygons of the current project (the ones recorded
+        # in the settings/project file, else pol2.txt and polshot.txt/
+        # pol3.txt in the input folder) -- same routine as File > Open
+        # Project, see _loadProjectPolygons. Silently skipped if absent.
+        self._loadProjectPolygons()
         # silent=True: any other "View" checkbox restored as checked from
         # a previous session (nodes/shots/sail/grid/...) but whose layer
         # isn't actually loaded yet (none of those auto-load at startup)
@@ -3090,7 +3556,7 @@ class MainWindow(QMainWindow):
         # canvas, so it's always visible which project (if any) is
         # loaded. Updated by openProjectFile/saveProjectAs -- see
         # _updateProjectNameLabel. Repositioned on resize, same pattern
-        # as the PRIO logo below.
+        # as the GISIS logo below.
         self.projectNameLabel = QLabel(self.map_canvas)
         self.projectNameLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.projectNameLabel.setStyleSheet(
@@ -3191,7 +3657,7 @@ class MainWindow(QMainWindow):
         self._updateLayersLegend(self.map_canvas.layers())
 #
 #
-        # PRIO logo overlay -- bottom-left corner of the map canvas,
+        # GISIS logo overlay -- bottom-left corner of the map canvas,
         # repositioned on resize (see resizeEvent/_positionLogo below).
         # Mouse-transparent so it never blocks map interaction.
         self.logoLabel = None
@@ -3255,7 +3721,7 @@ class MainWindow(QMainWindow):
 
         # Docking/undocking the azimuth legend resizes map_canvas without
         # resizing the main window itself, so our resizeEvent() override
-        # (which repositions the PRIO logo overlay) never fires and the
+        # (which repositions the GISIS logo overlay) never fires and the
         # logo is left wherever it was. visibilityChanged catches every
         # way the dock's visibility can change -- the toggle action/
         # toolbar button, AND the dock's own close button ("x") -- and
@@ -3536,7 +4002,7 @@ class MainWindow(QMainWindow):
         ukooaNodesAct.triggered.connect(lambda: self.loadUKOOA(record_type='NODE'))
         ukooaMenu.addAction(ukooaNodesAct)
 
-        ukooaShotsAct = QAction(QIcon(":/icons/shots.png"), 'Shots', self)
+        ukooaShotsAct = QAction(QIcon(":/icons/shot.png"), 'Shots', self)
         ukooaShotsAct.setStatusTip('Load UKOOA/SPS source records (S) as Shots')
         ukooaShotsAct.triggered.connect(lambda: self.loadUKOOA(record_type='S'))
         ukooaMenu.addAction(ukooaShotsAct)
@@ -3715,21 +4181,19 @@ class MainWindow(QMainWindow):
         self.actUnloadAllLayers.triggered.connect(self.unloadAllLayers)
         viewMenu.addAction(self.actUnloadAllLayers)
 
-        # Snapshots -- camera.png/rolo.png are loaded as plain files (like
-        # fold.png/report.png elsewhere in this file), not through the
-        # compiled :/icons/ resource -- drop them next to mapMenu.py for
-        # the icons to show up. Same QAction objects are added to the
+        # Snapshots -- camera.png/rolo.png come from the compiled
+        # :/icons/ resource (icons.qrc -> icons.py). Same QAction objects are added to the
         # toolbar further down (right-aligned shortcuts section), same
         # convention as actLayerOrder/actionCalcSurveyReport above.
         viewMenu.addSeparator()
-        self.actionTakeSnapshot = QAction(QIcon(os.path.join(curr_dir, 'camera.png')),
+        self.actionTakeSnapshot = QAction(QIcon(':/icons/camera.png'),
             'Take Snapshot', self)
         self.actionTakeSnapshot.setStatusTip('Save the current map view as a PNG into the '
             'project\'s SNAPS subfolder (output_dir/SNAPS)')
         self.actionTakeSnapshot.triggered.connect(self.takeSnapshot)
         viewMenu.addAction(self.actionTakeSnapshot)
 
-        self.actionManageSnapshots = QAction(QIcon(os.path.join(curr_dir, 'rolo.png')),
+        self.actionManageSnapshots = QAction(QIcon(':/icons/rolo.png'),
             'Manage Snapshots...', self)
         self.actionManageSnapshots.setStatusTip('Browse, delete, and compare (select two, '
             'press space bar) snapshots saved to SNAPS')
@@ -3928,16 +4392,17 @@ class MainWindow(QMainWindow):
         foldTypeMenu.addAction(actFoldTransparency)
         actFoldTransparency.triggered.connect(self.setFoldTransparency)
 
-        actFoldColorScale = QAction(QIcon(os.path.join(curr_dir, 'colorbar.png')), 'Color scale', self)
+        actFoldColorScale = QAction(QIcon(':/icons/colorbar.png'), 'Color scale', self)
         actFoldColorScale.setShortcut('Ctrl+B')
-        actFoldColorScale.setStatusTip('Choose the fold map color scale (Ctrl+B)')
+        actFoldColorScale.setStatusTip('Fold map color scale and range: theoretical max fold (default), '
+            'data min/max, or manual min/max/interval (Ctrl+B)')
         foldTypeMenu.addAction(actFoldColorScale)
         actFoldColorScale.triggered.connect(self.setFoldColorScale)
 
         # also added to the toolbar (next to the Fold Map icon) further
         # down, once self.toolbar exists -- same QAction, so the menu
         # checkbox and the toolbar button always stay in sync
-        self.actShowFoldLegend = QAction(QIcon(os.path.join(curr_dir, 'colorbar.png')),
+        self.actShowFoldLegend = QAction(QIcon(':/icons/colorbar.png'),
             'Show color legend', self, checkable=True)
         self.actShowFoldLegend.setShortcut('Ctrl+Shift+B')
         self.actShowFoldLegend.setStatusTip('Show/hide fold map color legend (Ctrl+Shift+B)')
@@ -4004,7 +4469,7 @@ class MainWindow(QMainWindow):
 
         # Computations
         computationsMenu = menubar.addMenu('&Computations')
-        compAct = QAction(QIcon('backgroundcolor.png'), 'Total Number of Nodes', self)
+        compAct = QAction(QIcon(':/icons/backgroundcolor.png'), 'Total Number of Nodes', self)
 
         foldAct = QAction(QIcon(":/icons/polygon.png"), 'Fold Map', self)
         foldAct.setStatusTip('Compute fold map from nodes and shots positions')
@@ -4020,24 +4485,9 @@ class MainWindow(QMainWindow):
         computationsMenu.addAction(foldRoseAct)
         foldRoseAct.triggered.connect(self.computeFoldRose)
 
-        cmpMenu = QMenu('CMP File', self)
-
-        buildCmpAct = QAction('Build CMP File', self)
-        buildCmpAct.setStatusTip('Compute and cache all node-shot pairs (midpoint, offset, azimuth) up to a max offset')
-        cmpMenu.addAction(buildCmpAct)
-        buildCmpAct.triggered.connect(self.buildCMPTable)
-
-        saveCmpAct = QAction('Save CMP File', self)
-        saveCmpAct.setStatusTip('Save the cached CMP table to a CSV file')
-        cmpMenu.addAction(saveCmpAct)
-        saveCmpAct.triggered.connect(self.saveCMPTable)
-
-        loadCmpAct = QAction('Load CMP File', self)
-        loadCmpAct.setStatusTip('Load a previously saved CMP table from a CSV file')
-        cmpMenu.addAction(loadCmpAct)
-        loadCmpAct.triggered.connect(self.loadCMPTable)
-
-        computationsMenu.addMenu(cmpMenu)
+        # (No CMP File submenu anymore: the CMP cache is built, saved,
+        # reloaded and invalidated automatically, one per project -- see
+        # getSourceReceiverPairs / _tryAdoptProjectCmpCache.)
 
         # Single shared QAction (Computations menu here, toolbar further
         # down once self.toolbar exists -- same convention as
@@ -4050,52 +4500,32 @@ class MainWindow(QMainWindow):
         # resource -- drop it next to mapMenu.py for the icon to show up
         # (same file the toolbar button used before this action was
         # unified with the Computations menu one).
-        self.actionCalcSurveyReport = QAction(QIcon('report.png'), 'Survey Report (PDF)', self)
+        self.actionCalcSurveyReport = QAction(QIcon(':/icons/report.png'), 'Survey Report (PDF)', self)
         self.actionCalcSurveyReport.setShortcut('Ctrl+R')
         self.actionCalcSurveyReport.setStatusTip('Generate a PDF report summarizing nodes, shots and sail lines '
-            '(area, count, spacing, line count/length, and acquisition time) -- uses the settings '
-            'from Survey Report (Parameters) below, no dialogs asked (Ctrl+R)')
+            '(area, count, spacing, line count/length, and acquisition time) -- uses Survey '
+            'Operation Parameters and Design Parameters, no dialogs asked (Ctrl+R)')
         computationsMenu.addAction(self.actionCalcSurveyReport)
+
+        openReportAct = QAction(QIcon(':/icons/report.png'), 'Open Last Survey Report', self)
+        openReportAct.setStatusTip('Open the Survey Report already calculated for this project, '
+            'without recalculating it')
+        openReportAct.triggered.connect(self.openLastSurveyReport)
+        computationsMenu.addAction(openReportAct)
         self.actionCalcSurveyReport.triggered.connect(self.generateSurveyReport)
 
-        # Survey Report (Parameters) -- vessel speed/turn time (used in
-        # the time calculations) and max offset/record length/sample
-        # rate (design specs shown in the report); previously the first
-        # two were asked every run via dialogs, now persisted defaults
-        # used directly with no dialogs at all (see generateSurveyReport)
-        surveyParamsMenu = QMenu('Survey Report (Parameters)', self)
-
-        actSurveyVesselSpeed = QAction('Vessel speed (knots)', self)
-        actSurveyVesselSpeed.setStatusTip('Vessel speed, used to compute sail line timing')
-        surveyParamsMenu.addAction(actSurveyVesselSpeed)
-        actSurveyVesselSpeed.triggered.connect(self.setSurveyVesselSpeed)
-
-        actSurveyTurnTime = QAction('Line-change time (min)', self)
-        actSurveyTurnTime.setStatusTip('Average line-change / turn time between sail lines')
-        surveyParamsMenu.addAction(actSurveyTurnTime)
-        actSurveyTurnTime.triggered.connect(self.setSurveyTurnTime)
-
-        actSurveyMaxOffset = QAction('Survey maximum offset (m)', self)
-        actSurveyMaxOffset.setStatusTip('Planned/target maximum offset of the survey (informational in the report)')
-        surveyParamsMenu.addAction(actSurveyMaxOffset)
-        actSurveyMaxOffset.triggered.connect(self.setSurveyMaxOffset)
-
-        actSurveyRecordLength = QAction('Record length (s)', self)
-        actSurveyRecordLength.setStatusTip('Recording time per shot (informational in the report)')
-        surveyParamsMenu.addAction(actSurveyRecordLength)
-        actSurveyRecordLength.triggered.connect(self.setSurveyRecordLength)
-
-        actSurveySampleRate = QAction('Sample rate (ms)', self)
-        actSurveySampleRate.setStatusTip('Sampling interval (informational in the report)')
-        surveyParamsMenu.addAction(actSurveySampleRate)
-        actSurveySampleRate.triggered.connect(self.setSurveySampleRate)
-
-        actSurveyReportFilename = QAction('Output filename (PDF)', self)
-        actSurveyReportFilename.setStatusTip('Name of the PDF file saved to output_dir when generating the Survey Report')
-        surveyParamsMenu.addAction(actSurveyReportFilename)
-        actSurveyReportFilename.triggered.connect(self.setSurveyReportFilename)
-
-        computationsMenu.addMenu(surveyParamsMenu)
+        # The Survey Report has NO parameters of its own anymore (the old
+        # "Survey Report (Parameters)" submenu duplicated values that also
+        # lived in the simulation/design): it reads
+        #   - vessel speed, line-change time, standby -> Survey Operation
+        #     Parameters (same dialog as the Vessel Operations Simulation)
+        #   - max offset, record length, sample rate, grids -> Design >
+        #     Check Design Parameters
+        surveyOpAct = QAction('Survey Operation Parameters...', self)
+        surveyOpAct.setStatusTip('Vessel speeds, line-change times, standby, recovery... -- used by '
+            'both the Survey Report and the Vessel Operations Simulation')
+        surveyOpAct.triggered.connect(self.setSimParameters)
+        computationsMenu.addAction(surveyOpAct)
 
         haloAct = QAction(QIcon(":/icons/polygon.png"), 'Nodes Halo (Expand Polygon)', self)
         haloAct.setStatusTip('Expand the pol2 (Node Polygon) boundary outward by a fixed '
@@ -4381,10 +4811,9 @@ class MainWindow(QMainWindow):
         # Move Selected isn't on the toolbar/menu at all anymore, only
         # via right-click once something is selected (see
         # contextMenuEvent), since it only ever makes sense right after
-        # a selection already exists. select.png is loaded as a plain
-        # file (like fold.png/report.png/diagram.png above), not through
-        # the compiled :/icons/ resource -- drop it next to mapMenu.py.
-        self.editSelectAction = QAction(QIcon('select.png'), "Select", self)
+        # a selection already exists. select.png comes from the compiled
+        # :/icons/ resource (icons.qrc -> icons.py).
+        self.editSelectAction = QAction(QIcon(':/icons/select.png'), "Select", self)
         self.editSelectAction.setCheckable(True)
         self.editSelectAction.setStatusTip('Selecionar pontos da camada ativa (Edit > Active Layer) '
             'por ponto, retangulo ou circulo, para depois Deletar/Mover/Listar')
@@ -4403,7 +4832,7 @@ class MainWindow(QMainWindow):
         # Deselect -- clears the current Edit selection (same as Edit >
         # Clear Selection). deselect.png is loaded as a plain file, same
         # deal as select.png above -- drop it next to mapMenu.py.
-        self.actionDeselect = QAction(QIcon('deselect.png'), "Deselect", self)
+        self.actionDeselect = QAction(QIcon(':/icons/deselect.png'), "Deselect", self)
         self.actionDeselect.setStatusTip('Clear the current Edit selection '
             '(same as Edit > Clear Selection)')
         self.toolbar.addAction(self.actionDeselect)
@@ -4436,21 +4865,20 @@ class MainWindow(QMainWindow):
         # Shooting Diagram and Computations > Fold Map/Survey Report,
         # pushed to the right edge of the toolbar with an expanding
         # spacer so they stay visually separate from the navigation
-        # tools on the left. fold.png/report.png/diagram.png are loaded
-        # as plain files (like backgroundcolor.png elsewhere in this
-        # file), not through the compiled :/icons/ resource -- just drop
-        # them next to mapMenu.py for the icons to show up.
+        # tools on the left. All toolbar icons come from the compiled
+        # :/icons/ resource: after adding/changing a PNG, list it in
+        # icons.qrc and rebuild icons.py with ./icon.sh (pyrcc5).
         # Quick-load buttons for the Design layers saved in GPKG_out
         # (one click, no file dialog, no questions -- see
-        # quickLoadDesignLayer). Their icons get a small green "OUT"
-        # badge so they're not confused with the Calculate Nodes/Shots
+        # quickLoadDesignLayer). Their icons (nodes_out/shot_out/
+        # sail_out.png, in icons.qrc) carry a small green "OUT" badge so they're not confused with the Calculate Nodes/Shots
         # buttons on the right, which GENERATE new grids.
         self.toolbar.addSeparator()
         self.quickLoadActions = {}
-        for _key, _label, _icon in (('nodes', 'Nodes', ':/icons/nodes.png'),
-                                    ('shots', 'Shots', ':/icons/shot.png'),
-                                    ('sail', 'Sail Lines', ':/icons/sail.png')):
-            _act = QAction(self._badgedIcon(_icon, 'OUT'),
+        for _key, _label, _icon in (('nodes', 'Nodes', 'nodes_out.png'),
+                                    ('shots', 'Shots', 'shot_out.png'),
+                                    ('sail', 'Sail Lines', 'sail_out.png')):
+            _act = QAction(_resIcon(_icon),
                            'Load %s from GPKG_out' % _label, self)
             _act.setToolTip('Load %s (GPKG_out)\nCarrega %s.gpkg gerado no Design, sem dialogo'
                             % (_label, _key))
@@ -4459,6 +4887,15 @@ class MainWindow(QMainWindow):
             _act.triggered.connect(lambda checked=False, k=_key: self.quickLoadDesignLayer(k))
             self.toolbar.addAction(_act)
             self.quickLoadActions[_key] = _act
+
+        # Same idea for the Fold Map: the most recent fold_map_*.gpkg
+        # saved by Computations > Fold Map in output_dir/RASTER.
+        _act = QAction(_resIcon('fold_out.png'), 'Load last Fold Map', self)
+        _act.setToolTip('Load last Fold Map\nCarrega o ultimo Fold Map calculado (RASTER), sem dialogo')
+        _act.setStatusTip('Quick-load the most recently calculated Fold Map from output_dir/RASTER')
+        _act.triggered.connect(self.quickLoadLastFold)
+        self.toolbar.addAction(_act)
+        self.quickLoadActions['fold_map'] = _act
 
         toolbarSpacer = QWidget()
         toolbarSpacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -4475,13 +4912,13 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.actionCalcShots)
         self.actionCalcShots.triggered.connect(self.designShotsGrid)
 
-        self.actionCalcDiagram = QAction(QIcon('diagram.png'), 'Shooting Diagram', self)
+        self.actionCalcDiagram = QAction(QIcon(':/icons/diagram.png'), 'Shooting Diagram', self)
         self.actionCalcDiagram.setStatusTip('Show the Shooting Diagram '
             '(same as Design > Shooting Diagram)')
         self.toolbar.addAction(self.actionCalcDiagram)
         self.actionCalcDiagram.triggered.connect(self.showShootingDiagram)
 
-        self.actionCalcFold = QAction(QIcon('fold.png'), 'Fold Map', self)
+        self.actionCalcFold = QAction(QIcon(':/icons/fold.png'), 'Fold Map', self)
         self.actionCalcFold.setStatusTip('Compute the fold map from nodes and shots positions '
             '(same as Computations > Fold Map)')
         self.toolbar.addAction(self.actionCalcFold)
@@ -4645,6 +5082,13 @@ class MainWindow(QMainWindow):
             self.layerOrigin[name] = self._originTagForPath(new_layer.source())
         except Exception:
             self.layerOrigin[name] = ''
+        try:
+            src = str(new_layer.source()).split('|')[0].split('?')[0]
+            if src.startswith('file://'):
+                src = src[len('file://'):]
+            self.layerSourceFile[name] = src if os.path.isfile(src) else None
+        except Exception:
+            self.layerSourceFile[name] = None
         if isinstance(new_layer, QgsVectorLayer):
             new_layer = self._reprojectIncomingVectorLayer(new_layer)
 
@@ -4660,10 +5104,13 @@ class MainWindow(QMainWindow):
         if name in ('nodes', 'shots'):
             # the CMP cache (fold/azimuth/rose) was computed from the
             # previous nodes/shots geometry -- it's now stale, so drop it
-            # rather than silently reusing wrong results
+            # rather than silently reusing wrong results -- unless this
+            # project's own cache was built from exactly these nodes/
+            # shots files, in which case it's picked straight back up
             self.cmp_file = None
             self.cmp_max_offset = None
             self.cmp_extent = None
+            self._tryAdoptProjectCmpCache()
 
     def toPolygonLayer(self, point_layer, name):
         """ Build a single closed polygon from an ordered set of vertex points
@@ -4936,7 +5383,11 @@ class MainWindow(QMainWindow):
      if (next((x for x in lay if x.name() == 'fold_map'), None)):
        layer=next((x for x in lay if x.name() == 'fold_map'), None)
        if self.actShowFoldLayer.isChecked():
-         if self._styleChanged('fold_map', layer, (self.foldColorScale, self.foldOpacity, getattr(self, 'foldShowGrid', True))):
+         if self._styleChanged('fold_map', layer, (self.foldColorScale, self.foldOpacity, getattr(self, 'foldShowGrid', True),
+                                                  self.foldRangeMode, self.foldRangeMin, self.foldRangeMax,
+                                                  self.foldRangeStep, self.foldScaleReverse,
+                                                  self.foldLastMinOffset, self.foldLastMaxOffset,
+                                                  self.nodesDx, self.nodesDy, self.surveyMaxOffset)):
            self.applyFoldRenderer(layer)
          styled['fold_map'] = layer
      else:
@@ -5095,6 +5546,8 @@ class MainWindow(QMainWindow):
                 self.project.instance().removeMapLayer(old.id())
             except Exception:
                 pass
+        if hasattr(self, 'layerSourceFile'):
+            self.layerSourceFile.pop(key, None)
         act = getattr(self, LAYER_ORDER_VIEW_ACTIONS.get(key, ''), None)
         if act is not None:
             act.setChecked(False)
@@ -5565,6 +6018,8 @@ class MainWindow(QMainWindow):
              poly_layer = self.toPolygonLayer(raw_layer, 'pol2')
              if poly_layer:
                self.replaceLayerInLay('pol2', poly_layer)
+               self.polygonSources['pol2'] = {'path': path[0], 'kind': 'ogr'}
+               self._saveParams()
                self.actShowPolNodeLayer.setChecked(True)
                self.showVisibleMapLayers()
                ext = poly_layer.extent()
@@ -5587,6 +6042,8 @@ class MainWindow(QMainWindow):
              poly_layer = self.toPolygonLayer(raw_layer, 'polshot')
              if poly_layer:
                self.replaceLayerInLay('polshot', poly_layer)
+               self.polygonSources['polshot'] = {'path': path[0], 'kind': 'ogr'}
+               self._saveParams()
                self.actShowPolShotLayer.setChecked(True)
                self.showVisibleMapLayers()
                ext = poly_layer.extent()
@@ -5735,6 +6192,8 @@ class MainWindow(QMainWindow):
              poly_layer = self.toPolygonLayer(raw_layer, 'pol2')
              if poly_layer:
                self.replaceLayerInLay('pol2', poly_layer)
+               self.polygonSources['pol2'] = {'path': path[0], 'kind': 'txt'}
+               self._saveParams()
                self.actShowPolNodeLayer.setChecked(True)
                self.showVisibleMapLayers()
                ext = poly_layer.extent()
@@ -5760,6 +6219,8 @@ class MainWindow(QMainWindow):
              poly_layer = self.toPolygonLayer(raw_layer, 'polshot')
              if poly_layer:
                self.replaceLayerInLay('polshot', poly_layer)
+               self.polygonSources['polshot'] = {'path': path[0], 'kind': 'txt'}
+               self._saveParams()
                self.actShowPolShotLayer.setChecked(True)
                self.showVisibleMapLayers()
                ext = poly_layer.extent()
@@ -6131,6 +6592,32 @@ class MainWindow(QMainWindow):
         if val is not None and val >= 0:
             self.simPickupMinPerNode = val
 
+        val = self._paramNumber(params, 'sim_obn_turn_min')
+        if val is not None and val >= 0:
+            self.simObnTurnMin = val
+        for key in ('pol2', 'polshot'):
+            src = params.get('%s_source' % key)
+            if isinstance(src, dict) and src.get('path') and src.get('kind') in ('txt', 'ogr'):
+                self.polygonSources[key] = {'path': src['path'], 'kind': src['kind']}
+        if isinstance(params.get('last_fold_path'), str) and params['last_fold_path']:
+            self.lastFoldPath = params['last_fold_path']
+        if isinstance(params.get('last_report_path'), str) and params['last_report_path']:
+            self.lastReportPath = params['last_report_path']
+        cmeta = params.get('cmp_cache')
+        if isinstance(cmeta, dict) and isinstance(cmeta.get('path'), str):
+            self.cmpCacheMeta = dict(cmeta)
+        dlp = params.get('design_layer_paths')
+        if isinstance(dlp, dict):
+            for key in ('nodes', 'shots', 'sail'):
+                meta = dlp.get(key)
+                if isinstance(meta, dict) and isinstance(meta.get('path'), str):
+                    self.designLayerPaths[key] = dict(meta)
+        if isinstance(params.get('sim_alternate_lines'), bool):
+            self.simAlternateLines = params['sim_alternate_lines']
+        val = self._paramNumber(params, 'survey_standby_pct')
+        if val is not None and val >= 0:
+            self.surveyStandbyPct = val
+
         mode = params.get('sim_recovery_mode')
         if mode in dict(SIM_RECOVERY_MODES):
             self.simRecoveryMode = mode
@@ -6240,6 +6727,16 @@ class MainWindow(QMainWindow):
 
         if isinstance(params.get('fold_show_grid'), bool):
             self.foldShowGrid = params['fold_show_grid']
+
+        if params.get('fold_range_mode') in [m for m, _ in FOLD_RANGE_MODES]:
+            self.foldRangeMode = params['fold_range_mode']
+        for key, attr in (('fold_range_min', 'foldRangeMin'), ('fold_range_max', 'foldRangeMax'),
+                          ('fold_range_step', 'foldRangeStep')):
+            val = self._paramNumber(params, key)
+            if val is not None:
+                setattr(self, attr, float(val))
+        if isinstance(params.get('fold_scale_reverse'), bool):
+            self.foldScaleReverse = params['fold_scale_reverse']
 
         # fold_color_scale is intentionally NOT persisted -- Ctrl+B/Color
         # scale always starts back at FOLD_COLOR_SCALE_DEFAULT each time
@@ -6376,6 +6873,15 @@ class MainWindow(QMainWindow):
             'sim_recovery_mode': self.simRecoveryMode,
             'sim_recovery_speed': self.simRecoverySpeed,
             'sim_pickup_min_per_node': self.simPickupMinPerNode,
+            'sim_obn_turn_min': self.simObnTurnMin,
+            'pol2_source': self.polygonSources.get('pol2'),
+            'polshot_source': self.polygonSources.get('polshot'),
+            'last_fold_path': self.lastFoldPath,
+            'design_layer_paths': self.designLayerPaths,
+            'last_report_path': self.lastReportPath,
+            'cmp_cache': self.cmpCacheMeta,
+            'sim_alternate_lines': self.simAlternateLines,
+            'survey_standby_pct': self.surveyStandbyPct,
             'nodes_color': self.nodesColor.name(),
             'nodes_size': self.nodesSize,
             'nodes_opacity': self.nodesOpacity,
@@ -6407,6 +6913,11 @@ class MainWindow(QMainWindow):
             'fold_opacity': self.foldOpacity,
             'fold_legend_visible': self.foldLegendVisible,
             'fold_show_grid': self.foldShowGrid,
+            'fold_range_mode': self.foldRangeMode,
+            'fold_range_min': self.foldRangeMin,
+            'fold_range_max': self.foldRangeMax,
+            'fold_range_step': self.foldRangeStep,
+            'fold_scale_reverse': self.foldScaleReverse,
             'azimuth_opacity': self.azimuthOpacity,
             'azimuth_legend_visible': self.azimuthLegendVisible,
             'edit_select_shape': self.editSelectShape,
@@ -6432,6 +6943,98 @@ class MainWindow(QMainWindow):
             'layer_order': list(self.layerOrder),
         }
         return params
+
+    def _clearMapForProject(self):
+        """ Remove every layer and everything derived from them (CMP
+        cache, fold/azimuth legends, render caches) -- used by New
+        Project and Open Project, so nothing from the previous project
+        stays on the map. Files on disk are never touched. """
+        for key in list(LAYER_ORDER_KEYS) + [x.name() for x in list(lay)]:
+            self._unloadLayer(key)
+        self.layerOrigin.clear()
+        self._styleCache.clear()
+        self._lineCountCache.clear()
+        self._zoomedLayerIds.clear()
+        self.cmp_file = None
+        self.cmp_max_offset = None
+        self.cmp_extent = None
+        self.foldRanges = []
+        self.azimuthRanges = []
+        self.foldDataRange = None
+        self.foldLastMinOffset = None
+        self.foldLastMaxOffset = None
+        if getattr(self, 'foldLegendWidget', None):
+            self.foldLegendWidget.hide()
+        if getattr(self, 'azimuthLegendDock', None):
+            self.azimuthLegendDock.hide()
+
+    def _loadPolygonFile(self, key, path, kind):
+        """ Load the node ('pol2') or shot ('polshot') polygon from a
+        txt vertex list (kind 'txt') or GeoPackage ('ogr') without any
+        dialog. Returns True on success. """
+        if not path or not os.path.exists(path):
+            return False
+        if kind == 'txt':
+            uri = ("file://" + path + "?delimiter=%s&crs=%s&spatialIndex=yes&LField=%s&SField=%s&xField=%s&yField=%s"
+                   % ("  ", self._crsParam(), "L", "S", "X", "Y"))
+            raw_layer = QgsVectorLayer(uri, key, "delimitedtext")
+        else:
+            raw_layer = QgsVectorLayer(path, key, 'ogr')
+        if not raw_layer.isValid():
+            return False
+        poly_layer = self.toPolygonLayer(raw_layer, key)
+        if not poly_layer:
+            return False
+        self.replaceLayerInLay(key, poly_layer)
+        self.polygonSources[key] = {'path': path, 'kind': kind}
+        return True
+
+    def _loadProjectPolygons(self):
+        """ Load ONLY this project's node and shot polygons: from the
+        files recorded in the project (pol2_source/polshot_source),
+        or else polnodes.txt/pol2.txt and polshots.txt/polshot.txt/
+        pol3.txt (or .gpkg) found in the project's input folder, its
+        GPKG_in, or the project file's folder. Returns the keys loaded. """
+        loaded = []
+        # accepted file names (case-insensitive), in order of preference
+        fallbacks = {
+            'pol2': ['polnodes.txt', 'polnode.txt', 'pol_nodes.txt', 'pol2.txt',
+                     'polnodes.gpkg', 'pol2.gpkg'],
+            'polshot': ['polshots.txt', 'polshot.txt', 'pol_shots.txt', 'pol3.txt',
+                        'polshots.gpkg', 'polshot.gpkg'],
+        }
+        # where to look: the project's input folder, its GPKG_in, and the
+        # folder the project .json itself is in
+        folders = []
+        for d in (self.input_dir, os.path.join(self.input_dir or '', GPKG_IN_SUBDIR),
+                  os.path.dirname(self.currentProjectPath) if getattr(self, 'currentProjectPath', None) else None):
+            if d and os.path.isdir(d) and d not in folders:
+                folders.append(d)
+        for key in ('pol2', 'polshot'):
+            ok = False
+            src = self.polygonSources.get(key)
+            if src:
+                ok = self._loadPolygonFile(key, src.get('path'), src.get('kind'))
+            if not ok:
+                for folder in folders:
+                    try:
+                        by_lower = {f.lower(): f for f in os.listdir(folder)}
+                    except OSError:
+                        continue
+                    for name in fallbacks[key]:
+                        real = by_lower.get(name)
+                        if real and self._loadPolygonFile(
+                                key, os.path.join(folder, real),
+                                'ogr' if name.endswith('.gpkg') else 'txt'):
+                            ok = True
+                            break
+                    if ok:
+                        break
+            if ok:
+                loaded.append(key)
+        self.actShowPolNodeLayer.setChecked('pol2' in loaded)
+        self.actShowPolShotLayer.setChecked('polshot' in loaded)
+        return loaded
 
     def newProject(self):
         """ File > New Project -- start a blank project in this same
@@ -6462,20 +7065,23 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
-        for key in LAYER_ORDER_KEYS:
-            self._unloadLayer(key)
+        self._clearMapForProject()
+        self.polygonSources = {'pol2': None, 'polshot': None}
+        self.lastFoldPath = None
+        # this project's own generated Design layers: {'nodes'|'shots'|
+        # 'sail': {'path', 'azimuth', 'dx', 'dy', 'n_sources'}} -- the
+        # OUT buttons / Design output loaders use these, never another
+        # project's files sitting in the same GPKG_out
+        self.designLayerPaths = {}
+        self.lastReportPath = None   # this project's last Survey Report (.html)
+        # this project's CMP cache and the exact nodes/shots files it was
+        # built from: {'path', 'max_offset', 'nodes': [file, mtime, size],
+        # 'shots': [...]} -- reused automatically whenever those same
+        # files are loaded again (see _tryAdoptProjectCmpCache)
+        self.cmpCacheMeta = None
 
         self.currentProjectPath = None
         self._projectOpened = False
-        self.cmp_file = None
-        self.cmp_max_offset = None
-        self.cmp_extent = None
-        self.foldRanges = []
-        self.azimuthRanges = []
-        if getattr(self, 'foldLegendWidget', None):
-            self.foldLegendWidget.hide()
-        if getattr(self, 'azimuthLegendDock', None):
-            self.azimuthLegendDock.hide()
 
         self._updateProjectNameLabel()
         self.showVisibleMapLayers()
@@ -6560,6 +7166,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open Project", "Could not read project (%s): %s" % (path, str(e)))
             return
 
+        # Opening a project REPLACES the current one on the map: every
+        # layer of the previous project is removed first, and per-project
+        # references (polygon files, last Fold Map) are reset so a
+        # project file without them doesn't inherit the previous ones.
+        self._clearMapForProject()
+        self.polygonSources = {'pol2': None, 'polshot': None}
+        self.lastFoldPath = None
+        # this project's own generated Design layers: {'nodes'|'shots'|
+        # 'sail': {'path', 'azimuth', 'dx', 'dy', 'n_sources'}} -- the
+        # OUT buttons / Design output loaders use these, never another
+        # project's files sitting in the same GPKG_out
+        self.designLayerPaths = {}
+        self.lastReportPath = None   # this project's last Survey Report (.html)
+        # this project's CMP cache and the exact nodes/shots files it was
+        # built from: {'path', 'max_offset', 'nodes': [file, mtime, size],
+        # 'shots': [...]} -- reused automatically whenever those same
+        # files are loaded again (see _tryAdoptProjectCmpCache)
+        self.cmpCacheMeta = None
+
         self._applyParams(params)
 
         # From now on this session, reading nodes/shots via the Layers
@@ -6601,9 +7226,19 @@ class MainWindow(QMainWindow):
         }
         for attr_name, action in view_actions.items():
             action.setChecked(getattr(self, attr_name))
+
+        # only the project's node and shot polygons come back on the map
+        loaded_polys = self._loadProjectPolygons()
         self.showVisibleMapLayers()
+        self.map_canvas.zoomToFullExtent()
+        self.map_canvas.refresh()
         self._saveParams()
-        QMessageBox.information(self, "Open Project", "Project loaded from:\n%s" % path)
+        poly_names = {'pol2': 'Node Polygon', 'polshot': 'Shot Polygon'}
+        poly_msg = (", ".join(poly_names[k] for k in loaded_polys) if loaded_polys
+                    else "nenhum poligono encontrado (pol2/polshot)")
+        QMessageBox.information(self, "Open Project",
+            "Project loaded from:\n%s\n\nCamadas do projeto anterior removidas do mapa.\n"
+            "Carregado: %s" % (path, poly_msg))
 
     def showProjectInfo(self):
         """ File > Show Project Info: a read-only dump of every current
@@ -6659,9 +7294,10 @@ class MainWindow(QMainWindow):
             p['shots_output_filename']))
 
         lines.append("<h3>Survey Report</h3>")
-        lines.append("<p>Vessel speed: %.2f kt &nbsp; Turn time: %.2f min<br>"
+        lines.append("<p>Vessel speed: %.2f kt &nbsp; Turn time: %.2f min &nbsp; Standby: %.1f %%<br>"
             "Max offset: %.1f m &nbsp; Record length: %.2f s &nbsp; Sample rate: %.2f ms<br>"
             "Output filename: %s</p>" % (p['survey_vessel_speed'], p['survey_turn_time'],
+            p.get('survey_standby_pct', 0.0),
             p['survey_max_offset'], p['survey_record_length'], p['survey_sample_rate'],
             p['survey_report_filename']))
 
@@ -6809,6 +7445,17 @@ class MainWindow(QMainWindow):
 
         vbox.addWidget(shotsBox)
 
+        acqBox = QFrame(dlg)
+        acqForm = QFormLayout(acqBox)
+        acqForm.addRow(QLabel("<b>Acquisition (Design)</b>"))
+        acqOffBox, acqMaxOffset = _numericEdit(self.surveyMaxOffset, 1.0, 1000000.0, 0, 'm', dlg)
+        acqForm.addRow("Maximum offset:", acqOffBox)
+        acqRecBox, acqRecord = _numericEdit(self.surveyRecordLength, 0.1, 1000.0, 2, 's', dlg)
+        acqForm.addRow("Record length:", acqRecBox)
+        acqSrBox, acqSample = _numericEdit(self.surveySampleRate, 0.01, 100.0, 2, 'ms', dlg)
+        acqForm.addRow("Sample rate:", acqSrBox)
+        vbox.addWidget(acqBox)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
@@ -6816,6 +7463,14 @@ class MainWindow(QMainWindow):
 
         if dlg.exec_() != QDialog.Accepted:
             return False
+
+        try:
+            self.surveyMaxOffset = _readNumericEdit(acqMaxOffset, 1.0, 1000000.0)
+            self.surveyRecordLength = _readNumericEdit(acqRecord, 0.1, 1000.0)
+            self.surveySampleRate = _readNumericEdit(acqSample, 0.01, 100.0)
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Check Design Parameters', str(exc))
+            return
 
         try:
             self.nodesDesignDx = _readNumericEdit(nodesDx, 0.1, 100000.0)
@@ -6867,13 +7522,69 @@ class MainWindow(QMainWindow):
 
         self._saveParams()
 
+    def _cmpDefaultPath(self):
+        """ Where the CMP cache lives: GPKG_out/<project>/cmp_cache.cmp
+        with a project open (one cache per project), else
+        <working dir>/cmp_cache.cmp. """
+        if getattr(self, 'currentProjectPath', None):
+            return os.path.join(self._projectGpkgOutDir(), "cmp_cache.cmp")
+        return os.path.join(self.output_dir, "cmp_cache.cmp")
+
+    def _layerFileSignature(self, key):
+        """ [file, mtime, size] of the file the loaded `key` layer came
+        from, or None (in-memory/generated layer, or not loaded). """
+        path = getattr(self, 'layerSourceFile', {}).get(key)
+        if not path or not os.path.isfile(path):
+            return None
+        st = os.stat(path)
+        return [os.path.realpath(path), int(st.st_mtime), int(st.st_size)]
+
+    def _recordCmpCache(self, path, max_offset):
+        """ Remember (in the project) the CMP cache just written and the
+        nodes/shots files it was computed from. """
+        sig_n = self._layerFileSignature('nodes')
+        sig_s = self._layerFileSignature('shots')
+        if not sig_n or not sig_s:
+            self.cmpCacheMeta = None
+            return
+        self.cmpCacheMeta = {'path': path, 'max_offset': max_offset,
+                             'nodes': sig_n, 'shots': sig_s}
+        self._saveParams()
+
+    def _tryAdoptProjectCmpCache(self):
+        """ If this project's CMP cache was built from exactly the
+        nodes/shots files now loaded (same file, size and modification
+        time), use it again instead of recomputing every pair. """
+        meta = getattr(self, 'cmpCacheMeta', None)
+        if not meta or not os.path.exists(meta.get('path') or ''):
+            return False
+        sig_n = self._layerFileSignature('nodes')
+        sig_s = self._layerFileSignature('shots')
+        if not sig_n or not sig_s:
+            return False
+        if list(meta.get('nodes') or []) != sig_n or list(meta.get('shots') or []) != sig_s:
+            return False
+        extent, max_offset_cap, count = self._readCMPHeader(meta['path'])
+        if count == 0 or max_offset_cap is None:
+            return False
+        self.cmp_file = meta['path']
+        self.cmp_extent = extent
+        self.cmp_max_offset = max_offset_cap
+        try:
+            self.statusbar.showMessage(
+                "Cache CMP do projeto reaproveitado (%d pares, offset ate %.0f m)"
+                % (count, max_offset_cap), 6000)
+        except Exception:
+            pass
+        return True
+
     def _tryAutoLoadCMPCache(self, notify=False):
         """ If <output_dir>/cmp_cache.cmp exists, adopt it as the current
         CMP cache (self.cmp_file/self.cmp_max_offset/self.cmp_extent) so
         it is reused instead of silently ignored -- this is what lets the
         cache survive across app restarts, since only the in-memory
         reference (not the file itself) is lost when the app closes. """
-        candidate = os.path.join(self.output_dir, "cmp_cache.cmp")
+        candidate = self._cmpDefaultPath()
         if not os.path.exists(candidate):
             return False
 
@@ -7148,6 +7859,14 @@ class MainWindow(QMainWindow):
             self.surveyTurnTime = val
             self._saveParams()
 
+    def setSurveyStandbyPct(self):
+        val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
+            "Standby dos tiros (clima, equipamento, pesca...) em % do tempo total:",
+            self.surveyStandbyPct, 0.0, 500.0, 1)
+        if ok:
+            self.surveyStandbyPct = val
+            self._saveParams()
+
     def setSurveyMaxOffset(self):
         val, ok = QInputDialog.getDouble(self, "Survey Report (Parameters)",
             "Survey maximum offset (m):", self.surveyMaxOffset, 0.1, 1000000.0, 1)
@@ -7184,7 +7903,7 @@ class MainWindow(QMainWindow):
         Returns True when the user confirms, False on Cancel.
         """
         dlg = QDialog(self)
-        dlg.setWindowTitle("Simulation Parameters")
+        dlg.setWindowTitle("Survey Operation Parameters")
         dlg.setModal(True)
         dlg.setMinimumWidth(390)
 
@@ -7204,8 +7923,16 @@ class MainWindow(QMainWindow):
         pass_box, pass_edit = _numericEdit(self.simObnLinesPerPass, 1, 10, 0, None, dlg)
         form.addRow("Nodes lines per OBN pass:", pass_box)
 
+        form.addRow(QLabel("<i>Usados pelo Survey Report e pela Vessel Operations Simulation.</i>"))
         offset_box, offset_edit = _numericEdit(self.surveyMaxOffset, 1.0, 1000000.0, 0, "m", dlg)
-        form.addRow("Maximum source offset:", offset_box)
+        form.addRow("Maximum offset (Design):", offset_box)
+        # lives in Design > Check Design Parameters -- shown here only
+        # for reference, so there's a single place to change it
+        try:
+            offset_edit.setReadOnly(True)
+            offset_edit.setToolTip("Altere em Design > Check Design Parameters (Acquisition)")
+        except Exception:
+            pass
 
         soak_box, soak_edit = _numericEdit(self.simMaxSoakHours, 0.1, 100000.0, 1, "h", dlg)
         form.addRow("Maximum OBN soak time:", soak_box)
@@ -7225,6 +7952,16 @@ class MainWindow(QMainWindow):
         pick_box, pick_edit = _numericEdit(self.simPickupMinPerNode, 0.0, 600.0, 1, "min", dlg)
         form.addRow("Pickup time per node:", pick_box)
 
+        sturn_box, sturn_edit = _numericEdit(self.surveyTurnTime, 0.0, 1440.0, 1, "min", dlg)
+        form.addRow("Line change -- source vessel:", sturn_box)
+        oturn_box, oturn_edit = _numericEdit(self.simObnTurnMin, 0.0, 1440.0, 1, "min", dlg)
+        form.addRow("Line change -- OBN vessel:", oturn_box)
+        alt_chk = QCheckBox("Alternate line direction (vai-e-volta)", dlg)
+        alt_chk.setChecked(bool(self.simAlternateLines))
+        form.addRow("", alt_chk)
+        sb_box, sb_edit = _numericEdit(self.surveyStandbyPct, 0.0, 500.0, 1, "%", dlg)
+        form.addRow("Shooting standby (% of total):", sb_box)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
@@ -7242,6 +7979,9 @@ class MainWindow(QMainWindow):
             max_soak = _readNumericEdit(soak_edit, 0.1, 100000.0)
             rec_speed = _readNumericEdit(rec_edit, 0.1, 30.0)
             pick_min = _readNumericEdit(pick_edit, 0.0, 600.0)
+            source_turn = _readNumericEdit(sturn_edit, 0.0, 1440.0)
+            obn_turn = _readNumericEdit(oturn_edit, 0.0, 1440.0)
+            standby = _readNumericEdit(sb_edit, 0.0, 500.0)
         except ValueError as exc:
             QMessageBox.warning(self, "Simulation Parameters", str(exc))
             return
@@ -7255,6 +7995,10 @@ class MainWindow(QMainWindow):
         self.simRecoveryMode = recovery_combo.currentData()
         self.simRecoverySpeed = rec_speed
         self.simPickupMinPerNode = pick_min
+        self.surveyTurnTime = source_turn
+        self.simObnTurnMin = obn_turn
+        self.simAlternateLines = alt_chk.isChecked()
+        self.surveyStandbyPct = standby
         self._saveParams()
         return True
 
@@ -7543,7 +8287,7 @@ class MainWindow(QMainWindow):
             self.showVisibleMapLayers()
 
     def _positionLogo(self):
-        """ Keep the PRIO logo overlay pinned to the bottom-left corner
+        """ Keep the GISIS logo overlay pinned to the bottom-left corner
         of the map canvas, with a small margin. """
         if not getattr(self, 'logoLabel', None):
             return
@@ -8914,7 +9658,7 @@ class MainWindow(QMainWindow):
         self.cmp_extent = (min(all_x), max(all_x), min(all_y), max(all_y))
 
         if cache_path is None:
-            cache_path = os.path.join(self.output_dir, "cmp_cache.cmp")
+            cache_path = self._cmpDefaultPath()
 
         cache_f = None
         try:
@@ -8962,6 +9706,7 @@ class MainWindow(QMainWindow):
                 if not self.pairs_canceled and not self.pairs_error:
                     self.cmp_file = cache_path
                     self.cmp_max_offset = max_offset
+                    self._recordCmpCache(cache_path, max_offset)
                 else:
                     try:
                         os.remove(cache_path)
@@ -8983,7 +9728,7 @@ class MainWindow(QMainWindow):
         if not ok:
             return
 
-        default_path = os.path.join(self.output_dir, "cmp_cache.cmp")
+        default_path = self._cmpDefaultPath()
         path, _ = QFileDialog.getSaveFileName(self, "Salvar arquivo CMP", default_path,
             "CMP File (*.cmp)", options=QFileDialog.DontUseNativeDialog)
         if not path:
@@ -9043,7 +9788,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "CMP File", "Copia salva em:\n%s" % path)
 
     def loadCMPTable(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Carregar arquivo CMP", self.output_dir,
+        path, _ = QFileDialog.getOpenFileName(self, "Carregar arquivo CMP", os.path.dirname(self._cmpDefaultPath()),
             "CMP File (*.cmp)", options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
@@ -9232,7 +9977,10 @@ class MainWindow(QMainWindow):
             self.simLinesBeforeShoot, self.simMaxSoakHours, self.simObnLinesPerPass,
             recovery_mode=self.simRecoveryMode,
             recovery_speed_kn=self.simRecoverySpeed,
-            pickup_min_per_node=self.simPickupMinPerNode)
+            pickup_min_per_node=self.simPickupMinPerNode,
+            source_turn_min=self.surveyTurnTime, obn_turn_min=self.simObnTurnMin,
+            alternate_lines=self.simAlternateLines, standby_pct=self.surveyStandbyPct,
+            n_sources=(self.shotsNSources if self.shotsNSources else self.shotsDesignNSources))
         if dlg.engine is None:
             return   # engine build failed -- dlg already showed the warning
         dlg.exec_()
@@ -9660,23 +10408,38 @@ class MainWindow(QMainWindow):
         if not rows:
             return
 
-        path = self._saveGridLayer(rows, 'nodes', 'nodes', title, ask_save=False,
-            save_path=os.path.join(self.output_dir, self.nodesOutputFilename))
-        if not path:
-            return
+        # Calculate + save only -- NOT plotted (plotting a big layer is
+        # the slow part). Load it afterwards with the Nodes OUT button.
+        path = os.path.join(self.output_dir, self.nodesOutputFilename)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            try:
+                _writeGridRowsFile(path, rows)
+            except Exception as e:
+                QMessageBox.warning(self, title, "Erro ao salvar: %s" % str(e))
+                return
+            gpkg_path = self._writeDesignGpkgNoMap('nodes', rows, path)
+        finally:
+            QApplication.restoreOverrideCursor()
+
         self.nodesAzimuth = azimuth
         self.nodesDx = dx
         self.nodesDy = dy
         self._syncNodesDesignDefaults()
-
-        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
-        gpkg_path = self._exportDesignLayerToGpkg(nodes_layer, 'nodes')
-        gpkg_note = ("\nGeoPackage: %s" % gpkg_path) if gpkg_path else ""
+        if gpkg_path:
+            self._recordDesignLayer('nodes', gpkg_path,
+                                    {'azimuth': azimuth, 'dx': dx, 'dy': dy})
+        dropped = self._dropStaleDesignLayers(['nodes'])
 
         n_lines_out = len(set(r[3] for r in rows))
         QMessageBox.information(self, title,
-            "Grid de nodes gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s"
-            % (len(rows), n_lines_out, path, gpkg_note))
+            "Grid de nodes CALCULADO: %d pontos em %d linhas, dentro do poligono.\n\n"
+            "Salvo em:\n%s%s\n\n"
+            "Nao foi plotado no mapa (para nao demorar). Use o botao Nodes OUT "
+            "da barra de ferramentas para carregar.%s"
+            % (len(rows), n_lines_out, path,
+               ("\nGeoPackage: %s" % gpkg_path) if gpkg_path else "\n(GeoPackage NAO foi gravado)",
+               "\n\nOs nodes antigos foram retirados do mapa." if dropped else ""))
 
     def designShotsGrid(self):
         """Generate Shots (+ Sail Lines) using one parameter dialog, then
@@ -9827,9 +10590,14 @@ class MainWindow(QMainWindow):
         self.genProgressBar.setValue(0)
         self.genProgressBar.setVisible(True)
 
+        gpkg_dir = self._projectGpkgOutDir()
         worker = ShotsSailGenWorker(poly_geom, dims, dx, dy, azimuth, start_line, start_station,
             include_boundary, n_sources, shots_path, sail_path, parent=self,
-            stagger=stagger)
+            stagger=stagger,
+            shots_gpkg_path=os.path.join(gpkg_dir, 'shots.gpkg'),
+            sail_gpkg_path=os.path.join(gpkg_dir, 'sail.gpkg'),
+            crs_authid=self.projectCRS)
+        self._startGenStopwatch()
         worker.progress.connect(self._onShotsSailGenProgress)
         worker.progress_pct.connect(self.genProgressBar.setValue)
         worker.finished_ok.connect(self._onShotsSailGenFinished)
@@ -9840,6 +10608,36 @@ class MainWindow(QMainWindow):
     def _onShotsSailGenProgress(self, text):
         self.statusbar.showMessage(text)
 
+    def _startGenStopwatch(self):
+        """ Elapsed-time readout next to the progress bar (status bar),
+        ticking every half second while Generate Shots runs. """
+        if not getattr(self, 'genTimeLabel', None):
+            self.genTimeLabel = QLabel()
+            self.genTimeLabel.setStyleSheet("font-weight: bold; padding: 0 6px;")
+            self.statusbar.addPermanentWidget(self.genTimeLabel)
+            self._genTimer = QTimer(self)
+            self._genTimer.setInterval(500)
+            self._genTimer.timeout.connect(self._tickGenStopwatch)
+        self._genT0 = time.monotonic()
+        self._tickGenStopwatch()
+        self.genTimeLabel.setVisible(True)
+        self._genTimer.start()
+
+    def _genElapsedText(self):
+        sec = int(time.monotonic() - getattr(self, '_genT0', time.monotonic()))
+        return "%02d:%02d" % (sec // 60, sec % 60) if sec < 3600 else \
+               "%d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
+
+    def _tickGenStopwatch(self):
+        if getattr(self, 'genTimeLabel', None):
+            self.genTimeLabel.setText("Tempo: %s" % self._genElapsedText())
+
+    def _stopGenStopwatch(self):
+        if getattr(self, '_genTimer', None):
+            self._genTimer.stop()
+        if getattr(self, 'genTimeLabel', None):
+            self.genTimeLabel.setVisible(False)
+
     def _shotsSailGenDone(self):
         """ Common cleanup for both _onShotsSailGenFinished and
         _onShotsSailGenFailed -- re-enables the Generate Shots
@@ -9849,6 +10647,7 @@ class MainWindow(QMainWindow):
         self.designShotsAct.setEnabled(True)
         self.actionCalcShots.setEnabled(True)
         self.genProgressBar.setVisible(False)
+        self._stopGenStopwatch()
         self._shotsSailGenWorker = None
 
     def _onShotsSailGenFailed(self, message):
@@ -9859,49 +10658,38 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, title, message)
 
     def _onShotsSailGenFinished(self, result):
+        """ Background Shots + Sail Lines run finished: record this
+        project's files and report. Nothing is loaded/plotted on the
+        map (that's the slow part for 100k+ points) -- use the Shots /
+        Sail OUT buttons to load them. """
         ctx = self._shotsGenContext or {}
         title = ctx.get('title', 'Design Shots')
         dx, dy, azimuth, n_sources = ctx.get('dx'), ctx.get('dy'), ctx.get('azimuth'), ctx.get('n_sources')
 
         rows = result['rows']
         pop = result['pop']
+        dy_sail = n_sources * dy
+        dx_sail = pop
 
-        # auto_show=False: load the layer(s) into `lay`/the project so
-        # they're immediately usable (Edit's Active Layer, CMP/pairs,
-        # Survey Report, etc.) WITHOUT turning on their View checkbox
-        # or forcing a redraw -- the user decides when to actually plot
-        # shots/sail, via their own View checkboxes, whenever they want.
-        #
-        # This QgsVectorLayer load has to happen here on the main
-        # thread (unlike the grid/sail math, it isn't safe in the
-        # background worker) and for a big (100k+ point) file it isn't
-        # instant either -- so keep the progress bar up and the status
-        # text updated through this part too, with an explicit
-        # processEvents() so they actually repaint before this
-        # (blocking) call runs. Calling _shotsSailGenDone() (which
-        # hides the bar) only at the very end, after both layers are
-        # loaded, is what this is for -- doing it before this point
-        # left the bar looking "stuck" at 100% for as long as this
-        # still-synchronous loading took.
-        self.statusbar.showMessage("Carregando camada de shots...")
-        self.genProgressBar.setValue(97)
-        QApplication.processEvents()
-        new_layer = self._reloadTextLayerFile(result['shots_path'], 'shots', auto_show=False)
-        if new_layer is None:
-            self._shotsSailGenDone()
-            self.statusbar.clearMessage()
-            QMessageBox.warning(self, title,
-                "Shots gerados e salvos em:\n%s\n\nmas nao foi possivel carregar automaticamente."
-                % result['shots_path'])
-            return
         self.shotsAzimuth = azimuth
         self.shotsDx = dx
         self.shotsDy = dy
         self.shotsNSources = n_sources
         self._syncShotsDesignDefaults()
 
-        shots_gpkg_path = self._exportDesignLayerToGpkg(new_layer, 'shots')
-        shots_gpkg_note = ("\nGeoPackage: %s" % shots_gpkg_path) if shots_gpkg_path else ""
+        # GeoPackages were written in the background worker; if GDAL
+        # wasn't available there, write them now (still without
+        # putting anything on the map)
+        shots_gpkg_path = result.get('shots_gpkg')
+        if not shots_gpkg_path:
+            self.statusbar.showMessage("Salvando shots.gpkg...")
+            self.genProgressBar.setValue(90)
+            self._tickGenStopwatch()
+            QApplication.processEvents()
+            shots_gpkg_path = self._writeDesignGpkgNoMap('shots', rows, result['shots_path'])
+        if shots_gpkg_path:
+            self._recordDesignLayer('shots', shots_gpkg_path,
+                {'azimuth': azimuth, 'dx': dx, 'dy': dy, 'n_sources': n_sources})
 
         n_lines_out = len(set(r[3] for r in rows))
         extra_note = ""
@@ -9910,45 +10698,45 @@ class MainWindow(QMainWindow):
                          "intervalo de tiro por fonte = %.2f m, linhas espacadas de %.2f m."
                          % (n_sources, pop, dx, dy))
 
-        dy_sail = n_sources * dy
-        dx_sail = pop
-
         sail_note = ""
         sail_rows = result['sail_rows']
         sail_path = result['sail_path']
         if sail_path:
-            self.statusbar.showMessage("Carregando camada de sail lines...")
-            self.genProgressBar.setValue(99)
-            QApplication.processEvents()
-            sail_layer = self._reloadTextLayerFile(sail_path, 'sail', auto_show=False)
-            if sail_layer is not None:
-                self.sailAzimuth = azimuth
-                self.sailDx = dx_sail
-                self.sailDy = dy_sail
-                n_sail_lines = len(set(r[3] for r in sail_rows))
-                sail_gpkg_path = self._exportDesignLayerToGpkg(sail_layer, 'sail')
-                sail_gpkg_note = ("\nGeoPackage: %s" % sail_gpkg_path) if sail_gpkg_path else ""
-                sail_note = ("\n\nSail Lines calculadas automaticamente a partir dos "
-                            "shots reais (sem perguntas proprias, sem re-clipar/"
-                            "reajustar ao poligono): espacamento entre sail lines = "
-                            "%d fontes x %.2f m = %.2f m (cada uma centrada no seu "
-                            "grupo real de %d linhas de fonte); espacamento entre "
-                            "pontos na linha (pop) = %.2f m. %d pontos em %d "
-                            "linhas.\nSalvo em:\n%s%s"
-                            % (n_sources, dy, dy_sail, n_sources, dx_sail,
-                               len(sail_rows), n_sail_lines, sail_path, sail_gpkg_note))
+            sail_gpkg_path = result.get('sail_gpkg')
+            if not sail_gpkg_path:
+                self.statusbar.showMessage("Salvando sail.gpkg...")
+                self.genProgressBar.setValue(96)
+                self._tickGenStopwatch()
+                QApplication.processEvents()
+                sail_gpkg_path = self._writeDesignGpkgNoMap('sail', sail_rows, sail_path)
+            if sail_gpkg_path:
+                self._recordDesignLayer('sail', sail_gpkg_path,
+                    {'azimuth': azimuth, 'dx': dx_sail, 'dy': dy_sail, 'n_sources': n_sources})
+            n_sail_lines = len(set(r[3] for r in sail_rows))
+            sail_note = ("\n\nSail Lines: %d fontes x %.2f m = %.2f m entre sail lines, "
+                         "pop = %.2f m; %d pontos em %d linhas.\nSalvo em:\n%s%s"
+                         % (n_sources, dy, dy_sail, dx_sail, len(sail_rows), n_sail_lines,
+                            sail_path, ("\nGeoPackage: %s" % sail_gpkg_path) if sail_gpkg_path
+                            else "\n(GeoPackage NAO foi gravado)"))
         elif result.get('sail_error'):
             sail_note = "\n\nSail Lines nao calculadas: %s" % result['sail_error']
 
+        dropped = self._dropStaleDesignLayers(['shots', 'sail'])
+
         self.genProgressBar.setValue(100)
+        elapsed = self._genElapsedText()
         self._shotsSailGenDone()
-        self.statusbar.clearMessage()
+        self.statusbar.showMessage("Shots + Sail Lines calculados em %s" % elapsed, 8000)
 
         QMessageBox.information(self, title,
-            "Grid de shots gerado: %d pontos em %d linhas, dentro do poligono.\n\nSalvo em:\n%s%s%s%s"
-            "\n\nShots/Sail carregados mas ainda NAO exibidos no mapa -- marque o "
-            "checkbox correspondente em View quando quiser ve-los."
-            % (len(rows), n_lines_out, result['shots_path'], shots_gpkg_note, extra_note, sail_note))
+            "Shots CALCULADOS: %d pontos em %d linhas, dentro do poligono.\n"
+            "Tempo total: %s\n\nSalvo em:\n%s%s%s%s\n\n"
+            "Nada foi plotado no mapa (para nao demorar). Use os botoes Shots OUT e "
+            "Sail OUT da barra de ferramentas para carregar.%s"
+            % (len(rows), n_lines_out, elapsed, result['shots_path'],
+               ("\nGeoPackage: %s" % shots_gpkg_path) if shots_gpkg_path else "\n(GeoPackage NAO foi gravado)",
+               extra_note, sail_note,
+               "\n\nShots/Sail antigos foram retirados do mapa." if dropped else ""))
 
     def showShootingDiagram(self):
         """ Design > Diagrama de Disposicao de Tiro: a small, fast,
@@ -10114,7 +10902,7 @@ class MainWindow(QMainWindow):
                  va='bottom', ha='right', fontsize=9,
                  bbox=dict(boxstyle='round', facecolor='white', edgecolor='#888888', alpha=0.9))
 
-        # PRIO logo -- top-right corner, outside the axes box (reuses
+        # GISIS logo -- top-right corner, outside the axes box (reuses
         # the same logo file as the rest of the app; silently skipped
         # if it's missing so the diagram still works without it).
         try:
@@ -10465,6 +11253,7 @@ class MainWindow(QMainWindow):
             # not the file's own 'l' attribute (not trusted -- see
             # docstring above).
             'line_lengths_km': line_lengths_km,
+            'points_per_line': pts_per_line,
             # kept for troubleshooting (not shown in the report itself
             # anymore): which read path was used and how long it took
             'debug_read_path': _read_path_used, 'debug_read_seconds': _read_seconds,
@@ -10480,28 +11269,88 @@ class MainWindow(QMainWindow):
         return feats[0].geometry().area() / 1.0e6   # m^2 -> km^2
 
     def _showReportWindow(self, title, html_content):
-        """ Show a report's HTML in its own non-modal window, in
-        addition to whatever the caller also saves to disk (e.g. Survey
-        Report's PDF) -- lets the user check the numbers right away
-        without needing a PDF viewer. Keeps a reference on self so the
-        window isn't garbage-collected right after this method returns
-        (Qt doesn't keep Python objects alive on its own). """
+        """ Show a report's HTML in its own non-modal window. Chapter
+        links (index) jump inside the report; per-line tables (sail/
+        node/shot lines) start collapsed and expand/collapse on click
+        (see _reportLineTable / _renderReportCollapsed). Keeps a
+        reference on self so the window isn't garbage-collected. """
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
-        dlg.resize(700, 800)
+        dlg.resize(720, 820)
         layout = QVBoxLayout(dlg)
-        text = QTextEdit(dlg)
-        text.setReadOnly(True)
-        text.setHtml(html_content)
-        layout.addWidget(text)
+        browser = _ReportBrowser(dlg)
+        browser.setOpenLinks(False)
+        browser.setOpenExternalLinks(False)
+        layout.addWidget(browser)
+
+        collapsible = [m.group(1) for m in _REPORT_COLLAPSE_RE.finditer(html_content)]
+        state = {'expanded': set()}
+
+        def _render(keep_scroll=True):
+            bar = browser.verticalScrollBar()
+            pos = bar.value()
+            browser.setHtml(_renderReportCollapsed(html_content, state['expanded']))
+            if keep_scroll:
+                bar.setValue(pos)
+
+        def _onLink(url):
+            if url.scheme() == 'toggle':
+                key = url.path() or url.toString().split(':', 1)[-1]
+                if key in state['expanded']:
+                    state['expanded'].discard(key)
+                else:
+                    state['expanded'].add(key)
+                _render()
+            elif url.hasFragment():
+                browser.scrollToAnchor(url.fragment())
+
+        browser.anchorClicked.connect(_onLink)
+        _render(keep_scroll=False)
+
+        btnRow = QHBoxLayout()
+        if collapsible:
+            expandBtn = QPushButton("Expandir tabelas", dlg)
+            collapseBtn = QPushButton("Recolher tabelas", dlg)
+            expandBtn.clicked.connect(lambda: (state['expanded'].update(collapsible), _render()))
+            collapseBtn.clicked.connect(lambda: (state['expanded'].clear(), _render()))
+            btnRow.addWidget(expandBtn)
+            btnRow.addWidget(collapseBtn)
+        btnRow.addStretch()
         close_btn = QPushButton("Close", dlg)
         close_btn.clicked.connect(dlg.close)
-        layout.addWidget(close_btn)
+        btnRow.addWidget(close_btn)
+        layout.addLayout(btnRow)
         dlg.setLayout(layout)
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
         self._reportWindow = dlg
+
+    def openLastSurveyReport(self):
+        """ Computations > Open Last Survey Report -- shows this
+        project's last calculated Survey Report again (the .html saved
+        next to its PDF), with no recalculation. """
+        title = "Survey Report"
+        path = self.lastReportPath
+        if not path and not getattr(self, 'currentProjectPath', None):
+            guess = os.path.splitext(os.path.join(self.output_dir, self.surveyReportFilename))[0] + '.html'
+            path = guess if os.path.exists(guess) else None
+        if not path:
+            QMessageBox.information(self, title,
+                "Nenhum Survey Report foi calculado ainda neste projeto.\n\n"
+                "Calcule em Computations > Survey Report (PDF).")
+            return
+        if not os.path.exists(path):
+            QMessageBox.warning(self, title,
+                "O relatorio deste projeto nao foi encontrado:\n%s\n\nCalcule de novo." % path)
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                html_content = f.read()
+        except Exception as e:
+            QMessageBox.warning(self, title, "Nao foi possivel ler o relatorio:\n%s" % e)
+            return
+        self._showReportWindow("%s -- %s" % (title, os.path.basename(path)), html_content)
 
     def generateSurveyReport(self):
         """ Computations > Survey Report: summarizes the currently
@@ -10594,12 +11443,12 @@ class MainWindow(QMainWindow):
             return "%.1f&deg; (%s)" % (stats['azimuth_deg'], src)
 
         html = []
-        if os.path.exists(self.logo_path):
+        if _logoImage() is not None:
             html.append(
                 '<table width="100%%" cellspacing="0" cellpadding="0"><tr>'
                 '<td valign="middle"><h1>Survey Report</h1></td>'
-                '<td align="right" valign="middle"><img src="%s" height="45"/></td>'
-                '</tr></table>' % self.logo_path)
+                '<td align="right" valign="middle"><img src="%s" height="70"/></td>'
+                '</tr></table>' % REPORT_LOGO_URL)
         else:
             html.append("<h1>Survey Report</h1>")
         html.append("<p>Project: %s -- OBN Design v%s<br/>Generated on: %s</p>"
@@ -10618,15 +11467,20 @@ class MainWindow(QMainWindow):
         blend_s = pop / speed_ms if speed_ms else None
 
         html.append("<h2>Survey Design</h2>"
-            "<ul>"
-            "<li>Vessel speed: %.2f kn</li>"
-            "<li>Line-change / turn time: %.1f min</li>"
+            "<p><b>Design Parameters</b></p><ul>"
             "<li>Maximum offset: %.1f m</li>"
             "<li>Record length: %.1f s</li>"
             "<li>Sample rate: %.2f ms</li>"
-            "<li>Blending time (pop / vessel speed): %s s</li>"
-            "</ul>" % (speed_kn, turn_min, self.surveyMaxOffset,
-                       self.surveyRecordLength, self.surveySampleRate, fmt(blend_s)))
+            "<li>Number of sources: %d</li>"
+            "<li>Blending time (pop / source vessel speed): %s s</li>"
+            "</ul>"
+            "<p><b>Survey Operation Parameters</b></p><ul>"
+            "<li>Source vessel speed: %.2f kn</li>"
+            "<li>Line-change time (source vessel): %.1f min</li>"
+            "<li>Shooting standby: %.1f %% of total time</li>"
+            "</ul>" % (self.surveyMaxOffset, self.surveyRecordLength, self.surveySampleRate,
+                       self.shotsDesignNSources, fmt(blend_s),
+                       speed_kn, turn_min, self.surveyStandbyPct))
 
         html.append("<h2>Nodes</h2>")
         if nodes_stats is None:
@@ -10741,6 +11595,7 @@ class MainWindow(QMainWindow):
             n_turns = max(sail_stats['n_lines'] - 1, 0)
             turn_hours = n_turns * turn_min / 60.0
             total_hours = (sail_hours or 0.0) + turn_hours
+            standby_hours = total_hours * self.surveyStandbyPct / 100.0
             html.append("<ul>"
                 "<li>Number of sail line points: %d</li>"
                 "<li>Spacing -- X axis (pop, between points on the line): %s m</li>"
@@ -10751,12 +11606,16 @@ class MainWindow(QMainWindow):
                 "<li>Total sail line transit time, at %.1f kn: %s</li>"
                 "<li>Number of line changes: %d</li>"
                 "<li>Total line-change time, at %.1f min/change: %s</li>"
-                "<li><b>Total estimated time (transit + line changes): %s</b></li>"
+                "<li>Total estimated time (transit + line changes): %s</li>"
+                "<li>Shooting standby, %.1f %%: %s</li>"
+                "<li><b>Total estimated time incl. standby: %s</b></li>"
                 "</ul>" % (sail_stats['n_points'],
                            fmt(sail_stats['avg_dx']), fmt(sail_stats['avg_dy']), source_note(sail_stats),
                            sail_stats['n_lines'], fmt(sail_stats['total_km']),
                            fmt(sail_stats['avg_length_km']), speed_kn, fmt_hours(sail_hours),
-                           n_turns, turn_min, fmt_hours(turn_hours), fmt_hours(total_hours)))
+                           n_turns, turn_min, fmt_hours(turn_hours), fmt_hours(total_hours),
+                           self.surveyStandbyPct, fmt_hours(standby_hours),
+                           fmt_hours(total_hours + standby_hours)))
 
             # per-line breakdown -- line NUMBER here is just the
             # sequential position (1..n) in the geometric clustering
@@ -10764,12 +11623,8 @@ class MainWindow(QMainWindow):
             # attribute, since that isn't trusted for line identity.
             sail_line_km = sail_stats.get('line_lengths_km') or []
             if sail_line_km:
-                sail_rows = "".join(
-                    "<tr><td>%d</td><td>%.2f</td></tr>" % (i + 1, km)
-                    for i, km in enumerate(sail_line_km))
-                html.append("<p>Sail lines -- length per line:</p>"
-                    "<table border='1' cellspacing='0' cellpadding='4'>"
-                    "<tr><th>Line</th><th>Km</th></tr>" + sail_rows + "</table>")
+                html.append(_reportLineTable('sail', 'Sail lines -- length per line',
+                                             sail_line_km, sail_stats.get('points_per_line')))
 
         html.append("<h2>OBN Lines</h2>")
         if nodes_stats is None:
@@ -10779,12 +11634,19 @@ class MainWindow(QMainWindow):
             if not node_line_km:
                 html.append("<p><i>No node lines found.</i></p>")
             else:
-                node_rows = "".join(
-                    "<tr><td>%d</td><td>%.2f</td></tr>" % (i + 1, km)
-                    for i, km in enumerate(node_line_km))
-                html.append("<p>OBN (node) lines -- length per line:</p>"
-                    "<table border='1' cellspacing='0' cellpadding='4'>"
-                    "<tr><th>Line</th><th>Km</th></tr>" + node_rows + "</table>")
+                html.append(_reportLineTable('nodes', 'OBN (node) lines -- length per line',
+                                             node_line_km, nodes_stats.get('points_per_line')))
+
+        html.append("<h2>Shot Lines</h2>")
+        if shots_stats is None:
+            html.append("<p><i>'shots' layer not loaded -- section not calculated.</i></p>")
+        else:
+            shot_line_km = shots_stats.get('line_lengths_km') or []
+            if not shot_line_km:
+                html.append("<p><i>No shot lines found.</i></p>")
+            else:
+                html.append(_reportLineTable('shots', 'Shot lines -- length per line',
+                                             shot_line_km, shots_stats.get('points_per_line')))
 
         progress.setValue(4)
 
@@ -10793,7 +11655,7 @@ class MainWindow(QMainWindow):
                 "No nodes, shots, or sail layer is loaded -- nothing to put in the report.")
             return
 
-        report_html = "\n".join(html)
+        report_html = _reportAddToc("\n".join(html))
 
         # Show the report in its own window right away -- doesn't depend
         # on whether the PDF save below succeeds.
@@ -10803,11 +11665,33 @@ class MainWindow(QMainWindow):
         # "Save as" dialog asked) -- same one-click convention as the
         # Nodes/Shots/Sail outputs; change the name via Survey Report
         # (Parameters) > Output filename (PDF).
-        path = os.path.join(self.output_dir, self.surveyReportFilename)
+        report_name = self.surveyReportFilename
+        if getattr(self, 'currentProjectPath', None):
+            # one report per project -- two projects in the same folder
+            # never overwrite each other's report
+            stem = os.path.splitext(os.path.basename(self.currentProjectPath))[0]
+            report_name = "%s_%s" % (stem, report_name)
+        path = os.path.join(self.output_dir, report_name)
+
+        # HTML copy next to the PDF, so Computations > Open Last Survey
+        # Report can show it again instantly, without recalculating
+        html_path = os.path.splitext(path)[0] + '.html'
+        try:
+            stamp = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm")
+            with open(html_path, 'w', encoding='utf-8') as f:
+                f.write("<!-- OBN Design Survey Report, %s -->\n" % stamp)
+                f.write("<p style='color:#666'><i>Calculado em %s</i></p>\n" % stamp)
+                f.write(report_html)
+            self.lastReportPath = html_path
+            self._saveParams()
+        except Exception:
+            pass
 
         try:
-            doc = QTextDocument()
-            doc.setHtml(report_html)
+            doc = _ReportDocument()
+            # PDF: every per-line table in full, with its caption
+            doc.setHtml(_REPORT_COLLAPSE_RE.sub(
+                lambda m: "<p>%s:</p>%s" % (m.group(2), m.group(3)), report_html))
             printer = QPrinter(QPrinter.HighResolution)
             printer.setOutputFormat(QPrinter.PdfFormat)
             printer.setOutputFileName(path)
@@ -10852,7 +11736,7 @@ class MainWindow(QMainWindow):
         min_box, min_edit = _numericEdit(0.0, 0.0, 1000000.0, 1, 'm', dialog)
         form.addRow('Offset minimo:', min_box)
 
-        max_box, max_edit = _numericEdit(6000.0, 0.0, 1000000.0, 1, 'm', dialog)
+        max_box, max_edit = _numericEdit(float(self.surveyMaxOffset or 6000.0), 0.0, 1000000.0, 1, 'm', dialog)
         form.addRow('Offset maximo:', max_box)
 
         hint = QLabel(
@@ -10941,6 +11825,8 @@ class MainWindow(QMainWindow):
         prov.addFeatures(feats)
         fold_layer.updateExtents()
 
+        self.foldLastMinOffset = min_offset
+        self.foldLastMaxOffset = max_offset
         self.applyFoldRenderer(fold_layer)
 
         self.replaceLayerInLay('fold_map', fold_layer)
@@ -10969,6 +11855,17 @@ class MainWindow(QMainWindow):
             err_code = write_result[0] if isinstance(write_result, tuple) else write_result
             if err_code == QgsVectorFileWriter.NoError:
                 save_note = "\n\nCamada salva em: %s" % fold_save_path
+                self.lastFoldPath = fold_save_path
+                self._saveParams()
+                # small sidecar with the offsets/bin used, so reloading
+                # this fold later (Load Fold Raster / the fold OUT button)
+                # still knows Xmin/Xmax for the theoretical max fold
+                try:
+                    with open(os.path.splitext(fold_save_path)[0] + '.json', 'w') as f:
+                        json.dump({'min_offset': min_offset, 'max_offset': max_offset,
+                                   'bin_size': bin_size}, f, indent=2)
+                except Exception:
+                    pass
             else:
                 save_note = "\n\n(nao foi possivel salvar a camada em disco)"
         except Exception:
@@ -10995,16 +11892,37 @@ class MainWindow(QMainWindow):
         if not path:
             return
 
+        if self._loadFoldFile(path, "Load Fold Raster"):
+            QMessageBox.information(self, "Load Fold Raster", "Fold Map carregado de:\n%s" % path)
+
+    def _loadFoldFile(self, path, title):
+        """ Load a saved fold_map_*.gpkg onto the map (renderer, View
+        checkbox, legend) -- shared by Load Fold Raster and the fold OUT
+        toolbar button. Reads the .json sidecar (if any) for the offsets
+        used, so the theoretical max fold matches that computation.
+        Returns True on success. """
         layer = QgsVectorLayer(path, 'fold_map', 'ogr')
         if not layer.isValid():
-            QMessageBox.warning(self, "Load Fold Raster",
+            QMessageBox.warning(self, title,
                 "Nao foi possivel abrir o arquivo como uma camada de Fold Map:\n%s" % path)
-            return
+            return False
         if layer.fields().indexFromName('fold') < 0:
-            QMessageBox.warning(self, "Load Fold Raster",
+            QMessageBox.warning(self, title,
                 "O arquivo foi aberto, mas nao tem o campo 'fold' esperado -- "
                 "nao parece ser um Fold Map calculado por este programa:\n%s" % path)
-            return
+            return False
+
+        self.foldLastMinOffset = None
+        self.foldLastMaxOffset = None
+        sidecar = os.path.splitext(path)[0] + '.json'
+        if os.path.exists(sidecar):
+            try:
+                with open(sidecar) as f:
+                    meta = json.load(f)
+                self.foldLastMinOffset = float(meta.get('min_offset', 0.0))
+                self.foldLastMaxOffset = float(meta['max_offset'])
+            except Exception:
+                pass
 
         self.applyFoldRenderer(layer)
         self.replaceLayerInLay('fold_map', layer)
@@ -11013,8 +11931,57 @@ class MainWindow(QMainWindow):
 
         self.actShowFoldLegend.setChecked(True)
         self.toggleFoldLegend(True)
+        self.lastFoldPath = path
+        self._saveParams()
+        return True
 
-        QMessageBox.information(self, "Load Fold Raster", "Fold Map carregado de:\n%s" % path)
+    def quickLoadLastFold(self):
+        """ Toolbar fold OUT button: load the most recent
+        fold_map_*.gpkg in output_dir/RASTER (newest by the timestamp in
+        its name, which sorts chronologically), no dialog. """
+        title = "Load last Fold Map"
+        # A project remembers its OWN last fold (saved in the project
+        # .json when it was calculated/loaded) -- never another
+        # project's newer file that happens to share the RASTER folder.
+        if self.lastFoldPath:
+            if os.path.exists(self.lastFoldPath):
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    ok = self._loadFoldFile(self.lastFoldPath, title)
+                finally:
+                    QApplication.restoreOverrideCursor()
+                if ok:
+                    self.statusbar.showMessage("Fold Map do projeto carregado de %s"
+                                               % self.lastFoldPath, 6000)
+                return
+            QMessageBox.warning(self, title,
+                "O ultimo Fold Map deste projeto nao existe mais:\n%s\n\n"
+                "Calcule o Fold Map de novo (Computations > Fold Map)." % self.lastFoldPath)
+            return
+        if self.currentProjectPath:
+            QMessageBox.warning(self, title,
+                "Nenhum Fold Map foi calculado ainda neste projeto.\n\n"
+                "Calcule em Computations > Fold Map.")
+            return
+        # no project open: fall back to the newest file in RASTER
+        raster_dir = self._rasterDir()
+        try:
+            files = sorted(f for f in os.listdir(raster_dir)
+                           if f.startswith("fold_map_") and f.lower().endswith(".gpkg"))
+        except OSError:
+            files = []
+        if not files:
+            QMessageBox.warning(self, title,
+                "Nenhum Fold Map salvo em:\n%s\n\nCalcule o Fold Map antes." % raster_dir)
+            return
+        path = os.path.join(raster_dir, files[-1])
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ok = self._loadFoldFile(path, title)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if ok:
+            self.statusbar.showMessage("Fold Map carregado de %s" % path, 6000)
 
     def manageRasters(self):
         """ Layers > raster files > Manage Rasters... -- lists the
@@ -11095,6 +12062,9 @@ class MainWindow(QMainWindow):
                         extra = full_path + suffix
                         if os.path.exists(extra):
                             os.remove(extra)
+                    sidecar = os.path.splitext(full_path)[0] + '.json'
+                    if os.path.exists(sidecar):
+                        os.remove(sidecar)
                 except OSError as e:
                     errors.append("%s: %s" % (os.path.basename(full_path), e))
                 else:
@@ -11177,18 +12147,127 @@ class MainWindow(QMainWindow):
             return self.input_dir
         return gpkg_in
 
+    def _projectGpkgOutDir(self):
+        """ Where Design layers are written: GPKG_out/<project name>/
+        when a project is open (so two projects sharing the same working
+        folder never overwrite each other's nodes/shots/sail), plain
+        GPKG_out/ otherwise. Created on demand. """
+        base = self._gpkgDir()
+        if getattr(self, 'currentProjectPath', None):
+            stem = os.path.splitext(os.path.basename(self.currentProjectPath))[0]
+            d = os.path.join(base, stem)
+            try:
+                os.makedirs(d, exist_ok=True)
+                return d
+            except OSError:
+                pass
+        return base
+
     def _designGpkgPath(self, layer_name):
-        """ Path of the saved Design GeoPackage for `layer_name`
-        ('nodes'/'shots'/'sail'): GPKG_out/<name>.gpkg, or -- only when
-        that doesn't exist yet -- the old GPKG/<name>.gpkg from before
-        the GPKG_in/GPKG_out split, so projects generated with the older
-        version still load. Never writes to the legacy folder. """
+        """ Path of THIS project's saved Design GeoPackage for
+        `layer_name` ('nodes'/'shots'/'sail'): the one recorded in the
+        project when it was generated/loaded. With a project open and
+        nothing recorded, returns None -- never another project's file.
+        With no project open: GPKG_out/<name>.gpkg (or the legacy
+        GPKG/<name>.gpkg from before the GPKG_in/GPKG_out split). """
+        meta = self.designLayerPaths.get(layer_name)
+        if meta and meta.get('path'):
+            return meta['path']
+        if getattr(self, 'currentProjectPath', None):
+            return None
         path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
         if not os.path.exists(path):
             legacy = os.path.join(self.output_dir, GPKG_LEGACY_SUBDIR, "%s.gpkg" % layer_name)
             if os.path.exists(legacy):
                 return legacy
         return path
+
+    def _recordDesignLayer(self, layer_name, path, meta=None):
+        """ Remember, in the project, which file is this project's
+        `layer_name` design layer and the geometry it was made with
+        (azimuth, dx, dy, n. sources), so reloading it later restores
+        exactly that -- not whatever the Design parameters say now. """
+        if meta is not None:
+            meta = dict(meta)
+        elif layer_name == 'nodes':
+            meta = {'azimuth': self.nodesAzimuth, 'dx': self.nodesDx, 'dy': self.nodesDy}
+        elif layer_name == 'shots':
+            meta = {'azimuth': self.shotsAzimuth, 'dx': self.shotsDx, 'dy': self.shotsDy,
+                    'n_sources': self.shotsNSources}
+        elif layer_name == 'sail':
+            meta = {'azimuth': self.sailAzimuth, 'dx': self.sailDx, 'dy': self.sailDy,
+                    'n_sources': self.shotsNSources}
+        else:
+            return
+        meta['path'] = path
+        self.designLayerPaths[layer_name] = meta
+        self._saveParams()
+
+    def _writeDesignGpkgNoMap(self, layer_name, rows, txt_path):
+        """ Save a just-calculated Design layer as this project's
+        GPKG_out/<project>/<layer_name>.gpkg WITHOUT loading it on the
+        map: straight from the rows with GDAL (fast); if GDAL's Python
+        bindings aren't there, through a temporary (never added to the
+        map) layer read from the .txt just written. Returns the path or
+        None. """
+        path = os.path.join(self._projectGpkgOutDir(), "%s.gpkg" % layer_name)
+        if _writeGridRowsGpkg(path, rows, self.projectCRS, layer_name):
+            return path
+        try:
+            uri = ("file://" + txt_path + "?delimiter=%s&crs=%s&spatialIndex=no&LField=%s&SField=%s&xField=%s&yField=%s"
+                   % ("  ", self._crsParam(), "L", "S", "X", "Y"))
+            tmp = QgsVectorLayer(uri, layer_name, "delimitedtext")
+            if not tmp.isValid():
+                return None
+            res = QgsVectorFileWriter.writeAsVectorFormat(tmp, path, "UTF-8", tmp.crs(), "GPKG")
+            err = res[0] if isinstance(res, tuple) else res
+            return path if err == QgsVectorFileWriter.NoError else None
+        except Exception:
+            return None
+
+    def _dropStaleDesignLayers(self, keys):
+        """ A new Design run makes whatever nodes/shots/sail were on
+        the map out of date: remove them (and the CMP cache built from
+        them) instead of leaving old geometry on screen. """
+        removed = False
+        for key in keys:
+            if any(x.name() == key for x in lay):
+                self._unloadLayer(key)
+                removed = True
+        if removed:
+            self.cmp_file = None
+            self.cmp_max_offset = None
+            self.cmp_extent = None
+            self.showVisibleMapLayers()
+        return removed
+
+    def _applyRecordedGeometry(self, layer_name):
+        """ After loading this project's design layer, override the
+        session geometry (set from the Design parameters by the loaders)
+        with the values recorded when the file was generated, if any. """
+        meta = self.designLayerPaths.get(layer_name) or {}
+        def _g(k):
+            v = meta.get(k)
+            return v if isinstance(v, (int, float)) else None
+        if layer_name == 'nodes':
+            if _g('azimuth') is not None: self.nodesAzimuth = _g('azimuth')
+            if _g('dx'): self.nodesDx = _g('dx')
+            if _g('dy'): self.nodesDy = _g('dy')
+        elif layer_name == 'shots':
+            if _g('azimuth') is not None: self.shotsAzimuth = _g('azimuth')
+            if _g('dx'): self.shotsDx = _g('dx')
+            if _g('dy'): self.shotsDy = _g('dy')
+            if _g('n_sources'): self.shotsNSources = int(_g('n_sources'))
+        elif layer_name == 'sail':
+            if _g('azimuth') is not None: self.sailAzimuth = _g('azimuth')
+            if _g('dx'): self.sailDx = _g('dx')
+            if _g('dy'): self.sailDy = _g('dy')
+
+    def _noDesignLayerMsg(self, friendly):
+        return ("Este projeto ainda nao tem %s gerado/registrado.\n\n"
+                "Gere pelo Design (Generate Nodes/Shots), ou carregue o arquivo certo uma "
+                "vez por Load layers > Design output > %s... -- a partir dai o projeto "
+                "lembra dele." % (friendly, friendly))
 
     def _originTagForPath(self, source):
         """ 'GPKG_in' / 'GPKG_out' if `source` (a layer source string or
@@ -11224,12 +12303,13 @@ class MainWindow(QMainWindow):
         if layer is None or not layer.isValid():
             return None
         try:
-            gpkg_path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
+            gpkg_path = os.path.join(self._projectGpkgOutDir(), "%s.gpkg" % layer_name)
             write_result = QgsVectorFileWriter.writeAsVectorFormat(
                 layer, gpkg_path, "UTF-8", layer.crs(), "GPKG")
             err_code = write_result[0] if isinstance(write_result, tuple) else write_result
             if err_code == QgsVectorFileWriter.NoError:
                 self.layerOrigin[layer_name] = GPKG_OUT_SUBDIR
+                self._recordDesignLayer(layer_name, gpkg_path)
                 return gpkg_path
         except Exception:
             pass
@@ -11264,7 +12344,7 @@ class MainWindow(QMainWindow):
         missing = []
         for layer_name, friendly_name, view_checkbox in specs:
             path = self._designGpkgPath(layer_name)
-            layer = QgsVectorLayer(path, layer_name, 'ogr') if os.path.exists(path) else None
+            layer = QgsVectorLayer(path, layer_name, 'ogr') if (path and os.path.exists(path)) else None
             if layer is None or not layer.isValid():
                 missing.append(friendly_name)
                 continue
@@ -11288,6 +12368,9 @@ class MainWindow(QMainWindow):
             self.sailAzimuth = self.shotsDesignAzimuth
             self.sailDx = self.shotsDesignDx / max(1, self.shotsDesignNSources)   # pop
             self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
+        for key, friendly in (('nodes', 'Nodes'), ('shots', 'Shots'), ('sail', 'Sail Lines')):
+            if friendly in loaded:
+                self._applyRecordedGeometry(key)
 
         msg = []
         if loaded:
@@ -11300,38 +12383,6 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, title, "Nenhum arquivo GPKG encontrado em:\n%s" % gpkg_dir)
 
-    def _badgedIcon(self, icon_path, text):
-        """ Copy of the icon at `icon_path` with a small colored text
-        badge in its lower-right corner (used for the GPKG_out quick-load
-        toolbar buttons). Falls back to the plain icon on any problem. """
-        base = QIcon(icon_path)
-        try:
-            size = 48
-            pix = base.pixmap(size, size)
-            if pix.isNull():
-                pix = QPixmap(size, size)
-                pix.fill(Qt.transparent)
-            pix = pix.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            painter = QPainter(pix)
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            font = QFont()
-            font.setBold(True)
-            font.setPixelSize(15)
-            painter.setFont(font)
-            w = painter.fontMetrics().width(text) + 6
-            h = 17
-            rect_x = size - w
-            rect_y = size - h
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(0, 140, 70))
-            painter.drawRoundedRect(rect_x, rect_y, w, h, 4, 4)
-            painter.setPen(QColor(255, 255, 255))
-            painter.drawText(rect_x, rect_y, w, h, Qt.AlignCenter, text)
-            painter.end()
-            return QIcon(pix)
-        except Exception:
-            return base
-
     def quickLoadDesignLayer(self, layer_name):
         """ Toolbar quick-load: load GPKG_out/<layer_name>.gpkg (nodes/
         shots/sail) straight onto the map -- no file dialog, no
@@ -11340,9 +12391,12 @@ class MainWindow(QMainWindow):
         no popup on success, just a status-bar message. """
         friendly = {'nodes': 'Nodes', 'shots': 'Shots', 'sail': 'Sail Lines'}.get(layer_name, layer_name)
         path = self._designGpkgPath(layer_name)
+        if not path:
+            QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly, self._noDesignLayerMsg(friendly))
+            return
         if not os.path.exists(path):
             QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly,
-                "Arquivo nao encontrado:\n%s\n\nGere a camada pelo Design antes." % path)
+                "Arquivo deste projeto nao encontrado:\n%s\n\nGere a camada pelo Design de novo." % path)
             return
         layer = QgsVectorLayer(path, layer_name, 'ogr')
         if not layer.isValid():
@@ -11372,6 +12426,7 @@ class MainWindow(QMainWindow):
                 self.sailAzimuth = self.shotsDesignAzimuth
                 self.sailDx = self.shotsDesignDx / max(1, self.shotsDesignNSources)   # pop
                 self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
+            self._applyRecordedGeometry(layer_name)
             self.showVisibleMapLayers()
             self._saveParams()
         finally:
@@ -11392,7 +12447,7 @@ class MainWindow(QMainWindow):
         + geometry-resolution steps as those, so Survey Report/CMP/etc.
         pick up dx/dy/azimuth the same as any other load path. """
         default_path = self._designGpkgPath(layer_name)
-        start_path = default_path if os.path.exists(default_path) else self._gpkgDir()
+        start_path = default_path if (default_path and os.path.exists(default_path)) else self._projectGpkgOutDir()
         path, _ = QFileDialog.getOpenFileName(self, 'Load %s (GPKG_out)' % friendly_name, start_path,
             GEOPACKAGE_FILE_FILTER, options=QFileDialog.DontUseNativeDialog)
         if not path:
@@ -11439,6 +12494,10 @@ class MainWindow(QMainWindow):
             self.sailAzimuth = self.shotsDesignAzimuth
             self.sailDx = self.shotsDesignDx / max(1, self.shotsDesignNSources)   # pop
             self.sailDy = self.shotsDesignNSources * self.shotsDesignDy
+
+        # this file is now THIS project's layer (Design output buttons
+        # will reload it from here on)
+        self._recordDesignLayer(layer_name, path)
 
         QMessageBox.information(self, friendly_name, "%s carregado de:\n%s" % (friendly_name, path))
 
@@ -11843,19 +12902,101 @@ class MainWindow(QMainWindow):
         dialog.setLayout(layout)
         dialog.exec_()
 
+    def _foldNodeSpacing(self):
+        """ (dx, dy) of the node grid used for the theoretical fold:
+        the loaded nodes layer's spacing if known, else Nodes Grid
+        (Design). """
+        dx = self.nodesDx if self.nodesDx else self.nodesDesignDx
+        dy = self.nodesDy if self.nodesDy else self.nodesDesignDy
+        return float(dx or 0.0), float(dy or 0.0)
+
+    def theoreticalMaxFold(self):
+        """ Maximum theoretical fold of the survey:
+            pi * (Xmax^2 - Xmin^2) / (4 * node_dx * node_dy)
+        i.e. (Xmax / (2*d))^2 * pi for Xmin = 0 and a d x d node grid
+        (8000 m, 400 x 400 m -> 100*pi = 314). Xmax/Xmin are the offsets
+        of the last Fold Map computation (or Survey Report max offset).
+        Returns (fold, xmin, xmax, dx, dy); fold is None if it can't be
+        computed. """
+        xmax = self.foldLastMaxOffset if self.foldLastMaxOffset else self.surveyMaxOffset
+        xmin = self.foldLastMinOffset or 0.0
+        dx, dy = self._foldNodeSpacing()
+        if not xmax or dx <= 0 or dy <= 0 or xmax <= xmin:
+            return None, xmin, xmax, dx, dy
+        fold = math.pi * (xmax ** 2 - xmin ** 2) / (4.0 * dx * dy)
+        return fold, xmin, xmax, dx, dy
+
+    def _foldRange(self, vmin_data, vmax_data):
+        """ (min, max, step) for the fold color classes, following
+        self.foldRangeMode. """
+        mode = self.foldRangeMode
+        if mode == 'manual':
+            lo, hi, step = self.foldRangeMin, self.foldRangeMax, self.foldRangeStep
+        elif mode == 'data':
+            step = _niceStep(float(vmax_data) - float(vmin_data))
+            lo = math.floor(float(vmin_data) / step) * step
+            hi = math.ceil(float(vmax_data) / step) * step
+        else:   # theoretical
+            fold_th = self.theoreticalMaxFold()[0]
+            if fold_th is None:
+                lo, hi = float(vmin_data), float(vmax_data)
+            else:
+                lo, hi = 0.0, float(math.ceil(fold_th))
+            step = _niceStep(hi - lo)
+        if hi <= lo:
+            hi = lo + 1.0
+        if step <= 0:
+            step = _niceStep(hi - lo)
+        # never more than FOLD_MAX_CLASSES classes
+        if (hi - lo) / step > FOLD_MAX_CLASSES:
+            step = (hi - lo) / float(FOLD_MAX_CLASSES)
+        return lo, hi, step
+
+    def _foldClasses(self, vmin_data, vmax_data):
+        """ List of (lower, upper, QColor, label) classes. The first/last
+        class are stretched to cover data below min / above max (shown
+        as '< x' / '>= x'), so no bin is ever left without a color. """
+        lo, hi, step = self._foldRange(vmin_data, vmax_data)
+        anchors = list(FOLD_COLOR_SCALES.get(self.foldColorScale,
+            FOLD_COLOR_SCALES[FOLD_COLOR_SCALE_DEFAULT]))
+        if self.foldScaleReverse:
+            anchors.reverse()
+        edges = [lo]
+        while edges[-1] + step < hi - 1e-9:
+            edges.append(edges[-1] + step)
+        edges.append(hi)
+        n = len(edges) - 1
+
+        def _fmt(v):
+            return ("%d" % round(v)) if abs(v - round(v)) < 1e-6 or step >= 1 else ("%.1f" % v)
+
+        classes = []
+        for i in range(n):
+            lower, upper = edges[i], edges[i + 1]
+            color = _interpRamp(anchors, i / float(max(1, n - 1)))
+            label = "%s - %s" % (_fmt(lower), _fmt(upper))
+            if i == 0 and vmin_data < lower:
+                label = "< %s" % _fmt(upper)
+                lower = vmin_data
+            if i == n - 1 and vmax_data > upper:
+                label = ">= %s" % _fmt(edges[i])
+                upper = vmax_data
+            classes.append((lower, upper, color, label))
+        return classes
+
     def applyFoldRenderer(self, layer):
-        """ Apply a graduated color renderer on the 'fold' field, using the
-        color scale chosen in Layer Preferences > Fold Map Layer > Color
-        scale (self.foldColorScale, one of FOLD_COLOR_SCALES). """
+        """ Graduated color renderer on the 'fold' field: color scale
+        (self.foldColorScale) + range/interval from Layer Preferences >
+        Fold Map Layer > Color scale (default: 0 .. theoretical maximum
+        fold of the survey, see theoreticalMaxFold). """
+        values = [f['fold'] for f in layer.getFeatures(
+            QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry))]
+        values = [v for v in values if v is not None]
+        if not values:
+            values = [0]
+        vmin, vmax = float(min(values)), float(max(values))
+        self.foldDataRange = (vmin, vmax)
 
-        values = [f['fold'] for f in layer.getFeatures()]
-        vmin, vmax = min(values), max(values)
-
-        ramp_colors = FOLD_COLOR_SCALES.get(self.foldColorScale,
-            FOLD_COLOR_SCALES[FOLD_COLOR_SCALE_DEFAULT])
-        n_classes = len(ramp_colors)
-
-        step = (vmax - vmin) / float(n_classes) if vmax > vmin else 1.0
         # "grid" here means the black outline around each bin cell --
         # with it off, use a hairline outline in the cell's own fill
         # color so adjacent cells still don't show antialiasing seams,
@@ -11863,16 +13004,13 @@ class MainWindow(QMainWindow):
         show_grid = getattr(self, 'foldShowGrid', True)
         ranges = []
         self.foldRanges = []
-        for i in range(n_classes):
-            lower = vmin + i * step
-            upper = vmax if i == n_classes - 1 else vmin + (i + 1) * step
+        for lower, upper, color, label in self._foldClasses(vmin, vmax):
             symbol = QgsFillSymbol.createSimple({
-                'color': ramp_colors[i].name(),
-                'outline_color': 'black' if show_grid else ramp_colors[i].name(),
+                'color': color.name(),
+                'outline_color': 'black' if show_grid else color.name(),
                 'outline_width': '0.1' if show_grid else '0.05'})
-            label = "%d - %d" % (round(lower), round(upper))
             ranges.append(QgsRendererRange(lower, upper, symbol, label))
-            self.foldRanges.append((lower, upper, ramp_colors[i], label))
+            self.foldRanges.append((lower, upper, color, label))
 
         renderer = QgsGraduatedSymbolRenderer('fold', ranges)
         layer.setRenderer(renderer)
@@ -11898,21 +13036,139 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Fold Map", "Calcule o Fold Map primeiro.")
 
     def setFoldColorScale(self):
+        """ Layer Preferences > Fold Map Layer > Color scale (Ctrl+B):
+        color scale + range of the classes -- maximum theoretical fold
+        (default), data min/max, or manual min/max/interval. """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Escala de cor do Fold Map")
+        dlg.setMinimumWidth(460)
+        vbox = QVBoxLayout(dlg)
+        form = QFormLayout()
+        vbox.addLayout(form)
+
         names = list(FOLD_COLOR_SCALES.keys())
-        current_index = names.index(self.foldColorScale) if self.foldColorScale in names else 0
-        name, ok = QInputDialog.getItem(self, "Escala de cor do Fold Map",
-            "Escala:", names, current_index, editable=False)
-        if not ok:
+        scaleCombo = QComboBox(dlg)
+        scaleCombo.addItems(names)
+        if self.foldColorScale in names:
+            scaleCombo.setCurrentIndex(names.index(self.foldColorScale))
+        form.addRow("Escala:", scaleCombo)
+
+        reverseChk = QCheckBox("Inverter escala", dlg)
+        reverseChk.setChecked(bool(self.foldScaleReverse))
+        form.addRow("", reverseChk)
+
+        rampLabel = QLabel(dlg)
+        rampLabel.setFixedHeight(22)
+        form.addRow("", rampLabel)
+
+        modeCombo = QComboBox(dlg)
+        for m, txt in FOLD_RANGE_MODES:
+            modeCombo.addItem(txt, m)
+        modes = [m for m, _ in FOLD_RANGE_MODES]
+        modeCombo.setCurrentIndex(modes.index(self.foldRangeMode) if self.foldRangeMode in modes else 0)
+        form.addRow("Faixa:", modeCombo)
+
+        fold_th, xmin, xmax, ndx, ndy = self.theoreticalMaxFold()
+        if fold_th is not None:
+            th_txt = ("Fold teorico = &pi; &middot; (%g&sup2; &minus; %g&sup2;) / (4 &middot; %g &middot; %g)"
+                      " = <b>%.1f</b>" % (xmax, xmin, ndx, ndy, fold_th))
+        else:
+            th_txt = ("Fold teorico indisponivel (falta offset maximo ou espacamento "
+                      "dos nodes) -- usando min/max do mapa.")
+        data_rng = getattr(self, 'foldDataRange', None)
+        if data_rng:
+            th_txt += "<br>Mapa calculado: min = %.0f, max = %.0f" % data_rng
+        thLabel = QLabel(th_txt, dlg)
+        thLabel.setWordWrap(True)
+        form.addRow("", thLabel)
+
+        minSpin = QDoubleSpinBox(dlg); minSpin.setRange(0.0, 1e7); minSpin.setDecimals(1)
+        maxSpin = QDoubleSpinBox(dlg); maxSpin.setRange(0.0, 1e7); maxSpin.setDecimals(1)
+        stepSpin = QDoubleSpinBox(dlg); stepSpin.setRange(0.1, 1e7); stepSpin.setDecimals(1)
+        form.addRow("Minimo:", minSpin)
+        form.addRow("Maximo:", maxSpin)
+        form.addRow("Intervalo:", stepSpin)
+        nLabel = QLabel(dlg)
+        form.addRow("Classes:", nLabel)
+
+        dmin, dmax = data_rng if data_rng else (0.0, (fold_th or 100.0))
+
+        def _syncFields():
+            mode = modeCombo.currentData()
+            manual = (mode == 'manual')
+            for w in (minSpin, maxSpin, stepSpin):
+                w.setEnabled(manual)
+            if not manual:
+                saved = self.foldRangeMode
+                self.foldRangeMode = mode
+                lo, hi, st = self._foldRange(dmin, dmax)
+                self.foldRangeMode = saved
+                for w, v in ((minSpin, lo), (maxSpin, hi), (stepSpin, st)):
+                    w.blockSignals(True); w.setValue(v); w.blockSignals(False)
+            _updatePreview()
+
+        def _updatePreview():
+            lo, hi, st = minSpin.value(), maxSpin.value(), stepSpin.value()
+            n = int(math.ceil((hi - lo) / st - 1e-9)) if hi > lo and st > 0 else 0
+            n_eff = min(n, FOLD_MAX_CLASSES)
+            nLabel.setText("%d%s" % (n_eff, ("  (limitado a %d)" % FOLD_MAX_CLASSES) if n > FOLD_MAX_CLASSES else ""))
+            anchors = list(FOLD_COLOR_SCALES[scaleCombo.currentText()])
+            if reverseChk.isChecked():
+                anchors.reverse()
+            w = max(rampLabel.width(), 300)
+            pix = QPixmap(w, 20)
+            painter = QPainter(pix)
+            k = max(1, n_eff)
+            for i in range(k):
+                c = _interpRamp(anchors, i / float(max(1, k - 1)))
+                x0 = int(i * w / k); x1 = int((i + 1) * w / k)
+                painter.fillRect(x0, 0, x1 - x0, 20, c)
+            painter.end()
+            rampLabel.setPixmap(pix)
+
+        modeCombo.currentIndexChanged.connect(lambda _i: _syncFields())
+        scaleCombo.currentIndexChanged.connect(lambda _i: _updatePreview())
+        reverseChk.toggled.connect(lambda _c: _updatePreview())
+        for w in (minSpin, maxSpin, stepSpin):
+            w.valueChanged.connect(lambda _v: _updatePreview())
+
+        if self.foldRangeMode == 'manual':
+            minSpin.setValue(self.foldRangeMin)
+            maxSpin.setValue(self.foldRangeMax)
+            stepSpin.setValue(self.foldRangeStep)
+        _syncFields()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dlg)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        vbox.addWidget(buttons)
+
+        if dlg.exec_() != QDialog.Accepted:
             return
-        self.foldColorScale = name
-        # not persisted to obn_design_params.json -- resets to
-        # FOLD_COLOR_SCALE_DEFAULT next time the app opens, per user request
+        mode = modeCombo.currentData()
+        if mode == 'manual' and maxSpin.value() <= minSpin.value():
+            QMessageBox.warning(self, "Fold Map", "O maximo precisa ser maior que o minimo.")
+            return
+
+        self.foldColorScale = scaleCombo.currentText()
+        # the color scale NAME is still not persisted (resets to
+        # FOLD_COLOR_SCALE_DEFAULT next time the app opens, per user
+        # request); the range/interval/reverse settings are.
+        self.foldScaleReverse = reverseChk.isChecked()
+        self.foldRangeMode = mode
+        if mode == 'manual':
+            self.foldRangeMin = minSpin.value()
+            self.foldRangeMax = maxSpin.value()
+            self.foldRangeStep = stepSpin.value()
+        self._saveParams()
+
         fold_layer = next((x for x in lay if x.name() == 'fold_map'), None)
         if fold_layer:
             self.applyFoldRenderer(fold_layer)
             self.map_canvas.refresh()
         else:
-            QMessageBox.information(self, "Fold Map", "Calcule o Fold Map primeiro.")
+            QMessageBox.information(self, "Fold Map",
+                "Escala salva. Ela sera aplicada quando o Fold Map for calculado.")
 
     def toggleFoldLegend(self, checked):
         self.foldLegendVisible = checked

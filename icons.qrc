@@ -1,25 +1,30 @@
 <RCC>
     <qresource prefix="/icons">
-        <file>open.png</file>
-        <file>backgroundcolor.png</file>
-        <file>connect.png</file>
-        <file>distance.png</file>
-        <file>fullzoom.png</file>
-        <file>info.png</file>
-        <file>nodes.png</file>
-        <file>pan.png</file>
-        <file>polygon.png</file>
-        <file>quit.png</file>
-        <file>sae.png</file>
-        <file>sail.png</file>
-        <file>shot.png</file>
-        <file>zoomin.png</file>
-        <file>zoomout.png</file>
-        <file>camera.png</file>
-        <file>rolo.png</file>
-        <file>obs1.png</file>
-
-
+        <file alias="backgroundcolor.png">ICONS/backgroundcolor.png</file>
+        <file alias="connect.png">ICONS/connect.png</file>
+        <file alias="distance.png">ICONS/distance.png</file>
+        <file alias="fullzoom.png">ICONS/fullzoom.png</file>
+        <file alias="info.png">ICONS/info.png</file>
+        <file alias="nodes.png">ICONS/nodes.png</file>
+        <file alias="pan.png">ICONS/pan.png</file>
+        <file alias="polygon.png">ICONS/polygon.png</file>
+        <file alias="quit.png">ICONS/quit.png</file>
+        <file alias="sail.png">ICONS/sail.png</file>
+        <file alias="shot.png">ICONS/shot.png</file>
+        <file alias="zoomin.png">ICONS/zoomin.png</file>
+        <file alias="zoomout.png">ICONS/zoomout.png</file>
+        <file alias="camera.png">ICONS/camera.png</file>
+        <file alias="rolo.png">ICONS/rolo.png</file>
+        <file alias="obs1.png">ICONS/obs1.png</file>
+        <file alias="colorbar.png">ICONS/colorbar.png</file>
+        <file alias="report.png">ICONS/report.png</file>
+        <file alias="select.png">ICONS/select.png</file>
+        <file alias="deselect.png">ICONS/deselect.png</file>
+        <file alias="diagram.png">ICONS/diagram.png</file>
+        <file alias="fold.png">ICONS/fold.png</file>
+        <file alias="nodes_out.png">ICONS/nodes_out.png</file>
+        <file alias="shot_out.png">ICONS/shot_out.png</file>
+        <file alias="sail_out.png">ICONS/sail_out.png</file>
+        <file alias="fold_out.png">ICONS/fold_out.png</file>
     </qresource>
 </RCC>
-

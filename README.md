@@ -1,4 +1,4 @@
-# OBN Design (Map_2.6)
+# OBN Design 1.0
 
 Aplicativo desktop em **PyQt5 + PyQGIS** para desenho e QC de aquisição sísmica OBN (Ocean Bottom Node): plotagem de nodes, shots, sail lines, polígonos de área, geração de grid de nodes, cálculo de mapas de fold, azimute e diagramas de rosa offset-azimute, geração de relatório de survey (Survey Report), e preview da disposição de linhas de tiro/navegação (Shooting Diagram).
 
@@ -29,7 +29,7 @@ O executável `map` chama `Map.py`, que inicializa o ambiente QGIS (`app.initQgi
 | `mapMenu.py` | Arquivo principal — toda a UI, menus, cálculos (fold, azimute, fold rose, design de nodes/shots, shooting diagram, survey report) |
 | `map_tool.py` | Ferramentas de mapa customizadas: `ConnectTool` (distância/azimute), `infoTool` (identificar feição — destaca a linha em amarelo e o ponto clicado em branco), `RectSelectTool` (seleção de área) |
 | `info_tool.py` | Versão antiga/duplicada do `infoTool` — não é usada (o app importa de `map_tool.py`); pode ser removida |
-| `icons.py` / `icons.qrc` | Recursos Qt (ícones da toolbar) compilados |
+| `icons.py` / `icons.qrc` | Recursos Qt compilados: TODOS os ícones da toolbar/menus ficam listados em `icons.qrc` e são acessados como `:/icons/<nome>.png`. Depois de adicionar ou trocar um PNG, listar no `icons.qrc` e rodar `./icon.sh` (`pyrcc5 icons.qrc -o icons.py`) |
 | `map.spec` | Spec do PyInstaller, se for gerar um executável empacotado |
 | `gisis_logo.png` | Logo da GISIS — usado como ícone da janela/taskbar, como overlay no canto **inferior esquerdo** do canvas do mapa (reposicionado automaticamente ao redimensionar a janela ou abrir/fechar a legenda de fold/azimuth), e embutido automaticamente (base64) no cabeçalho do Survey Report; tudo condicional a esse arquivo existir na pasta do app |
 | `colorbar.png` | Ícone (gradiente jet) usado nos botões de escala de cor/legenda do Fold Map (Layer Preferences e toolbar) |
