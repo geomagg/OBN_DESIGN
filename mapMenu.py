@@ -2422,7 +2422,20 @@ class VesselSimulationDialog(QDialog):
         self.max_soak_hours = max_soak_hours
         self.engine = None
         self.setWindowTitle("Vessel Operations Simulation")
+        # opens big (~90% of the screen, centered) so the animation has
+        # room -- the old fixed 860x720 left the map area very short
         self.resize(860, 720)
+        try:
+            scr = (parent.screen() if parent is not None and hasattr(parent, 'screen')
+                   else QApplication.primaryScreen())
+            avail = scr.availableGeometry()
+            w = max(860, int(avail.width() * 0.90))
+            h = max(720, int(avail.height() * 0.90))
+            self.resize(min(w, avail.width()), min(h, avail.height()))
+            self.move(avail.x() + (avail.width() - self.width()) // 2,
+                      avail.y() + (avail.height() - self.height()) // 2)
+        except Exception:
+            pass
 
         self.simTime = 0.0
         self.playing = False
