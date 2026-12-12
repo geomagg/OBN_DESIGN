@@ -29,8 +29,12 @@ class ConnectTool(QgsMapToolEmitPoint):
             if self.rubberband:
                 self.rubberband.reset()
             else:
-                self.rubberband = QgsRubberBand(self.canvas, False)
+                # QGIS 3 takes the geometry type here -- the old
+                # QGIS 2 form (canvas, False) raises TypeError, which
+                # inside a Qt event handler aborts the whole app
+                self.rubberband = QgsRubberBand(self.canvas, QgsWkbTypes.LineGeometry)
                 self.rubberband.setColor(QColor(Qt.blue))
+                self.rubberband.setWidth(2)
             # set the geometry for the rubberband
             points = [self.start_point, point]
             self.rubberband.setToGeometry(QgsGeometry.fromPolylineXY(points),
@@ -58,25 +62,75 @@ class infoTool(QgsMapToolIdentify):
         QgsMapToolIdentify.__init__(self, canvas)
 
     def canvasReleaseEvent(self, event):
-        found_features = self.identify(event.x(), event.y(),
-                                       self.TopDownStopAtFirst,
-                                       self.VectorLayer)
+        # Look at EVERY vector layer under the click (TopDownAll), not
+        # only the topmost one: with nodes/shots/polygons drawn above the
+        # Fold Map, TopDownStopAtFirst never reached the fold bin. Shows
+        # the topmost POINT feature (node/shot) as before, plus the Fold
+        # Map bin under the click (fold, bin size and center).
+        clicked = self.toMapCoordinates(event.pos())
+        try:
+            results = self.identify(event.x(), event.y(),
+                                    self.TopDownAll, self.VectorLayer)
+        except Exception:
+            results = []
 
-        if not found_features:
-            # Keep the Info tool useful even when the point is very small
-            # on screen: report the map position clicked instead of showing
-            # an empty dialog.
-            point = self.toMapCoordinates(event.pos())
-            QMessageBox.information(
-                self.windows, "Info",
-                "Nenhuma feicao encontrada.\n\nX/Y clicado: %0.3f, %0.3f" %
-                (point.x(), point.y()))
-            return
+        def _is_fold(r):
+            lyr = r.mLayer
+            return (lyr.name() == 'fold_map' or
+                    (lyr.fields().indexFromName('fold') >= 0 and
+                     lyr.geometryType() == QgsWkbTypes.PolygonGeometry))
 
-        layer = found_features[0].mLayer
-        feature = found_features[0].mFeature
+        point_res = next((r for r in results
+                          if r.mLayer.geometryType() == QgsWkbTypes.PointGeometry), None)
+        # the identify search radius catches the neighboring bins too:
+        # take the bin that CONTAINS the click (else the nearest one)
+        fold_hits = [r for r in results if _is_fold(r)]
+        click_geom = QgsGeometry.fromPointXY(clicked)
+        fold_res = next((r for r in fold_hits
+                         if r.mFeature.geometry().contains(click_geom)), None)
+        if fold_res is None and fold_hits:
+            fold_res = min(fold_hits, key=lambda r: r.mFeature.geometry().distance(click_geom))
+
+        sections = []
+        if point_res is not None:
+            sections.append(self._pointInfo(point_res.mLayer, point_res.mFeature))
+        if fold_res is not None:
+            sections.append(self._foldInfo(fold_res.mFeature))
+        if not sections and results:
+            # some other feature (e.g. a polygon) -- name + attributes
+            r = results[0]
+            attrs = ["%s: %s" % (f.name(), r.mFeature.attribute(f.name()))
+                     for f in r.mLayer.fields()
+                     if r.mFeature.attribute(f.name()) not in (None, "")]
+            sections.append("\n".join(["Camada: %s" % r.mLayer.name()] +
+                                       (attrs or ["(sem atributos)"])))
+        if not sections:
+            sections.append("Nenhuma feicao encontrada.")
+        sections.append("X/Y clicado: %0.3f, %0.3f" % (clicked.x(), clicked.y()))
+        QMessageBox.information(self.windows, "Info", "\n\n".join(sections))
+
+    def _foldInfo(self, feature):
+        """ Fold Map bin under the click: fold count, bin size and the
+        bin's center (cells are centered on the grid node, see
+        computeFoldMap). """
+        rows = ["Fold Map"]
+        try:
+            rows.append("Fold: %s" % feature.attribute('fold'))
+        except (KeyError, IndexError, ValueError):
+            pass
+        geom = feature.geometry()
+        if geom and not geom.isEmpty():
+            bb = geom.boundingBox()
+            rows.append("Bin: %g x %g m" % (round(bb.width(), 2), round(bb.height(), 2)))
+            c = bb.center()
+            rows.append("Centro do bin: %0.3f, %0.3f" % (c.x(), c.y()))
+        return "\n".join(rows)
+
+    def _pointInfo(self, layer, feature):
+        """ Node/shot info (line/station, point id, record, X/Y,
+        elevation, code, raw UKOOA record). """
         geometry = feature.geometry()
-        info = []
+        info = ["Camada: %s" % layer.name()]
 
         # Older OBN layers use L/S.  UKOOA/SPS layers use line/sequence.
         # Do NOT call feature.attribute("L") blindly: QGIS raises KeyError
@@ -99,48 +153,49 @@ class infoTool(QgsMapToolIdentify):
 
         line = _attr("L", "line")
         station = _attr("S", "station", "sequence")
-
         point_id = _attr("point_id")
         record = _attr("record")
         elev = _attr("elev")
         code = _attr("code")
 
-        if line not in (None, "", None) or station not in (None, "", None):
+        if line is not None or station is not None:
             info.append("Line/Sequence: %s, %s" % (line, station))
-        if point_id not in (None, "", None):
+        if point_id is not None:
             info.append("Point ID: %s" % point_id)
-        if record not in (None, "", None):
+        if record is not None:
             info.append("Record: %s" % record)
 
+        X = Y = None
         if geometry and not geometry.isEmpty():
-            point = geometry.asPoint()
-            X = point.x()
-            Y = point.y()
+            # asPoint() only works on single points -- a multipoint (or
+            # anything else) would raise and, inside a Qt event handler,
+            # abort the whole app; use the centroid then
+            try:
+                pt = geometry.asPoint()
+            except Exception:
+                pt = geometry.centroid().asPoint()
+            X, Y = pt.x(), pt.y()
         else:
             X = _attr("x_ukooa", "X")
             Y = _attr("y_ukooa", "Y")
 
-        if X not in (None, "", None) and Y not in (None, "", None):
+        if X is not None and Y is not None:
             try:
                 info.append("X/Y: %0.3f, %0.3f" % (float(X), float(Y)))
             except (TypeError, ValueError):
                 info.append("X/Y: %s, %s" % (X, Y))
 
-        if elev not in (None, "", None):
+        if elev is not None:
             info.append("Elevation: %s" % elev)
-        if code not in (None, "", None):
+        if code is not None:
             info.append("Code: %s" % code)
 
         # Always show the raw UKOOA record when available; this makes it
         # possible to verify the imported fields without opening the table.
         raw = _attr("raw")
-        if raw not in (None, "", None):
+        if raw is not None:
             info.append("Raw: %s" % raw)
-
-        if not info:
-            info.append("Feicao encontrada, mas sem atributos exibiveis.")
-
-        QMessageBox.information(self.windows, "Point Info", "\n".join(info))
+        return "\n".join(info)
 
 
 class RectSelectTool(QgsMapToolEmitPoint):
@@ -251,6 +306,82 @@ class CircleSelectTool(QgsMapToolEmitPoint):
             for i in range(n + 1)
         ]
         self.rubberband.setToGeometry(QgsGeometry.fromPolygonXY([points]), None)
+
+
+class PolygonDrawTool(QgsMapToolEmitPoint):
+    """ Map tool to draw a free polygon: each left click adds a vertex
+    (the rubber band follows the mouse to the next one); right click,
+    double click or Enter closes it, Backspace removes the last vertex,
+    Esc cancels. Emits polygon_drawn(QgsGeometry) with the closed
+    polygon (needs at least 3 distinct vertices). """
+
+    polygon_drawn = pyqtSignal(QgsGeometry)
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        QgsMapToolEmitPoint.__init__(self, canvas)
+        self.points = []
+        self.rubberband = None
+
+    def _rb(self):
+        if self.rubberband is None:
+            self.rubberband = QgsRubberBand(self.canvas, QgsWkbTypes.PolygonGeometry)
+            self.rubberband.setColor(QColor(255, 0, 0, 60))
+            self.rubberband.setStrokeColor(QColor(255, 0, 0, 200))
+            self.rubberband.setWidth(1)
+        return self.rubberband
+
+    def _reset(self):
+        self.points = []
+        if self.rubberband:
+            self.rubberband.reset(QgsWkbTypes.PolygonGeometry)
+
+    def _update(self, floating=None):
+        pts = list(self.points) + ([floating] if floating is not None else [])
+        if not pts:
+            self._rb().reset(QgsWkbTypes.PolygonGeometry)
+            return
+        self._rb().setToGeometry(QgsGeometry.fromPolygonXY([pts + [pts[0]]]), None)
+
+    def _finish(self):
+        pts = []
+        for p in self.points:          # drop repeated clicks on the same spot
+            if not pts or (p.x(), p.y()) != (pts[-1].x(), pts[-1].y()):
+                pts.append(p)
+        self._reset()
+        if len(pts) >= 3:
+            self.polygon_drawn.emit(QgsGeometry.fromPolygonXY([pts + [pts[0]]]))
+
+    def canvasPressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            self._finish()
+        elif e.button() == Qt.LeftButton:
+            self.points.append(self.toMapCoordinates(e.pos()))
+            self._update()
+
+    def canvasDoubleClickEvent(self, e):
+        # the first click of the double click already added this vertex
+        self._finish()
+
+    def canvasMoveEvent(self, e):
+        if self.points:
+            self._update(self.toMapCoordinates(e.pos()))
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self._reset()
+        elif e.key() in (Qt.Key_Backspace, Qt.Key_Delete):
+            if self.points:
+                self.points.pop()
+                self._update()
+        elif e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._finish()
+        else:
+            e.ignore()
+
+    def deactivate(self):
+        self._reset()
+        QgsMapToolEmitPoint.deactivate(self)
 
 
 class PointPickTool(QgsMapToolEmitPoint):

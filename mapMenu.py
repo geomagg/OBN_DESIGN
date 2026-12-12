@@ -8,12 +8,14 @@ from PyQt5.QtWidgets import (QMainWindow,QAction, QMenu, QHBoxLayout, QVBoxLayou
                              QListWidget, QListWidgetItem, QAbstractItemView, QDialogButtonBox,
                              QFormLayout, QDoubleSpinBox, QToolButton, QSpinBox, QCheckBox, QLineEdit, QStyleOptionButton, QStyle)
 from PyQt5.QtGui import (QIcon, QColor, QFont, QPalette, QTextDocument, QPixmap, QImage,
-                          QPainter, QPen, QBrush, QPolygonF, QDoubleValidator, QIntValidator)
-from PyQt5.QtCore import Qt, QUrl, QFile, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF, QPoint, QEvent, QVariant
+                          QPainter, QPen, QBrush, QPolygonF, QDoubleValidator, QIntValidator,
+                          QFontMetrics)
+from PyQt5.QtCore import (Qt, QUrl, QFile, QDateTime, QThread, pyqtSignal, QTimer, QSize, QPointF,
+                          QPoint, QEvent, QVariant, QObject, QRect)
 from PyQt5.QtPrintSupport import QPrinter
 from qgis.gui import (QgsMapCanvas, QgsMapToolZoom,QgsMapToolPan,QgsMapToolIdentify,
                       QgisInterface,QgsMapToolIdentify, QgsRubberBand,
-                      QgsProjectionSelectionDialog)
+                      QgsProjectionSelectionDialog, QgsMapToolEmitPoint)
 from qgis.core import (QgsProject, QgsVectorLayer, QgsPoint, QgsPointXY, QgsRasterLayer, QgsRaster,
                        QgsDistanceArea,QgsColorRampShader,QgsRasterShader,
                        QgsMarkerSymbol,QgsSingleSymbolRenderer,QgsSingleBandPseudoColorRenderer,
@@ -29,6 +31,7 @@ from map_tool import RectSelectTool
 from map_tool import PointPickTool
 from map_tool import MoveSelectionTool
 from map_tool import CircleSelectTool
+from map_tool import PolygonDrawTool
 import math
 import re
 import bisect
@@ -51,18 +54,25 @@ def _numericEdit(value, minimum, maximum, decimals=1, unit=None, parent=None):
     row.setSpacing(6)
     edit = QLineEdit(container)
     edit.setAlignment(Qt.AlignRight)
-    edit.setFixedWidth(105)
+    # width from the font (room for ~10 digits) -- a fixed 105 px box in
+    # a fixed 125 px container left ~14 px for the unit, so with a
+    # bigger screen font the unit was drawn over the box
+    fm = edit.fontMetrics()
+    edit.setFixedWidth(max(105, fm.horizontalAdvance('0') * 10 + 16))
     if decimals == 0:
         edit.setValidator(QIntValidator(int(minimum), int(maximum), edit))
         edit.setText(str(int(value)))
     else:
         edit.setValidator(QDoubleValidator(float(minimum), float(maximum), decimals, edit))
         edit.setText(("%.*f" % (decimals, float(value))).rstrip("0").rstrip("."))
-    row.addWidget(edit, 1)
+    row.addWidget(edit, 0)
     if unit:
         unit_label = QLabel(unit, container)
+        unit_label.setFixedWidth(unit_label.fontMetrics().horizontalAdvance(unit) + 4)
         row.addWidget(unit_label, 0)
-    container.setFixedWidth(125 if unit else 105)
+    # natural size (box + unit), never stretched or squeezed by the form
+    container.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    container.setFixedWidth(container.sizeHint().width())
     return container, edit
 
 def _readNumericEdit(edit, minimum, maximum, integer=False):
@@ -80,7 +90,7 @@ CMP_HEADER_SIZE = struct.calcsize(CMP_HEADER_FMT)
 CMP_RECORD_FMT = '<4d'   # mx, my, offset, azimuth
 CMP_RECORD_SIZE = struct.calcsize(CMP_RECORD_FMT)
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.3"
 APP_PROJECT = "UFF / SHELL"
 
 # Layers > GeoPackage (was "Shapefiles") -- file dialog filter shared by
@@ -229,14 +239,42 @@ FOLD_RANGE_MODES = [
 FOLD_MAX_CLASSES = 60
 
 
+# Logo chosen by the params/project JSON ("logo" key), if any -- takes
+# precedence over LOGO_FILENAMES. Set via _setLogoFile().
+_LOGO_OVERRIDE = [None]
+
+
+def _resolveAppFile(name):
+    """ A path from the JSON (absolute, or relative to the folder of
+    mapMenu.py) as an absolute path, or None if it doesn't exist. """
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = os.path.expanduser(name.strip())
+    if not os.path.isabs(name):
+        name = os.path.join(os.path.dirname(os.path.realpath(__file__)), name)
+    return name if os.path.isfile(name) else None
+
+
+def _setLogoFile(path):
+    """ Use this logo file from now on (None = back to LOGO_FILENAMES),
+    dropping the cached QImage so every place picks up the change. """
+    _LOGO_OVERRIDE[0] = path
+    del _LOGO_IMAGE_CACHE[:]
+
+
 def _logoFilePath():
-    """ Absolute path of the GISIS logo (LOGO_FILENAME next to
-    mapMenu.py), or None if it isn't there -- printed to the terminal
-    either way so a missing logo is easy to diagnose. """
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), LOGO_FILENAME)
-    if os.path.exists(path):
-        return path
-    print("[logo] arquivo nao encontrado: %s" % path)
+    """ Absolute path of the logo: the JSON's "logo" if set, else the
+    first of LOGO_FILENAMES found next to mapMenu.py, or None if none
+    is there -- printed to the terminal so a missing logo is easy to
+    diagnose. """
+    if _LOGO_OVERRIDE[0] and os.path.isfile(_LOGO_OVERRIDE[0]):
+        return _LOGO_OVERRIDE[0]
+    base = os.path.dirname(os.path.realpath(__file__))
+    for name in LOGO_FILENAMES:
+        path = os.path.join(base, name)
+        if os.path.exists(path):
+            return path
+    print("[logo] nenhum arquivo encontrado em %s: %s" % (base, ", ".join(LOGO_FILENAMES)))
     return None
 
 
@@ -390,32 +428,54 @@ FOLD_COLOR_SCALE_DEFAULT = 'Jet (azul-vermelho)'
 # affected by changing either of those.
 PARAMS_FILENAME = "obn_design_params.json"
 
-# UFF  logo image, expected next to mapMenu.py -- used as the window/
-# taskbar icon and as a corner overlay on the map canvas. If the file is
-# missing, the app runs normally with no logo shown (see __init__/initUI).
-LOGO_FILENAME = "gisis_logo.png"
+# Logo image, in the ICONS folder next to mapMenu.py -- used as the
+# window/taskbar icon, as a corner overlay on the map canvas, in the
+# Shooting Diagram and in the Survey Report. The first file of
+# LOGO_FILENAMES that exists wins (ICONS/logo.png -- currently the PRIO
+# logo; replace the file to change it -- falling back to GISIS). If
+# none exists, the app runs normally with no logo shown (see
+# __init__/initUI). The square taskbar icon used by the .desktop
+# launcher is ICONS/logo_icon.png.
+LOGO_FILENAMES = ("ICONS/logo.png", "ICONS/gisis_logo.png")
+# Default square taskbar icon. Both can be overridden per project by the
+# "logo" and "icon" keys of the params/project JSON (see
+# MainWindow._applyLogoSettings).
+ICON_FILENAME = "ICONS/logo_icon.png"
 # Name the logo is registered under in report QTextDocuments
 # (see _ReportDocument / _ReportBrowser).
 REPORT_LOGO_URL = "gisislogo.png"
-# Height (px) of the logo overlay in the bottom-left corner of the map.
+# Max height/width (px) of the logo overlay in the bottom-left corner of
+# the map -- the logo is scaled to fit inside this box keeping its aspect
+# ratio, so a wide logo (PRIO) doesn't cover half the canvas.
 LOGO_HEIGHT_PX = 110
+LOGO_MAX_WIDTH_PX = 320
+# Icon size (px) of the Nodes/Shots/Diagram/Fold/Simulation/Report
+# buttons on the right side of the toolbar (the rest uses the default)
+TOOLBAR_BIG_ICON_PX = 40
 
 HELP_HTML = """
 <h2>OBN Design -- Manual rapido</h2>
 <p>Ferramenta para desenho e QC de aquisicao sismica OBN: plotagem de nodes,
 shots, sail lines e poligonos de area, alem de calculo de fold, azimute e
-diagramas offset-azimute. O logo da GISIS fica sobreposto no <b>canto
-inferior esquerdo</b> do mapa e da animacao da Vessel Operations
-Simulation (se o arquivo <code>gisis_logo.png</code>
-estiver na mesma pasta do programa) e se reposiciona sozinho quando a
-janela ou a legenda do fold/azimuth map muda de tamanho.</p>
+diagramas offset-azimute. O logo fica sobreposto no <b>canto inferior
+esquerdo</b> do mapa e da animacao da Vessel Operations Simulation. Ele
+vem da chave <code>"logo"</code> do JSON do projeto (padrao
+<code>ICONS/logo.png</code>), e o icone da barra de tarefas da chave
+<code>"icon"</code> (padrao <code>ICONS/logo_icon.png</code>); caminhos
+relativos sao a partir da pasta do programa. O logo se reposiciona
+sozinho quando a janela ou a legenda do fold/azimuth map muda de
+tamanho.</p>
 
 <h3>Barra de ferramentas</h3>
 <ul>
 <li><b>Pan / Zoom in / Zoom out / Full extent</b> -- navegacao basica no mapa.</li>
 <li><b>Connect</b> -- clique em dois pontos no mapa; mostra distancia (km) e
 azimute (graus) entre eles.</li>
-<li><b>Select Area</b> -- arraste um retangulo no mapa; mostra a contagem
+<li><b>Select Area</b> -- selecione uma area no mapa; <b>botao direito no
+botao</b> escolhe o formato: <i>Retangulo</i> (arraste), <i>Circulo</i>
+(clique no centro e arraste ate o raio) ou <i>Poligono</i> (clique os
+vertices; botao direito, duplo clique ou Enter fecha; Backspace desfaz o
+ultimo vertice; Esc cancela). Mostra a area selecionada e a contagem
 (ou, para Fold Map, o minimo/maximo/medio) da camada que estiver
 DESENHADA NO TOPO no momento -- ou seja, a primeira da lista em
 <i>View > Layer Order...</i> entre as que estao carregadas/visiveis.
@@ -896,7 +956,10 @@ e projeto associado).</p>
 <h3>Menu Computations</h3>
 <ul>
 <li><b>Fold Map</b> -- mapa de fold (cobertura CMP) por bin, numa faixa de
-offset escolhida (minimo e maximo). Mostra uma barra de progresso durante
+offset escolhida (minimo e maximo), com <b>Bin X</b> e <b>Bin Y</b>
+independentes (mesmo calculo do NODESQC: cada ponto medio fonte-receptor
+vai para o bin mais proximo). Na primeira vez o bin e sugerido como
+dx/2 x dy/2 dos shots; depois ficam os ultimos valores usados. Mostra uma barra de progresso durante
 o calculo, mesmo quando reaproveita o <i>CMP File</i> ja existente (veja
 abaixo) -- levantamentos grandes podem levar um tempo pra ler o cache
 inteiro, e a barra evita que o programa pareca travado nesse meio tempo.
@@ -1441,10 +1504,17 @@ KNOTS_TO_MS = 0.514444
 #   'after_shooting' -- only after the source vessel has fired its very
 #                       last shot (whole survey shot first)
 SIM_RECOVERY_MODES = [
-    ('offset', 'Quando o no tiver todos os tiros ate o offset maximo (todas as direcoes)'),
+    ('offset', 'Quando o no tiver todos os tiros ate o offset de recolhimento (todas as direcoes)'),
     ('after_shooting', 'Somente apos terminar todos os tiros'),
 ]
 SIM_RECOVERY_MODE_DEFAULT = 'offset'
+
+# Polar maps (offset x azimuth per OBN, see MainWindow.computePolarMaps):
+# computed after every Vessel Operations Simulation, saved under
+# <output_dir>/POLAR/<project>/ -- one .npz per OBN plus index.json.
+POLAR_OFFSET_BINS = 60        # rings from 0 to the max offset
+POLAR_AZ_BIN_DEG = 10.0       # azimuth sectors
+POLAR_INDEX_FILENAME = "index.json"
 
 class VesselSimEngine(object):
     """ Computations > Vessel Operations Simulation... -- precomputes a
@@ -1498,9 +1568,20 @@ class VesselSimEngine(object):
                  obn_lines_per_pass=1, recovery_mode=SIM_RECOVERY_MODE_DEFAULT,
                  recovery_speed_kn=None, pickup_min_per_node=0.0,
                  source_turn_min=0.0, obn_turn_min=0.0, alternate_lines=True,
-                 standby_pct=0.0):
+                 standby_pct=0.0, deploy_offset_m=None, recovery_offset_m=None):
         self.obn_lines = obn_lines
         self.source_lines = source_lines
+        # Two operational offsets (replace the old "lines before shoot"):
+        # deploy_offset -- a shot may only be fired once EVERY node within
+        #   this distance of the shot point is already on the seafloor
+        #   (start of shooting and every shot after it: the source waits
+        #   if it catches up with the deployment front);
+        # recovery_offset -- a node may only be recovered once every shot
+        #   within this distance of it has been fired, and the OBN vessel
+        #   keeps this distance from the source while recovering.
+        # max_offset stays the Design offset (report / polar maps).
+        self.deploy_offset = float(deploy_offset_m) if deploy_offset_m else float(max_offset_m)
+        self.recovery_offset = float(recovery_offset_m) if recovery_offset_m else float(max_offset_m)
         self.obn_speed = max(obn_speed_kn, 0.01) * KNOTS_TO_MS
         self.source_speed = max(source_speed_kn, 0.01) * KNOTS_TO_MS
         self.max_offset = max_offset_m
@@ -1692,31 +1773,45 @@ class VesselSimEngine(object):
         # _posAtLegsIndexed
         self._obn_starts = [leg['t0'] for leg in self.obn_legs]
 
-        # shoot_start_t from lines_before_shoot: the time the N-th
-        # nodes line (in original line order, not pass/block order) is
-        # done -- a block lays >=1 lines at the same instant, so this
-        # just looks up whichever line's deploy-end time that is
-        if self.lines_before_shoot > len(self.obn_lines):
-            # asked for more lines than exist -- shooting only starts
-            # once every nodes line is actually laid
-            self.shoot_start_t = self.deploy_end_t
-        else:
-            target_line = self.obn_lines[self.lines_before_shoot - 1][0]
-            self.shoot_start_t = self.obn_line_deploy_end[target_line]
-
-        # lines_before_shoot alone only counts completed lines -- the
-        # source vessel also can't start shooting from its parked
-        # starting point while it's within max_offset of the OBN
-        # vessel (the same max-offset rule that gates recovery,
-        # applied here to the start of shooting instead): push
-        # shoot_start_t later, if needed, until the OBN vessel has
-        # moved far enough away, up to (at latest) the end of
-        # deployment. See _waitForObnClearance -- the source vessel
-        # keeps re-checking this same rule for as long as it's
-        # shooting, not just at this first start (see _buildSourceLegs).
+        # shooting starts when every node within deploy_offset of the
+        # first shot point is on the seafloor (see _shotReadyTime)
+        self._prepareShotReady()
         source_start_pt = self.source_lines[0][1][0] if self.source_lines else None
-        if source_start_pt is not None:
-            self.shoot_start_t = self._waitForObnClearance(source_start_pt, self.shoot_start_t)
+        self.shoot_start_t = (self._shotReadyTime(source_start_pt)
+                              if source_start_pt is not None else self.deploy_end_t)
+
+    def _prepareShotReady(self):
+        """ Nodes sorted by x (with their deposit times) for
+        _shotReadyTime's range lookups. """
+        import numpy as np
+        pts = sorted(((p['x'], p['y'], p['deposit_t']) for p in self.obn_points))
+        self._nx = np.array([q[0] for q in pts], dtype=float)
+        self._ny = np.array([q[1] for q in pts], dtype=float)
+        self._nt = np.array([q[2] for q in pts], dtype=float)
+        self._ready_cache = {}
+
+    def _shotReadyTime(self, pt):
+        """ Earliest time a shot at `pt` may be fired: the deposit time
+        of the LAST node within deploy_offset of it (0 if none) -- only
+        then are all nodes that should record it already on the
+        seafloor. """
+        key = (pt[0], pt[1])
+        v = self._ready_cache.get(key)
+        if v is not None:
+            return v
+        import numpy as np
+        R = self.deploy_offset
+        i0 = np.searchsorted(self._nx, pt[0] - R, 'left')
+        i1 = np.searchsorted(self._nx, pt[0] + R, 'right')
+        v = 0.0
+        if i1 > i0:
+            dx = self._nx[i0:i1] - pt[0]
+            dy = self._ny[i0:i1] - pt[1]
+            m = dx * dx + dy * dy <= R * R
+            if m.any():
+                v = float(self._nt[i0:i1][m].max())
+        self._ready_cache[key] = v
+        return v
 
     def _waitForObnClearance(self, pos, lower_bound):
         """ Earliest time >= lower_bound at which the OBN vessel's
@@ -1752,14 +1847,13 @@ class VesselSimEngine(object):
 
     # ---- shooting (source vessel, starts at shoot_start_t) ----
 
-    def _appendSourceWait(self, pos, t, line_num):
-        """ If the OBN vessel's max-offset circle currently covers
-        `pos`, appends an idle leg there until it clears (see
-        _waitForObnClearance) and returns the new (possibly later)
-        time; otherwise returns t unchanged. Called before every leg
-        of the source vessel's run so it can never end up sailing
-        inside that circle, only ever waiting at its own edge. """
-        wait_t = self._waitForObnClearance(pos, t)
+    def _appendSourceWait(self, pos, t, line_num, ready_t=0.0):
+        """ Deployment offset rule: if the next shot can't be fired yet
+        (some node within deploy_offset of it is not on the seafloor --
+        `ready_t`, see _shotReadyTime), appends an idle leg at `pos`
+        until it can and returns the new (later) time; otherwise
+        returns t unchanged. """
+        wait_t = max(t, ready_t)
         if wait_t > t:
             self.source_legs.append({'t0': t, 't1': wait_t,
                 'x0': pos[0], 'y0': pos[1], 'x1': pos[0], 'y1': pos[1],
@@ -1776,7 +1870,6 @@ class VesselSimEngine(object):
             if self.alternate_lines and li % 2 == 1:
                 pts = list(reversed(pts))
             if (pos[0], pos[1]) != (pts[0][0], pts[0][1]):
-                t = self._appendSourceWait(pos, t, line_num)
                 dist = math.hypot(pts[0][0] - pos[0], pts[0][1] - pos[1])
                 dur = dist / self.source_speed
                 kind = 'reposition'
@@ -1790,14 +1883,18 @@ class VesselSimEngine(object):
                 t += dur
                 pos = pts[0]
 
+            # first shot of the line: wait at the line start if needed
+            t = self._appendSourceWait(pts[0], t, line_num, self._shotReadyTime(pts[0]))
             self.shot_points.append({'x': pts[0][0], 'y': pts[0][1],
                 'line': line_num, 'station': 0, 'fired_t': t})
             for si in range(1, len(pts)):
                 x0, y0 = pts[si - 1]
                 x1, y1 = pts[si]
-                t = self._appendSourceWait((x0, y0), t, line_num)
                 dist = math.hypot(x1 - x0, y1 - y0)
                 dur = dist / self.source_speed if dist > 0 else 0.0
+                # the shot at (x1, y1) fires at the end of this leg
+                t = self._appendSourceWait((x0, y0), t, line_num,
+                                           self._shotReadyTime((x1, y1)) - dur)
                 self.source_legs.append({'t0': t, 't1': t + dur,
                     'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
                     'kind': 'shoot', 'line': line_num})
@@ -1886,7 +1983,7 @@ class VesselSimEngine(object):
             return True
         sx, sy = self._posAtLegsIndexed(self.source_legs, self._source_starts, t)
         for (x, y) in line_pts:
-            if math.hypot(x - sx, y - sy) < self.max_offset:
+            if math.hypot(x - sx, y - sy) < self.recovery_offset:
                 return False
         return True
 
@@ -1920,7 +2017,7 @@ class VesselSimEngine(object):
         if t >= self.source_end_t:
             return True
         sx, sy = self._posAtLegsIndexed(self.source_legs, self._source_starts, t)
-        return math.hypot(sx - pos[0], sy - pos[1]) >= self.max_offset
+        return math.hypot(sx - pos[0], sy - pos[1]) >= self.recovery_offset
 
     def _waitForSourceClearance(self, pos, lower_bound):
         """ Earliest time >= lower_bound at which the source vessel is
@@ -1978,8 +2075,9 @@ class VesselSimEngine(object):
         lines are fired one after another in time, so for each node the
         sail lines are scanned from the LAST fired backwards and the
         scan stops at the first one that passes within max_offset --
-        cheap bounding-box rejection keeps this fast on large surveys. """
-        R = self.max_offset
+        cheap bounding-box rejection keeps this fast on large surveys.
+        Radius: recovery_offset. """
+        R = self.recovery_offset
         R2 = R * R
 
         # sail lines in firing order, each with its points and bbox
@@ -2254,10 +2352,15 @@ class VesselSimCanvas(QWidget):
         # around the SOURCE vessel once recovery begins (that's the
         # vessel the OBN vessel itself must then stay clear of, see
         # VesselSimEngine._waitForSourceClearance)
-        circle_pos = self.source_pos if self.recovery_mode else self.obn_pos
+        # always around the SOURCE vessel: deployment offset while the
+        # OBN vessel is still laying (nodes inside must be on the
+        # seafloor before it fires), recovery offset afterwards
+        circle_pos = self.source_pos
         if circle_pos is not None:
             cx, cy, scale = self._toPx(*circle_pos)
-            r = self.max_offset * scale
+            radius = (getattr(self, 'recovery_offset', None) if self.recovery_mode
+                      else getattr(self, 'deploy_offset', None)) or self.max_offset
+            r = radius * scale
             painter.setPen(QPen(QColor(220, 30, 30, 230), 2, Qt.DashLine))
             painter.setBrush(Qt.NoBrush)
             painter.drawEllipse(QPointF(cx, cy), r, r)
@@ -2311,7 +2414,8 @@ class VesselSimulationDialog(QDialog):
                  recovery_mode=SIM_RECOVERY_MODE_DEFAULT,
                  recovery_speed_kn=None, pickup_min_per_node=0.0,
                  source_turn_min=0.0, obn_turn_min=0.0, alternate_lines=True,
-                 standby_pct=0.0, n_sources=None):
+                 standby_pct=0.0, n_sources=None, deploy_offset_m=None,
+                 recovery_offset_m=None):
         super().__init__(parent)
         self.obn_lines = obn_lines
         self.source_lines = source_lines
@@ -2331,8 +2435,7 @@ class VesselSimulationDialog(QDialog):
             '<span style="color: rgb(0,60,200);">&#9650;</span> Navio Fonte &nbsp;&nbsp; '
             '<span style="color: rgb(255,140,0);">&#9679;</span> OBN lancado &nbsp;&nbsp; '
             '<span style="color: rgb(0,90,255);">&#9679;</span> Sail (tiro) &nbsp;&nbsp; '
-            'Circulo tracejado = offset maximo (no navio OBN ate iniciar o recolhimento, '
-            'depois no navio Fonte)')
+            'Circulo tracejado no navio Fonte = offset de lancamento (depois, de recolhimento)')
         vbox.addWidget(legendLabel)
 
         # Survey geometry actually being simulated: sail-line interval
@@ -2378,8 +2481,20 @@ class VesselSimulationDialog(QDialog):
         self.progressSlider.sliderMoved.connect(self._onScrub)
         vbox.addWidget(self.progressSlider)
 
-        # Simulation parameters -- editable directly, without +/- spin controls.
-        paramGrid = QGridLayout()
+        # Simulation parameters -- editable directly, without +/- spin
+        # controls. Collapsible (hidden by default) so the animation gets
+        # the room: the "Parametros da simulacao" button shows/hides them.
+        self.paramToggle = QToolButton(self)
+        self.paramToggle.setText("Parametros da simulacao")
+        self.paramToggle.setCheckable(True)
+        self.paramToggle.setChecked(False)
+        self.paramToggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.paramToggle.setArrowType(Qt.RightArrow)
+        self.paramToggle.setAutoRaise(True)
+        self.paramToggle.setToolTip("Mostrar/esconder os parametros da simulacao")
+        vbox.addWidget(self.paramToggle)
+        self.paramPanel = QWidget(self)
+        paramGrid = QGridLayout(self.paramPanel)
         paramGrid.setContentsMargins(0, 2, 0, 2)
         paramGrid.setHorizontalSpacing(8)
         paramGrid.setVerticalSpacing(4)
@@ -2392,17 +2507,27 @@ class VesselSimulationDialog(QDialog):
         source_box, self.sourceSpeedEdit = _numericEdit(source_speed_kn, 0.1, 60.0, 2, "kn", self)
         paramGrid.addWidget(source_box, 0, 3)
 
-        paramGrid.addWidget(QLabel("Linhas antes do tiro:"), 1, 0)
-        before_box, self.linesBeforeEdit = _numericEdit(lines_before_shoot, 1, 1000, 0, None, self)
-        paramGrid.addWidget(before_box, 1, 1)
+        paramGrid.addWidget(QLabel("Offset lancamento:"), 1, 0)
+        dep_box, self.deployOffsetEdit = _numericEdit(
+            deploy_offset_m or max_offset_m, 1.0, 1000000.0, 0, "m", self)
+        self.deployOffsetEdit.setToolTip("So atira quando todos os OBNs ate esta distancia "
+                                         "do tiro ja estao no fundo")
+        paramGrid.addWidget(dep_box, 1, 1)
 
         paramGrid.addWidget(QLabel("Linhas nodes/passada:"), 1, 2)
         pass_box, self.linesPerPassEdit = _numericEdit(obn_lines_per_pass, 1, 10, 0, None, self)
         paramGrid.addWidget(pass_box, 1, 3)
 
-        paramGrid.addWidget(QLabel("Offset max:"), 2, 0)
+        paramGrid.addWidget(QLabel("Offset recolhimento:"), 2, 0)
+        recoff_box, self.recoveryOffsetEdit = _numericEdit(
+            recovery_offset_m or max_offset_m, 1.0, 1000000.0, 0, "m", self)
+        self.recoveryOffsetEdit.setToolTip("So recolhe o no quando todos os tiros ate esta "
+                                           "distancia dele ja foram dados")
+        paramGrid.addWidget(recoff_box, 2, 1)
+        paramGrid.addWidget(QLabel("Offset max (Design):"), 2, 2)
         offset_box, self.maxOffsetEdit = _numericEdit(max_offset_m, 1.0, 1000000.0, 0, "m", self)
-        paramGrid.addWidget(offset_box, 2, 1)
+        self.maxOffsetEdit.setToolTip("Offset do Design -- raio do Mapa Polar")
+        paramGrid.addWidget(offset_box, 2, 3)
 
         paramGrid.addWidget(QLabel("Recolhimento:"), 3, 0)
         self.recoveryModeCombo = QComboBox(self)
@@ -2436,8 +2561,17 @@ class VesselSimulationDialog(QDialog):
 
         recalcBtn = QPushButton("Recalcular")
         recalcBtn.clicked.connect(self._rebuildEngine)
-        paramGrid.addWidget(recalcBtn, 2, 3)
-        vbox.addLayout(paramGrid)
+        paramGrid.addWidget(recalcBtn, 7, 3)
+        # labels/fields stay compact on the left; the spare width goes
+        # to an empty last column instead of spreading the fields apart
+        paramGrid.setColumnStretch(4, 1)
+        vbox.addWidget(self.paramPanel)
+        self.paramPanel.setVisible(False)
+
+        def _toggleParams(checked):
+            self.paramPanel.setVisible(checked)
+            self.paramToggle.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+        self.paramToggle.toggled.connect(_toggleParams)
 
         # live readout of the source (Fonte) vessel's own instantaneous
         # speed -- computed straight from the current leg's real
@@ -2531,7 +2665,9 @@ class VesselSimulationDialog(QDialog):
         try:
             obn_speed = _readNumericEdit(self.obnSpeedEdit, 0.1, 30.0)
             source_speed = _readNumericEdit(self.sourceSpeedEdit, 0.1, 60.0)
-            lines_before = _readNumericEdit(self.linesBeforeEdit, 1, 1000, integer=True)
+            lines_before = 1    # replaced by the deployment offset
+            deploy_offset = _readNumericEdit(self.deployOffsetEdit, 1.0, 1000000.0)
+            recovery_offset = _readNumericEdit(self.recoveryOffsetEdit, 1.0, 1000000.0)
             lines_per_pass = _readNumericEdit(self.linesPerPassEdit, 1, 10, integer=True)
             max_offset = _readNumericEdit(self.maxOffsetEdit, 1.0, 1000000.0)
             recovery_speed = _readNumericEdit(self.recoverySpeedEdit, 0.1, 30.0)
@@ -2549,7 +2685,8 @@ class VesselSimulationDialog(QDialog):
             recovery_mode=self.recoveryModeCombo.currentData(),
             recovery_speed_kn=recovery_speed, pickup_min_per_node=pickup_min,
             source_turn_min=source_turn, obn_turn_min=obn_turn,
-            alternate_lines=self.alternateChk.isChecked(), standby_pct=standby)
+            alternate_lines=self.alternateChk.isChecked(), standby_pct=standby,
+            deploy_offset_m=deploy_offset, recovery_offset_m=recovery_offset)
 
         # the ENTIRE timeline (every leg, every offset-clearance check)
         # is computed here, in full, before Play is ever enabled --
@@ -2585,7 +2722,17 @@ class VesselSimulationDialog(QDialog):
         self.engine = engine
         self.simTime = 0.0
         self.canvas.max_offset = engine.max_offset
+        self.canvas.deploy_offset = engine.deploy_offset
+        self.canvas.recovery_offset = engine.recovery_offset
         self.canvas._computeExtent()
+
+        # Polar maps: the offsets/azimuths each OBN REALLY records with
+        # this deployment/shooting/pickup timeline -- saved per OBN in
+        # the project's POLAR folder (see MainWindow.computePolarMaps),
+        # shown by the "P" map tool
+        mw = self.parent()
+        if mw is not None and hasattr(mw, 'computePolarMaps'):
+            mw.computePolarMaps(engine, self)
 
         # shot_points is built in strictly non-decreasing fired_t order
         # (t only ever advances while _buildSourceLegs runs) -- caching
@@ -2723,7 +2870,8 @@ class VesselSimulationDialog(QDialog):
 
         if obn_pos is not None and source_pos is not None:
             d = math.hypot(obn_pos[0] - source_pos[0], obn_pos[1] - source_pos[1])
-            self.vesselDistanceDisplay.setText("%.0f m (offset max: %.0f m)" % (d, engine.max_offset))
+            self.vesselDistanceDisplay.setText("%.0f m (offset lancamento %.0f m / recolhimento %.0f m)"
+                                               % (d, engine.deploy_offset, engine.recovery_offset))
         else:
             self.vesselDistanceDisplay.setText("--")
 
@@ -2809,6 +2957,89 @@ class VesselSimulationDialog(QDialog):
     def closeEvent(self, event):
         self.timer.stop()
         super().closeEvent(event)
+
+
+def _qgisIcon(svg_name, fallback):
+    """ QGIS's own theme icon (SVG, sharp at any toolbar size -- e.g.
+    'mActionPan.svg'), else the app's own icon `fallback` (':/icons/...').
+    The old pan/zoom/info PNGs are only 24x24 px with wide margins, and
+    Qt never scales an icon UP past its pixmap size, so they looked tiny
+    next to the bigger toolbar icons. """
+    try:
+        from qgis.core import QgsApplication
+        icon = QgsApplication.getThemeIcon('/' + svg_name)
+        if not icon.isNull():
+            return icon
+    except Exception:
+        pass
+    return QIcon(fallback)
+
+
+class _CloseButtonPlacer(QObject):
+    """ Keeps the x button in the top-right corner of its widget
+    (repositioned when the widget changes size) -- same as NODESQC. """
+    def __init__(self, btn, parent):
+        QObject.__init__(self, parent)
+        self.btn = btn
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Resize, QEvent.Show):
+            self.btn.move(max(obj.width() - self.btn.width() - 1, 0), 1)
+            self.btn.raise_()
+        return False
+
+
+def _addCloseButton(widget, on_close, tip="Fechar"):
+    """ Small x in the top-right corner of `widget` (a legend over the
+    map); clicking it calls on_close() -- same as NODESQC. """
+    btn = QToolButton(widget)
+    btn.setText("\u00d7")
+    btn.setToolTip(tip)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setFixedSize(18, 18)
+    btn.setStyleSheet("QToolButton { border: none; color: #444; background: rgba(255,255,255,170);"
+                      " border-radius: 9px; font-weight: bold; font-size: 13px; }"
+                      " QToolButton:hover { background: #c62828; color: white; }")
+    btn.clicked.connect(lambda checked=False: on_close())
+    placer = _CloseButtonPlacer(btn, widget)
+    widget.installEventFilter(placer)
+    widget._closePlacer = placer
+    btn.move(max(widget.width() - btn.width() - 1, 0), 1)
+    btn.show()
+    return btn
+
+
+class _DraggableLegend(QLabel):
+    """ Legend over the map that can be dragged with the mouse (double
+    click goes back to the top-right corner) -- same as NODESQC. """
+    def __init__(self, parent, owner):
+        QLabel.__init__(self, parent)
+        self.owner = owner
+        self._drag = None
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip("Arraste para mover a legenda; duplo clique volta ao canto")
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+        e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.owner._foldLegendDragged(self.mapToParent(e.pos() - self._drag))
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None:
+            self._drag = None
+            self.setCursor(Qt.OpenHandCursor)
+        e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        self.owner._foldLegendPos = None
+        self.owner._positionFoldLegend()
+        e.accept()
 
 
 class MainWindow(QMainWindow):
@@ -3142,13 +3373,18 @@ class MainWindow(QMainWindow):
         global curr_dir
         curr_dir = os.path.dirname(os.path.realpath(__file__))
 
-        # GISIS logo -- window/taskbar icon, plus a corner overlay on the
-        # map canvas set up in initUI(). The image ships next to
-        # mapMenu.py (LOGO_FILENAME); if it's missing, the app runs
-        # normally with no logo shown.
-        self.logo_path = os.path.join(curr_dir, LOGO_FILENAME)
-        if os.path.exists(self.logo_path):
-            self.setWindowIcon(QIcon(self.logo_path))
+        # Logo -- window/taskbar icon, plus a corner overlay on the map
+        # canvas set up in initUI(). The image ships next to mapMenu.py
+        # (LOGO_FILENAMES); if it's missing, the app runs normally with
+        # no logo shown.
+        # "logo"/"icon" from the params/project JSON (as written there,
+        # absolute or relative to this folder); _applyParams fills them
+        # and calls _applyLogoSettings, which also sets the window icon.
+        self.logoSetting = LOGO_FILENAMES[0]
+        self.iconSetting = ICON_FILENAME
+        self.logoLabel = None
+        self.logo_path = _logoFilePath() or ''
+        self._applyLogoSettings()
 
         # Line azimuth/spacing known for each layer, used by
         # _layerLineStats/Survey Report to report line-to-line spacing
@@ -3270,7 +3506,10 @@ class MainWindow(QMainWindow):
         # being deployed. simObnLinesPerPass: how many adjacent nodes
         # lines the OBN vessel lays in a single pass (1 or 2).
         self.simObnSpeed = 5.0          # nos
-        self.simLinesBeforeShoot = 4
+        self.simLinesBeforeShoot = 4    # legacy, replaced by simDeployOffset
+        # operational offsets (see VesselSimEngine): None = surveyMaxOffset
+        self.simDeployOffset = None     # m -- shoot only when nodes within it are laid
+        self.simRecoveryOffset = None   # m -- recover only when shots within it are fired
         self.simMaxSoakHours = 240.0    # h (10 dias)
         self.simObnLinesPerPass = 1
         self.simRecoveryMode = SIM_RECOVERY_MODE_DEFAULT   # see SIM_RECOVERY_MODES
@@ -3354,6 +3593,14 @@ class MainWindow(QMainWindow):
         # theoretical maximum fold); None -> Survey Report max offset
         self.foldLastMinOffset = None
         self.foldLastMaxOffset = None
+        # Fold Map bin size, X and Y separately (same as NODESQC's
+        # foldBinX/foldBinY) -- last values used; None = suggest from the
+        # Shots spacing (dx/2 x dy/2). Saved as fold_bin_x/fold_bin_y.
+        self.foldBinX = None
+        self.foldBinY = None
+        # Select Area shape: 'rect' | 'circle' | 'polygon' (right-click
+        # on the Select Area button) -- saved as area_select_mode
+        self.areaSelectMode = 'rect'
         self.foldColorScale = FOLD_COLOR_SCALE_DEFAULT
         self.azimuthOpacity = 0.6
         self.azimuthRanges = []
@@ -3504,6 +3751,10 @@ class MainWindow(QMainWindow):
         # in the data folder (silent -- no popup at startup)
         self._tryAutoLoadCMPCache(notify=False)
 
+        # reopen the last project (see _openLastProject) once the window
+        # is up and the event loop is running
+        QTimer.singleShot(0, self._openLastProject)
+
 ###-----------------------------------------------------------------------------------------
 
     def initUI(self):
@@ -3599,9 +3850,16 @@ class MainWindow(QMainWindow):
         legendLayout.setContentsMargins(10, 9, 10, 10)
         legendLayout.setSpacing(5)
         legendTitle = QLabel("ACTIVE LAYERS")
+        # same font size as the layer rows (the app's font), bold -- a
+        # fixed 12px looked much smaller than the rest on this screen
         legendTitle.setStyleSheet(
-            "QLabel { color: #333333; font-size: 12px; font-weight: 700; "
-            "padding: 2px 4px 5px 4px; } ")
+            "QLabel { color: #333333; padding: 2px 4px 5px 4px; } ")
+        titleFont = QFont(self.font())
+        titleFont.setBold(True)
+        legendTitle.setFont(titleFont)
+        # never take the extra height when the box is enlarged -- that
+        # goes to the layer list (stretch 1 below)
+        legendTitle.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         legendTitle.setCursor(Qt.OpenHandCursor)
         legendTitle.setToolTip("Arraste este título para reposicionar a caixa no mapa")
         self.layersLegendTitle = legendTitle
@@ -3632,17 +3890,37 @@ class MainWindow(QMainWindow):
         self.layersLegendList.setMinimumWidth(250)
         self.layersLegendList.setMinimumHeight(105)
         self.layersLegendList.setMaximumHeight(360)
-        legendLayout.addWidget(self.layersLegendList)
+        legendLayout.addWidget(self.layersLegendList, 1)
         unloadAllBtn = QPushButton("Unload all")
         unloadAllBtn.setToolTip("Descarregar todas as camadas do mapa (arquivos no disco nao sao apagados)")
         unloadAllBtn.clicked.connect(self.unloadAllLayers)
-        legendLayout.addWidget(unloadAllBtn)
+        # resize handle (bottom-right): drag to enlarge/shrink the box,
+        # double-click to go back to the automatic size. QSizeGrip can't
+        # be used here -- it resizes the top-level window, not a child
+        # overlay -- so the drag is handled in eventFilter.
+        legendGrip = QLabel("\u25E2")
+        legendGrip.setObjectName("layersLegendGrip")
+        legendGrip.setStyleSheet("QLabel#layersLegendGrip { color: #9a9a9a; font-size: 14px; padding: 0px 0px 0px 6px; }")
+        legendGrip.setCursor(Qt.SizeFDiagCursor)
+        legendGrip.setToolTip("Arraste para redimensionar a caixa (duplo clique: tamanho automatico)")
+        legendGrip.installEventFilter(self)
+        self.layersLegendGrip = legendGrip
+        self._layersLegendResizing = False
+        self._layersLegendUserSize = None
+        legendBottom = QHBoxLayout()
+        legendBottom.setContentsMargins(0, 0, 0, 0)
+        legendBottom.addWidget(unloadAllBtn, 1)
+        legendBottom.addWidget(legendGrip, 0, Qt.AlignBottom | Qt.AlignRight)
+        legendLayout.addLayout(legendBottom)
         self.layersLegendList.itemChanged.connect(self._onCanvasLegendVisibilityChanged)
         self.layersLegendList.model().rowsMoved.connect(self._onCanvasLegendOrderChanged)
 
         # Right-click on a layer in the ACTIVE LAYERS overlay. Reuse the
         # same Layer Preferences menus used by View > Layer Order and the
         # same safe removal routine as the X button.
+        # keep each row's x button on the right edge when the box is
+        # resized (grip) -- see eventFilter
+        self.layersLegendList.viewport().installEventFilter(self)
         self.layersLegendList.setContextMenuPolicy(Qt.CustomContextMenu)
         self.layersLegendList.customContextMenuRequested.connect(
             self._canvasLayersLegendContextMenu)
@@ -3661,36 +3939,21 @@ class MainWindow(QMainWindow):
         # repositioned on resize (see resizeEvent/_positionLogo below).
         # Mouse-transparent so it never blocks map interaction.
         self.logoLabel = None
-        if os.path.exists(getattr(self, 'logo_path', '')):
-            logo_pix = QPixmap(self.logo_path)
-            if not logo_pix.isNull():
-                logo_pix = logo_pix.scaledToHeight(LOGO_HEIGHT_PX, Qt.SmoothTransformation)
-                self.logoLabel = QLabel(self.map_canvas)
-                self.logoLabel.setPixmap(logo_pix)
-                self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-                self.logoLabel.adjustSize()
-                self.logoLabel.raise_()
-                self._positionLogo()
-                # Follow the CANVAS size itself (not only the main
-                # window's resizeEvent): at startup the canvas gets its
-                # final size only after the window is shown/maximized and
-                # docks/toolbars are laid out, which left the logo
-                # stranded mid-canvas. The filter repositions it on every
-                # canvas Resize/Show.
-                self.map_canvas.installEventFilter(self)
+        self._refreshLogoOverlay()
 #
         # Fold map legend -- overlay widget inside the map canvas itself
         # (top-right corner), not a separate dock, so it stays with the
         # map wherever the window is arranged; repositioned on resize
         # (see resizeEvent/_positionFoldLegend below).
-        self.foldLegendWidget = QWidget(self.map_canvas)
-        self.foldLegendWidget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.foldLegendWidget.setStyleSheet(
-            "QWidget { background-color: rgba(0, 0, 0, 140); border-radius: 4px; } "
-            "QLabel { color: white; background: transparent; }")
-        self.foldLegendLayout = QVBoxLayout()
-        self.foldLegendLayout.setContentsMargins(6, 6, 6, 6)
-        self.foldLegendWidget.setLayout(self.foldLegendLayout)
+        # Same look as NODESQC's raster legend: a painted color bar with
+        # title and tick values, plus a "Mapa de Fold" panel (bin and
+        # offset range) right below; draggable, x in the top-right
+        # corner to turn it off (back on: right-click on the Fold Map in
+        # ACTIVE LAYERS, or the legend button/Ctrl+Shift+B).
+        self.foldLegendWidget = _DraggableLegend(self.map_canvas, self)
+        self._foldLegendPos = None   # (fx, fy) fraction of the canvas once dragged
+        _addCloseButton(self.foldLegendWidget, lambda: self.setFoldLegendVisible(False),
+                        "Esconder a legenda do Fold Map (religar: botao direito no Fold Map em ACTIVE LAYERS)")
         self.foldLegendWidget.hide()
         self.foldLegendWidget.raise_()
 
@@ -4539,7 +4802,7 @@ class MainWindow(QMainWindow):
         # can also be dropped on the toolbar below, right next to the
         # other Calculate .../Computations shortcuts -- one-click access
         # to "calcular a vessel simulation" per the user's request.
-        self.vesselSimAct = QAction(QIcon(":/icons/polygon.png"), 'Vessel Operations Simulation...', self)
+        self.vesselSimAct = QAction(QIcon(":/icons/operation.png"), 'Vessel Operations Simulation...', self)
         self.vesselSimAct.setStatusTip('Animated simulation: OBN vessel laying/recovering nodes and '
             'source vessel shooting, with the max-offset recovery rule (see Simulation Parameters below)')
         computationsMenu.addAction(self.vesselSimAct)
@@ -4737,7 +5000,7 @@ class MainWindow(QMainWindow):
         self.toolbar = self.addToolBar("Map Tools")
 
         # Pan
-        self.actionPan = QAction(QIcon(":/icons/pan.png"), 'Pan', self)
+        self.actionPan = QAction(_qgisIcon('mActionPan.svg', ":/icons/pan.png"), 'Pan', self)
         self.actionPan.setShortcut("Ctrl+1")
         self.actionPan.setCheckable(True)
         self.actionPan.setStatusTip('Pan mode')
@@ -4746,7 +5009,7 @@ class MainWindow(QMainWindow):
         self.tool_pan = QgsMapToolPan(self.map_canvas)
 
         # Zoom in
-        self.actionZoomin = QAction(QIcon(":/icons/zoomin.png"),'Zoom In',self)
+        self.actionZoomin = QAction(_qgisIcon('mActionZoomIn.svg', ":/icons/zoomin.png"),'Zoom In',self)
         self.actionZoomin.setShortcut("Ctrl+2")
         self.actionZoomin.setCheckable(True)
         self.actionZoomin.setStatusTip('Zoom in mode')
@@ -4755,7 +5018,7 @@ class MainWindow(QMainWindow):
         self.tool_zoomin = QgsMapToolZoom(self.map_canvas,False)
 
         # Full zoom
-        self.actionFullZoom= QAction(QIcon(":/icons/fullzoom.png"), 'Full Zoom', self)
+        self.actionFullZoom= QAction(_qgisIcon('mActionZoomFullExtent.svg', ":/icons/fullzoom.png"), 'Full Zoom', self)
         self.actionFullZoom.setShortcut("Ctrl+3")
         self.actionFullZoom.setCheckable(True)
         self.actionFullZoom.setStatusTip('Full Zoom  mode')
@@ -4764,7 +5027,7 @@ class MainWindow(QMainWindow):
         self.tool_fullzoom = QgsMapToolZoom(self.map_canvas,False)
 
         # Zoom out
-        self.actionZoomout= QAction(QIcon(":/icons/zoomout.png"), 'Zoom Out', self)
+        self.actionZoomout= QAction(_qgisIcon('mActionZoomOut.svg', ":/icons/zoomout.png"), 'Zoom Out', self)
         self.actionZoomout.setShortcut("Ctrl+4")
         self.actionZoomout.setCheckable(True)
         self.actionZoomout.setStatusTip('Zoom Out  mode')
@@ -4773,7 +5036,7 @@ class MainWindow(QMainWindow):
         self.tool_zoomout = QgsMapToolZoom(self.map_canvas,False)
 
         # Info
-        self.actionInfo= QAction(QIcon(":/icons/info.png"), 'Info', self)
+        self.actionInfo= QAction(_qgisIcon('mActionIdentify.svg', ":/icons/info.png"), 'Info', self)
         self.actionInfo.setShortcut("Ctrl+5")
         self.actionInfo.setCheckable(True)
         self.actionInfo.setStatusTip('Info mode')
@@ -4790,6 +5053,27 @@ class MainWindow(QMainWindow):
         self.tool_connect = ConnectTool(self.map_canvas)
         self.tool_connect.line_complete.connect(self.connect_complete)
 
+        # Polar map: click an OBN to see the offsets/azimuths it really
+        # records with the simulated deployment/shooting/pickup (data
+        # from the last Vessel Operations Simulation, see
+        # computePolarMaps/showPolarForNode)
+        self.actionPolar = QAction(QIcon(":/icons/polar.png"), "Polar Map (OBN)", self)
+        self.actionPolar.setCheckable(True)
+        self.actionPolar.setStatusTip('Clique num OBN para ver o mapa polar offset x azimute '
+            'que ele registra (gerado pela Vessel Operations Simulation)')
+        self.toolbar.addAction(self.actionPolar)
+        self.actionPolar.triggered.connect(self.setPolarMode)
+        self.tool_polar = QgsMapToolEmitPoint(self.map_canvas)
+        self.tool_polar.canvasClicked.connect(self._onPolarClick)
+        # None = this project's last calculation; else a POLAR folder the
+        # user picked (right-click on the P button, see _polarSourceMenu)
+        self._polarChosenDir = None
+        polar_btn = self.toolbar.widgetForAction(self.actionPolar)
+        if polar_btn is not None:
+            polar_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            polar_btn.customContextMenuRequested.connect(
+                lambda pos, b=polar_btn: self._polarSourceMenu(b.mapToGlobal(pos)))
+
         # Select area (count nodes/shots, or fold stats, in a dragged
         # rectangle) -- reports on whichever layer is currently drawn on
         # TOP of the map (map_canvas.layers()[0], following View > Layer
@@ -4798,12 +5082,23 @@ class MainWindow(QMainWindow):
         # top in Layer Order first. See countInArea.
         self.area_select_action = QAction(QIcon(":/icons/polygon.png"), "Select Area", self)
         self.area_select_action.setCheckable(True)
-        self.area_select_action.setStatusTip('Arraste um retangulo no mapa para contar/analisar '
-            'a camada que estiver no topo do Layer Order (View > Layer Order...) na area')
+        self.area_select_action.setStatusTip('Selecione uma area no mapa (retangulo, circulo ou '
+            'poligono -- botao direito no botao para escolher) para contar/analisar a camada '
+            'que estiver no topo do Layer Order (View > Layer Order...)')
         self.toolbar.addAction(self.area_select_action)
         self.area_select_action.triggered.connect(self.selectArea)
         self.tool_area_select = RectSelectTool(self.map_canvas)
         self.tool_area_select.area_selected.connect(self.countInArea)
+        self.tool_area_circle = CircleSelectTool(self.map_canvas)
+        self.tool_area_circle.circle_selected.connect(self.countInCircle)
+        self.tool_area_polygon = PolygonDrawTool(self.map_canvas)
+        self.tool_area_polygon.polygon_drawn.connect(self.countInPolygon)
+        # right-click on the Select Area button: choose the shape
+        area_btn = self.toolbar.widgetForAction(self.area_select_action)
+        if area_btn is not None:
+            area_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+            area_btn.customContextMenuRequested.connect(
+                lambda pos, b=area_btn: self._areaSelectModeMenu(b.mapToGlobal(pos)))
 
         # Edit: a single "Select" tool acts on whichever layer is chosen
         # in Edit > Active Layer. Clicking it asks whether to select by
@@ -4901,12 +5196,12 @@ class MainWindow(QMainWindow):
         toolbarSpacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.toolbar.addWidget(toolbarSpacer)
 
-        self.actionCalcNodes = QAction(QIcon(":/icons/nodes.png"), 'Calculate Nodes', self)
+        self.actionCalcNodes = QAction(QIcon(":/icons/obn.png"), 'Calculate Nodes', self)
         self.actionCalcNodes.setStatusTip('Generate the Nodes grid in the polygon (same as Design > Generate Nodes)')
         self.toolbar.addAction(self.actionCalcNodes)
         self.actionCalcNodes.triggered.connect(self.designNodesGrid)
 
-        self.actionCalcShots = QAction(QIcon(":/icons/shot.png"), 'Calculate Shots', self)
+        self.actionCalcShots = QAction(QIcon(":/icons/shots_ast.png"), 'Calculate Shots', self)
         self.actionCalcShots.setStatusTip('Generate the Shots grid (and Sail Lines) in the polygon '
             '(same as Design > Generate Shots)')
         self.toolbar.addAction(self.actionCalcShots)
@@ -4924,11 +5219,11 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.actionCalcFold)
         self.actionCalcFold.triggered.connect(self.computeFoldMap)
 
-        # right next to the Fold Map button: one-click on/off for the fold
-        # color legend (same action as Layer Preferences > Fold Map Layer >
-        # Show color legend -- added there already, this just puts it on
-        # the toolbar too)
-        self.toolbar.addAction(self.actShowFoldLegend)
+        # The fold legend on/off button is no longer on the toolbar: the
+        # legend has its own x, and right-click on the Fold Map in ACTIVE
+        # LAYERS turns it back on. The action stays in the Fold Map menu;
+        # added to the window too so Ctrl+Shift+B keeps working.
+        self.addAction(self.actShowFoldLegend)
 
         # Same QAction as Computations > Vessel Operations Simulation...
         # (created above) -- one-click shortcut to open/calculate the
@@ -4940,6 +5235,16 @@ class MainWindow(QMainWindow):
         # created earlier) -- just also on the toolbar for one-click
         # access, keeping menu/toolbar/shortcut all in sync.
         self.toolbar.addAction(self.actionCalcSurveyReport)
+
+        # This group of buttons (Nodes, Shots, Diagram, Fold, Vessel
+        # Simulation, Survey Report) gets bigger icons than the rest of
+        # the toolbar: several of these images aren't square (nodes is
+        # 1022x563) and shrank a lot inside the 25 px default.
+        for _act in (self.actionCalcNodes, self.actionCalcShots, self.actionCalcDiagram,
+                     self.actionCalcFold, self.vesselSimAct, self.actionCalcSurveyReport):
+            _btn = self.toolbar.widgetForAction(_act)
+            if _btn is not None:
+                _btn.setIconSize(QSize(TOOLBAR_BIG_ICON_PX, TOOLBAR_BIG_ICON_PX))
 
         # Window controls -- top-right corner of the main window's menu
         # bar (same row as File/Load layers/Design/...), always visible
@@ -4995,6 +5300,7 @@ class MainWindow(QMainWindow):
         tool_group.addAction(self.actionZoomout)
         tool_group.addAction(self.actionInfo)
         tool_group.addAction(self.connect_action)
+        tool_group.addAction(self.actionPolar)
         tool_group.addAction(self.editSelectAction)
 
         # Event
@@ -6345,6 +6651,11 @@ class MainWindow(QMainWindow):
         anywhere ON THE MAP CANVAS itself (pos is in canvas-local
         coordinates). See the note where this is connected, in initUI,
         for why this is needed in addition to contextMenuEvent below. """
+        # while drawing a Select Area polygon the right click CLOSES the
+        # polygon (see PolygonDrawTool) -- no menu on top of that (the
+        # New/Open/Quit menu here made it easy to quit by accident)
+        if self.map_canvas.mapTool() is getattr(self, 'tool_area_polygon', None):
+            return
         global_pos = self.map_canvas.mapToGlobal(pos)
         if not self._execEditSelectionMenu(global_pos):
             self._execDefaultContextMenu(global_pos)
@@ -6359,8 +6670,19 @@ class MainWindow(QMainWindow):
             self._execDefaultContextMenu(global_pos)
 
     def keyPressEvent(self, e):
+        """ Esc no longer quits the app (it asked "Are you sure to
+        quit?" whenever Esc reached the main window, e.g. to leave a map
+        tool): it cancels a Select Area polygon being drawn, else goes
+        back to the Pan tool. Quit: Ctrl+Q, the Exit button or the
+        window's X. """
         if e.key() == Qt.Key_Escape:
-            self.close()
+            poly = getattr(self, 'tool_area_polygon', None)
+            if poly is not None and self.map_canvas.mapTool() is poly and poly.points:
+                poly._reset()
+            elif hasattr(self, 'actionPan'):
+                self.actionPan.trigger()
+            return
+        QMainWindow.keyPressEvent(self, e)
 
     def colorDialog(self):
 
@@ -6446,6 +6768,8 @@ class MainWindow(QMainWindow):
                 params = json.load(f)
         except Exception:
             return
+        last = params.get('last_project')
+        self._lastProjectAtStartup = last if isinstance(last, str) and last.strip() else None
         self._applyParams(params)
 
     def _applyParams(self, params):
@@ -6463,6 +6787,17 @@ class MainWindow(QMainWindow):
         out_dir = params.get('output_dir')
         if out_dir and os.path.isdir(out_dir):
             self.output_dir = out_dir
+
+        # logo/icon of this project (see _applyLogoSettings); a JSON
+        # without them keeps the defaults
+        logo = params.get('logo')
+        icon = params.get('icon')
+        if (isinstance(logo, str) and logo.strip()) or (isinstance(icon, str) and icon.strip()):
+            if isinstance(logo, str) and logo.strip():
+                self.logoSetting = logo.strip()
+            if isinstance(icon, str) and icon.strip():
+                self.iconSetting = icon.strip()
+            self._applyLogoSettings()
 
         # 'snaps_dir' (if present in an older/other saved params file) is
         # intentionally NOT read back here -- see the note on
@@ -6571,6 +6906,12 @@ class MainWindow(QMainWindow):
         val = self._paramNumber(params, 'sim_obn_speed')
         if val is not None and val > 0:
             self.simObnSpeed = val
+
+        for key, attr in (('sim_deploy_offset', 'simDeployOffset'),
+                          ('sim_recovery_offset', 'simRecoveryOffset')):
+            val = self._paramNumber(params, key)
+            if val is not None and val > 0:
+                setattr(self, attr, val)
 
         val = self._paramNumber(params, 'sim_lines_before_shoot')
         if val is not None and val >= 1:
@@ -6722,6 +7063,16 @@ class MainWindow(QMainWindow):
         if val is not None and 0.0 <= val <= 1.0:
             self.foldOpacity = val
 
+        if params.get('area_select_mode') in ('rect', 'circle', 'polygon'):
+            self.areaSelectMode = params['area_select_mode']
+
+        val = self._paramNumber(params, 'fold_bin_x')
+        if val is not None and val > 0:
+            self.foldBinX = float(val)
+        val = self._paramNumber(params, 'fold_bin_y')
+        if val is not None and val > 0:
+            self.foldBinY = float(val)
+
         if isinstance(params.get('fold_legend_visible'), bool):
             self.foldLegendVisible = params['fold_legend_visible']
 
@@ -6813,9 +7164,14 @@ class MainWindow(QMainWindow):
         after reopening a project than what was last set. """
         path = self._paramsFilePath()
         params = self._buildParamsDict()
+        # the app's own settings file also remembers which project is
+        # open, so the next start reopens it (see _openLastProject);
+        # the project's own .json doesn't need that key
+        app_params = dict(params)
+        app_params['last_project'] = getattr(self, 'currentProjectPath', None)
         try:
             with open(path, 'w') as f:
-                json.dump(params, f, indent=2)
+                json.dump(app_params, f, indent=2)
         except Exception as e:
             QMessageBox.warning(self, "Parameters",
                 "A opcao foi alterada para esta sessao, mas nao foi possivel "
@@ -6838,6 +7194,8 @@ class MainWindow(QMainWindow):
         defaults, Survey Report parameters, Layer Preferences, View
         checkboxes). """
         params = {
+            'logo': self.logoSetting,
+            'icon': self.iconSetting,
             'input_dir': self.input_dir,
             'output_dir': self.output_dir,
             'snaps_dir': self.snapsDir,
@@ -6868,6 +7226,8 @@ class MainWindow(QMainWindow):
             'survey_report_filename': self.surveyReportFilename,
             'sim_obn_speed': self.simObnSpeed,
             'sim_lines_before_shoot': self.simLinesBeforeShoot,
+            'sim_deploy_offset': self.simDeployOffset,
+            'sim_recovery_offset': self.simRecoveryOffset,
             'sim_max_soak_hours': self.simMaxSoakHours,
             'sim_obn_lines_per_pass': self.simObnLinesPerPass,
             'sim_recovery_mode': self.simRecoveryMode,
@@ -6911,6 +7271,9 @@ class MainWindow(QMainWindow):
             'obs_subsurf_width': self.obsSubsurfWidth,
             'obs_subsurf_opacity': self.obsSubsurfOpacity,
             'fold_opacity': self.foldOpacity,
+            'area_select_mode': self.areaSelectMode,
+            'fold_bin_x': self.foldBinX,
+            'fold_bin_y': self.foldBinY,
             'fold_legend_visible': self.foldLegendVisible,
             'fold_show_grid': self.foldShowGrid,
             'fold_range_mode': self.foldRangeMode,
@@ -7082,6 +7445,7 @@ class MainWindow(QMainWindow):
 
         self.currentProjectPath = None
         self._projectOpened = False
+        self._saveParams()   # no project to reopen at the next startup
 
         self._updateProjectNameLabel()
         self.showVisibleMapLayers()
@@ -7142,6 +7506,7 @@ class MainWindow(QMainWindow):
             return
         self.currentProjectPath = path
         self._updateProjectNameLabel()
+        self._saveParams()   # remember it as the project to reopen at startup
         QMessageBox.information(self, "Save Project", "Project saved to:\n%s" % path)
 
     def openProjectFile(self):
@@ -7159,11 +7524,37 @@ class MainWindow(QMainWindow):
             "JSON (*.json)", options=QFileDialog.DontUseNativeDialog)
         if not path:
             return
+        self._openProjectPath(path)
+
+    def _openLastProject(self):
+        """ At startup: reopen the project that was open when the app
+        was last used ("last_project" in the app's own settings file,
+        see _saveParams) -- quietly, with a statusbar message instead of
+        the Open Project popup. A project file that no longer exists is
+        just reported in the statusbar/terminal. """
+        path = getattr(self, '_lastProjectAtStartup', None)
+        if not path:
+            return
+        if not os.path.isfile(path):
+            msg = "Ultimo projeto nao encontrado: %s" % path
+            print("[project] " + msg)
+            self.statusbar.showMessage(msg, 8000)
+            return
+        self._openProjectPath(path, notify=False)
+
+    def _openProjectPath(self, path, notify=True):
+        """ Open the project .json at path (File > Open Project, or the
+        last project at startup with notify=False -- no popups, only a
+        statusbar message). See openProjectFile's doc. """
         try:
             with open(path, 'r') as f:
                 params = json.load(f)
         except Exception as e:
-            QMessageBox.warning(self, "Open Project", "Could not read project (%s): %s" % (path, str(e)))
+            if notify:
+                QMessageBox.warning(self, "Open Project", "Could not read project (%s): %s" % (path, str(e)))
+            else:
+                print("[project] nao foi possivel ler %s: %s" % (path, e))
+                self.statusbar.showMessage("Nao foi possivel abrir o ultimo projeto: %s" % path, 8000)
             return
 
         # Opening a project REPLACES the current one on the map: every
@@ -7236,6 +7627,9 @@ class MainWindow(QMainWindow):
         poly_names = {'pol2': 'Node Polygon', 'polshot': 'Shot Polygon'}
         poly_msg = (", ".join(poly_names[k] for k in loaded_polys) if loaded_polys
                     else "nenhum poligono encontrado (pol2/polshot)")
+        if not notify:
+            self.statusbar.showMessage("Projeto aberto: %s (%s)" % (path, poly_msg), 8000)
+            return
         QMessageBox.information(self, "Open Project",
             "Project loaded from:\n%s\n\nCamadas do projeto anterior removidas do mapa.\n"
             "Carregado: %s" % (path, poly_msg))
@@ -7450,6 +7844,14 @@ class MainWindow(QMainWindow):
         acqForm.addRow(QLabel("<b>Acquisition (Design)</b>"))
         acqOffBox, acqMaxOffset = _numericEdit(self.surveyMaxOffset, 1.0, 1000000.0, 0, 'm', dlg)
         acqForm.addRow("Maximum offset:", acqOffBox)
+        acqDepBox, acqDepOffset = _numericEdit(self.simDeployOffset or self.surveyMaxOffset,
+                                               1.0, 1000000.0, 0, 'm', dlg)
+        acqDepOffset.setToolTip("So atira quando todos os OBNs ate esta distancia do tiro ja estao no fundo")
+        acqForm.addRow("Max offset -- deployment:", acqDepBox)
+        acqRecOffBox, acqRecOffset = _numericEdit(self.simRecoveryOffset or self.surveyMaxOffset,
+                                                  1.0, 1000000.0, 0, 'm', dlg)
+        acqRecOffset.setToolTip("So recolhe o no quando todos os tiros ate esta distancia dele ja foram dados")
+        acqForm.addRow("Max offset -- pickup:", acqRecOffBox)
         acqRecBox, acqRecord = _numericEdit(self.surveyRecordLength, 0.1, 1000.0, 2, 's', dlg)
         acqForm.addRow("Record length:", acqRecBox)
         acqSrBox, acqSample = _numericEdit(self.surveySampleRate, 0.01, 100.0, 2, 'ms', dlg)
@@ -7466,6 +7868,8 @@ class MainWindow(QMainWindow):
 
         try:
             self.surveyMaxOffset = _readNumericEdit(acqMaxOffset, 1.0, 1000000.0)
+            self.simDeployOffset = _readNumericEdit(acqDepOffset, 1.0, 1000000.0)
+            self.simRecoveryOffset = _readNumericEdit(acqRecOffset, 1.0, 1000000.0)
             self.surveyRecordLength = _readNumericEdit(acqRecord, 0.1, 1000.0)
             self.surveySampleRate = _readNumericEdit(acqSample, 0.01, 100.0)
         except ValueError as exc:
@@ -7917,22 +8321,24 @@ class MainWindow(QMainWindow):
         source_box, source_edit = _numericEdit(self.surveyVesselSpeed, 0.1, 60.0, 2, "kn", dlg)
         form.addRow("Source vessel speed:", source_box)
 
-        before_box, before_edit = _numericEdit(self.simLinesBeforeShoot, 1, 1000, 0, None, dlg)
-        form.addRow("Nodes lines before shooting:", before_box)
-
         pass_box, pass_edit = _numericEdit(self.simObnLinesPerPass, 1, 10, 0, None, dlg)
         form.addRow("Nodes lines per OBN pass:", pass_box)
 
         form.addRow(QLabel("<i>Usados pelo Survey Report e pela Vessel Operations Simulation.</i>"))
         offset_box, offset_edit = _numericEdit(self.surveyMaxOffset, 1.0, 1000000.0, 0, "m", dlg)
         form.addRow("Maximum offset (Design):", offset_box)
-        # lives in Design > Check Design Parameters -- shown here only
-        # for reference, so there's a single place to change it
-        try:
-            offset_edit.setReadOnly(True)
-            offset_edit.setToolTip("Altere em Design > Check Design Parameters (Acquisition)")
-        except Exception:
-            pass
+        # editable here too: it's the same single value (surveyMaxOffset)
+        # as Design > Check Design Parameters (Acquisition), saved to the
+        # params JSON -- changing it in either place changes both
+        offset_edit.setToolTip("Mesmo valor de Design > Check Design Parameters (Acquisition)")
+        dep_box, dep_edit = _numericEdit(self.simDeployOffset or self.surveyMaxOffset,
+                                         1.0, 1000000.0, 0, "m", dlg)
+        dep_edit.setToolTip("So atira quando todos os OBNs ate esta distancia do tiro ja estao no fundo")
+        form.addRow("Max offset -- deployment (start shooting):", dep_box)
+        reco_box, reco_edit = _numericEdit(self.simRecoveryOffset or self.surveyMaxOffset,
+                                           1.0, 1000000.0, 0, "m", dlg)
+        reco_edit.setToolTip("So recolhe o no quando todos os tiros ate esta distancia dele ja foram dados")
+        form.addRow("Max offset -- pickup (recover nodes):", reco_box)
 
         soak_box, soak_edit = _numericEdit(self.simMaxSoakHours, 0.1, 100000.0, 1, "h", dlg)
         form.addRow("Maximum OBN soak time:", soak_box)
@@ -7973,9 +8379,10 @@ class MainWindow(QMainWindow):
         try:
             obn_speed = _readNumericEdit(obn_edit, 0.1, 30.0)
             source_speed = _readNumericEdit(source_edit, 0.1, 60.0)
-            lines_before = _readNumericEdit(before_edit, 1, 1000, integer=True)
             lines_per_pass = _readNumericEdit(pass_edit, 1, 10, integer=True)
             max_offset = _readNumericEdit(offset_edit, 1.0, 1000000.0)
+            deploy_offset = _readNumericEdit(dep_edit, 1.0, 1000000.0)
+            recovery_offset = _readNumericEdit(reco_edit, 1.0, 1000000.0)
             max_soak = _readNumericEdit(soak_edit, 0.1, 100000.0)
             rec_speed = _readNumericEdit(rec_edit, 0.1, 30.0)
             pick_min = _readNumericEdit(pick_edit, 0.0, 600.0)
@@ -7988,9 +8395,10 @@ class MainWindow(QMainWindow):
 
         self.simObnSpeed = obn_speed
         self.surveyVesselSpeed = source_speed
-        self.simLinesBeforeShoot = lines_before
         self.simObnLinesPerPass = lines_per_pass
         self.surveyMaxOffset = max_offset
+        self.simDeployOffset = deploy_offset
+        self.simRecoveryOffset = recovery_offset
         self.simMaxSoakHours = max_soak
         self.simRecoveryMode = recovery_combo.currentData()
         self.simRecoverySpeed = rec_speed
@@ -8286,6 +8694,78 @@ class MainWindow(QMainWindow):
             self._saveParams()
             self.showVisibleMapLayers()
 
+    def _refreshLogoOverlay(self):
+        """ (Re)draw the logo overlay on the map canvas from
+        self.logo_path -- at startup (initUI) and whenever a project's
+        JSON picks another logo. Removed if there is no logo. """
+        if not hasattr(self, 'map_canvas'):
+            return
+        logo_pix = QPixmap(self.logo_path) if os.path.exists(self.logo_path or '') else QPixmap()
+        if logo_pix.isNull():
+            if self.logoLabel:
+                self.logoLabel.hide()
+            return
+        logo_pix = logo_pix.scaled(LOGO_MAX_WIDTH_PX, LOGO_HEIGHT_PX,
+                                   Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if not self.logoLabel:
+            self.logoLabel = QLabel(self.map_canvas)
+            self.logoLabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            # Follow the CANVAS size itself (not only the main window's
+            # resizeEvent): at startup the canvas gets its final size
+            # only after the window is shown/maximized and docks/toolbars
+            # are laid out, which left the logo stranded mid-canvas. The
+            # filter repositions it on every canvas Resize/Show.
+            self.map_canvas.installEventFilter(self)
+        self.logoLabel.setPixmap(logo_pix)
+        self.logoLabel.adjustSize()
+        self.logoLabel.raise_()
+        self._positionLogo()
+
+    def _applyLogoSettings(self):
+        """ Apply self.logoSetting/self.iconSetting (the JSON's "logo"
+        and "icon"): logo for the map overlay, Shooting Diagram, Survey
+        Report and vessel animation; icon for the window and for the
+        .desktop launcher (GNOME on Wayland only shows the launcher's
+        icon in the taskbar, so its Icon= line is updated -- visible
+        from the next time the app is opened). A file that doesn't
+        exist is reported in the terminal and the default is used. """
+        logo = _resolveAppFile(self.logoSetting)
+        if self.logoSetting and not logo:
+            print("[logo] arquivo do JSON nao encontrado: %s (usando o padrao)" % self.logoSetting)
+        _setLogoFile(logo)
+        self.logo_path = _logoFilePath() or ''
+
+        icon = _resolveAppFile(self.iconSetting)
+        if self.iconSetting and not icon:
+            print("[icon] arquivo do JSON nao encontrado: %s (usando o padrao)" % self.iconSetting)
+            icon = _resolveAppFile(ICON_FILENAME)
+        icon = icon or self.logo_path
+        if icon:
+            self.setWindowIcon(QIcon(icon))
+            self._syncDesktopIcon(icon)
+        self._refreshLogoOverlay()
+
+    def _syncDesktopIcon(self, icon):
+        """ Point the Icon= line of this app's .desktop launcher
+        (~/.local/share/applications/<desktopFileName>.desktop, see
+        Map.py) at icon. Does nothing if there is no such launcher. """
+        try:
+            from PyQt5.QtGui import QGuiApplication
+            name = QGuiApplication.desktopFileName()
+            if not name:
+                return
+            path = os.path.join(os.path.expanduser('~/.local/share/applications'), name + '.desktop')
+            if not os.path.isfile(path):
+                return
+            with open(path, 'r') as f:
+                lines = f.read().splitlines()
+            new = [('Icon=%s' % icon) if l.startswith('Icon=') else l for l in lines]
+            if new != lines:
+                with open(path, 'w') as f:
+                    f.write('\n'.join(new) + '\n')
+        except Exception as e:
+            print("[icon] nao foi possivel atualizar o lancador: %s" % e)
+
     def _positionLogo(self):
         """ Keep the GISIS logo overlay pinned to the bottom-left corner
         of the map canvas, with a small margin. """
@@ -8473,8 +8953,19 @@ class MainWindow(QMainWindow):
             context.addMenu(pref_menu)
             context.addSeparator()
 
+        legend_action = None
+        if key == 'fold_map':
+            legend_action = context.addAction('Mostrar legenda (escala de cores)')
+            legend_action.setCheckable(True)
+            legend_action.setChecked(bool(self.foldLegendVisible))
+            context.addSeparator()
+
         remove_action = context.addAction('Remove Layer')
         chosen = context.exec_(lw.viewport().mapToGlobal(pos))
+
+        if legend_action is not None and chosen == legend_action:
+            self.setFoldLegendVisible(legend_action.isChecked())
+            return
 
         if chosen == remove_action:
             self._deleteLayerFromCanvasLegend(key)
@@ -8574,6 +9065,36 @@ class MainWindow(QMainWindow):
         frame = getattr(self, 'mapFrame', None)
         canvas = getattr(self, 'map_canvas', None)
 
+        lw = getattr(self, 'layersLegendList', None)
+        if lw is not None and obj is lw.viewport() and event.type() == QEvent.Resize:
+            QTimer.singleShot(0, self._positionLayerLegendDeleteButtons)
+            return False
+
+        grip = getattr(self, 'layersLegendGrip', None)
+        if obj is grip and widget is not None and canvas is not None:
+            if event.type() == QEvent.MouseButtonDblClick:
+                # back to the automatic size
+                self._layersLegendResizing = False
+                self._layersLegendUserSize = None
+                self.layersLegendList.setMaximumHeight(360)
+                self._positionLayersLegend()
+                return True
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._layersLegendResizing = True
+                self._layersLegendResizeStart = (event.globalPos(), widget.size())
+                # let the list grow past its automatic-size cap
+                self.layersLegendList.setMaximumHeight(16777215)
+                return True
+            if event.type() == QEvent.MouseMove and self._layersLegendResizing:
+                start_pos, start_size = self._layersLegendResizeStart
+                delta = event.globalPos() - start_pos
+                self._resizeLayersLegend(start_size.width() + delta.x(),
+                                         start_size.height() + delta.y())
+                return True
+            if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self._layersLegendResizing = False
+                return True
+
         if obj is title and widget is not None and frame is not None and canvas is not None:
             if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
                 self._layersLegendDragging = True
@@ -8606,6 +9127,24 @@ class MainWindow(QMainWindow):
 
         return QMainWindow.eventFilter(self, obj, event)
 
+    def _resizeLayersLegend(self, w, h):
+        """ Resize the ACTIVE LAYERS box to w x h (dragged with its
+        bottom-right grip), never smaller than its contents' minimum nor
+        past the bottom/right edge of the map canvas. The size is kept
+        (self._layersLegendUserSize) across legend refreshes/resizes. """
+        widget = self.layersLegendLabel
+        canvas = self.map_canvas
+        frame = getattr(self, 'mapFrame', None) or canvas.parentWidget() or self
+        min_size = widget.minimumSizeHint()
+        canvas_pos = canvas.mapTo(frame, QPoint(0, 0))
+        max_w = canvas_pos.x() + canvas.width() - widget.x()
+        max_h = canvas_pos.y() + canvas.height() - widget.y()
+        w = max(min_size.width(), min(int(w), max_w))
+        h = max(min_size.height(), min(int(h), max_h))
+        widget.resize(w, h)
+        self._layersLegendUserSize = (w, h)
+        widget.raise_()
+
     def _positionLayersLegend(self):
         """Position the interactive layer control, preserving manual dragging."""
         widget = getattr(self, 'layersLegendLabel', None)
@@ -8616,7 +9155,14 @@ class MainWindow(QMainWindow):
         if frame is None:
             frame = canvas.parentWidget() or self
 
-        widget.adjustSize()
+        # keep the size the user dragged it to (see _resizeLayersLegend),
+        # else fit the contents
+        user_size = getattr(self, '_layersLegendUserSize', None)
+        if user_size:
+            widget.resize(max(widget.minimumSizeHint().width(), user_size[0]),
+                          max(widget.minimumSizeHint().height(), user_size[1]))
+        else:
+            widget.adjustSize()
 
         # Once the user has dragged the box, do not snap it back to the
         # top-left corner on every legend refresh or window resize.
@@ -8893,11 +9439,73 @@ class MainWindow(QMainWindow):
         self.map_canvas.setMapTool(self.tool_connect)
         self.connect_action.setChecked(True)
 
-    def selectArea(self):
-        self.map_canvas.setMapTool(self.tool_area_select)
-        self.area_select_action.setChecked(True)
+    AREA_SELECT_MODES = (
+        ('rect', 'Retangulo', 'Arraste um retangulo no mapa'),
+        ('circle', 'Circulo', 'Clique no centro e arraste ate o raio'),
+        ('polygon', 'Poligono (desenhar)',
+         'Clique os vertices; botao direito, duplo clique ou Enter fecha; '
+         'Backspace desfaz o ultimo vertice; Esc cancela'),
+    )
 
-    def countInArea(self, rect):
+    def _areaSelectModeMenu(self, global_pos):
+        """ Right-click on the Select Area button: choose rectangle,
+        circle or a polygon drawn by the user; picking one also turns
+        the tool on. """
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        for mode, label, tip in self.AREA_SELECT_MODES:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(mode == self.areaSelectMode)
+            act.setStatusTip(tip)
+            act.setData(mode)
+            group.addAction(act)
+        chosen = menu.exec_(global_pos)
+        if chosen is not None:
+            self.areaSelectMode = chosen.data()
+            self._saveParams()
+            self.selectArea()
+
+    def selectArea(self):
+        tools = {'rect': self.tool_area_select,
+                 'circle': self.tool_area_circle,
+                 'polygon': self.tool_area_polygon}
+        self.map_canvas.setMapTool(tools.get(self.areaSelectMode, self.tool_area_select))
+        self.area_select_action.setChecked(True)
+        tip = dict((m, t) for m, l, t in self.AREA_SELECT_MODES).get(self.areaSelectMode, '')
+        self.statusbar.showMessage("Select Area (%s): %s" % (
+            dict((m, l) for m, l, t in self.AREA_SELECT_MODES).get(self.areaSelectMode, ''), tip))
+
+    def countInCircle(self, center, radius, ctrl_held=False):
+        """ SLOT for tool_area_circle -- same report as countInArea, in
+        a circle (96-sided polygon, close to the rubber band drawn). """
+        if radius <= 0:
+            return
+        # 96-sided polygon drawn slightly OUTSIDE the circle (vertex
+        # radius r/cos(pi/n), +0.05%) so points right on the circle
+        # (distance == radius) are still counted
+        n = 96
+        rv = radius / math.cos(math.pi / n)
+        pts = [QgsPointXY(center.x() + rv * math.cos(2 * math.pi * i / n),
+                          center.y() + rv * math.sin(2 * math.pi * i / n))
+               for i in range(n + 1)]
+        header = ("Area selecionada (circulo):\nCentro: %.1f, %.1f   Raio: %.1f m\n"
+                  % (center.x(), center.y(), radius))
+        self._countInGeometry(QgsGeometry.fromPolygonXY([pts]), header)
+
+    def countInPolygon(self, geom):
+        """ SLOT for tool_area_polygon -- same report as countInArea,
+        inside the polygon drawn by the user. """
+        n_vertices = max(len(geom.asPolygon()[0]) - 1, 0) if not geom.isMultipart() else 0
+        header = "Area selecionada (poligono, %d vertices):\n" % n_vertices
+        self._countInGeometry(geom, header)
+
+    def countInArea(self, rect, ctrl_held=False):
+        header = ("Area selecionada:\nX: [%.1f, %.1f]   Y: [%.1f, %.1f]\n"
+                  % (rect.xMinimum(), rect.xMaximum(), rect.yMinimum(), rect.yMaximum()))
+        self._countInGeometry(QgsGeometry.fromRect(rect), header)
+
+    def _countInGeometry(self, area_geom, header):
         """ SLOT for tool_area_select.area_selected -- reports on
         whichever layer is currently drawn on TOP of the map, i.e. the
         first one in map_canvas.layers() (which follows the same order
@@ -8916,8 +9524,12 @@ class MainWindow(QMainWindow):
         layer_key = layer.name() if layer else None
         friendly_name = LAYER_ORDER_LABELS.get(layer_key, layer_key) if layer_key else None
 
-        header = ("Area selecionada:\nX: [%.1f, %.1f]   Y: [%.1f, %.1f]\n\n"
-                  % (rect.xMinimum(), rect.xMaximum(), rect.yMinimum(), rect.yMaximum()))
+        header += "Area: %.3f km2\n\n" % (area_geom.area() / 1.0e6)
+        # prepared geometry + bounding-box prefilter: fast point-in-
+        # polygon tests even on a big shots layer
+        engine = QgsGeometry.createGeometryEngine(area_geom.constGet())
+        engine.prepareGeometry()
+        bbox_request = QgsFeatureRequest().setFilterRect(area_geom.boundingBox())
 
         if layer is None or not layer.isValid():
             QMessageBox.information(self, "Contagem na Area",
@@ -8929,12 +9541,11 @@ class MainWindow(QMainWindow):
         if layer_key == 'fold_map':
             # fold_map is a polygon (bin) layer -- "counting" points
             # doesn't apply, so report bin count + fold min/max/mean
-            # instead, over every bin that overlaps the selected rectangle
-            rect_geom = QgsGeometry.fromRect(rect)
+            # instead, over every bin that overlaps the selected area
             fold_values = []
-            for f in layer.getFeatures():
+            for f in layer.getFeatures(bbox_request):
                 geom = f.geometry()
-                if geom and not geom.isEmpty() and geom.intersects(rect_geom):
+                if geom and not geom.isEmpty() and engine.intersects(geom.constGet()):
                     fold_values.append(f['fold'])
             if fold_values:
                 msg = (header + "Fold Map: %d bin(s) na area\n"
@@ -8949,17 +9560,16 @@ class MainWindow(QMainWindow):
                    "Order...) para analisar." % friendly_name)
         elif layer.geometryType() == QgsWkbTypes.PointGeometry:
             count = 0
-            for f in layer.getFeatures():
+            for f in layer.getFeatures(bbox_request):
                 geom = f.geometry()
-                if geom and not geom.isEmpty() and rect.contains(geom.asPoint()):
+                if geom and not geom.isEmpty() and engine.intersects(geom.constGet()):
                     count += 1
             msg = header + "%s: %d" % (friendly_name, count)
         else:
-            rect_geom = QgsGeometry.fromRect(rect)
             count = 0
-            for f in layer.getFeatures():
+            for f in layer.getFeatures(bbox_request):
                 geom = f.geometry()
-                if geom and not geom.isEmpty() and geom.intersects(rect_geom):
+                if geom and not geom.isEmpty() and engine.intersects(geom.constGet()):
                     count += 1
             msg = header + "%s: %d feicao(oes) na area" % (friendly_name, count)
 
@@ -9533,10 +10143,14 @@ class MainWindow(QMainWindow):
         angle = math.degrees(angle)
         if angle < 0: 
           angle=angle + 360
-        QMessageBox.information(None,
+        # parent = the main window: with None the box is a separate
+        # top-level window, and GNOME/Wayland may open it BEHIND the
+        # (maximized) main window -- being modal, it then blocks the map
+        # with nothing visible, so the app looks frozen.
+        self.statusbar.showMessage("Distance = %.3f km   Azimuth = %.2f deg" % (distance, angle))
+        QMessageBox.information(self,
                                 "Distance and Azimuth",
-                                "Distance = %s (Km)                                            Azimuth =  %s (degrees)"
-                                % (str(distance), str(angle)))
+                                "Distance = %.3f km\nAzimuth = %.2f degrees" % (distance, angle))
 
     def showDEP ( self, p ):
         """ SLOT. SHOW Depth """
@@ -9913,6 +10527,359 @@ class MainWindow(QMainWindow):
             lines.append((l_val, [(x, y) for (_, x, y) in pts]))
         return lines
 
+    def _polarDir(self, create=True):
+        """ <output_dir>/POLAR/<project name>/ (plain POLAR/ with no
+        project open) -- where computePolarMaps saves one file per OBN
+        plus index.json. """
+        d = os.path.join(self.output_dir, "POLAR")
+        if getattr(self, 'currentProjectPath', None):
+            d = os.path.join(d, os.path.splitext(os.path.basename(self.currentProjectPath))[0])
+        if create:
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError:
+                pass
+        return d
+
+    def _simLineStations(self, layer):
+        """ {line: [station values sorted]} of a nodes layer -- the same
+        grouping/order as _extractSimLines, so the engine's per-line
+        point index maps back to the real station number. """
+        out = {}
+        if layer is None or not layer.isValid():
+            return out
+        l_idx = self._findFieldIndex(layer, 'l')
+        s_idx = self._findFieldIndex(layer, 's')
+        if l_idx < 0 or s_idx < 0:
+            return out
+        for f in layer.getFeatures(QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)):
+            try:
+                out.setdefault(float(f.attributes()[l_idx]), []).append(float(f.attributes()[s_idx]))
+            except (TypeError, ValueError):
+                continue
+        for k in out:
+            out[k].sort()
+        return out
+
+    def computePolarMaps(self, engine, parent_widget=None):
+        """ After the Vessel Operations Simulation: for EVERY OBN, the
+        offset and azimuth of every shot it really records -- i.e. fired
+        while that OBN was on the seafloor, between its deployment
+        (deposit_t) and its pickup (pickup_t) -- next to every shot it
+        could have recorded (all shots up to the max offset, whatever
+        the timing). Binned per OBN in POLAR_OFFSET_BINS rings x
+        POLAR_AZ_BIN_DEG sectors and saved as one .npz per OBN in
+        _polarDir(), plus index.json (positions, line/station, times,
+        counts) used by the "P" map tool (showPolarForNode).
+
+        Shot positions: the 'shots' layer when loaded (the real source
+        positions); each shot's time = when the source vessel passed the
+        nearest Sail Line point (engine.shot_points[].fired_t). Without
+        a shots layer, the Sail Line points themselves are used.
+        Azimuth: from the OBN to the shot, 0 = North, clockwise. """
+        import numpy as np
+        title = "Mapa Polar"
+        parent_widget = parent_widget or self
+        if not engine.obn_points or not engine.shot_points:
+            return
+        max_off = float(engine.max_offset)
+        n_off = POLAR_OFFSET_BINS
+        n_az = int(round(360.0 / POLAR_AZ_BIN_DEG))
+
+        sail_xy = np.array([(p['x'], p['y']) for p in engine.shot_points], dtype=float)
+        sail_t = np.array([p['fired_t'] for p in engine.shot_points], dtype=float)
+        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+        sh_xy = None
+        if shots_layer is not None and shots_layer.isValid():
+            pts = []
+            for f in shots_layer.getFeatures():
+                g = f.geometry()
+                if g is not None and not g.isEmpty():
+                    try:
+                        pt = g.asPoint()
+                    except Exception:
+                        continue
+                    pts.append((pt.x(), pt.y()))
+            if pts:
+                sh_xy = np.array(pts, dtype=float)
+        if sh_xy is not None:
+            try:
+                from scipy.spatial import cKDTree
+                _d, idx = cKDTree(sail_xy).query(sh_xy)
+            except ImportError:
+                sidx = QgsSpatialIndex()
+                for i, (x, y) in enumerate(sail_xy):
+                    f = QgsFeature(i)
+                    f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(x, y)))
+                    sidx.addFeature(f)
+                idx = np.array([sidx.nearestNeighbor(QgsPointXY(x, y), 1)[0] for x, y in sh_xy])
+            sh_t = sail_t[idx]
+            shots_desc = "camada Shots (%d tiros)" % len(sh_xy)
+        else:
+            sh_xy, sh_t = sail_xy, sail_t
+            shots_desc = "pontos das Sail Lines (%d) -- camada Shots nao carregada" % len(sh_xy)
+
+        order = np.argsort(sh_xy[:, 0])
+        xs, ys, ts = sh_xy[order, 0], sh_xy[order, 1], sh_t[order]
+
+        out_dir = self._polarDir()
+        for fn in os.listdir(out_dir):
+            if fn.endswith('.npz') or fn == POLAR_INDEX_FILENAME:
+                try:
+                    os.remove(os.path.join(out_dir, fn))
+                except OSError:
+                    pass
+
+        nodes_layer = next((x for x in lay if x.name() == 'nodes'), None)
+        stations = self._simLineStations(nodes_layer)
+        total_end = float(engine.total_t or 0.0)
+
+        progress = QProgressDialog("Calculando offsets/azimutes por OBN...", "Cancelar",
+                                   0, len(engine.obn_points), parent_widget)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+        update_every = max(1, len(engine.obn_points) // 200)
+        nodes = []
+        canceled = False
+        try:
+            for k, p in enumerate(engine.obn_points):
+                nx, ny = float(p['x']), float(p['y'])
+                i0 = np.searchsorted(xs, nx - max_off, 'left')
+                i1 = np.searchsorted(xs, nx + max_off, 'right')
+                dx = xs[i0:i1] - nx
+                dy = ys[i0:i1] - ny
+                tt = ts[i0:i1]
+                d = np.hypot(dx, dy)
+                m = d <= max_off
+                dx, dy, d, tt = dx[m], dy[m], d[m], tt[m]
+                az = np.degrees(np.arctan2(dx, dy)) % 360.0
+                oi = np.minimum((d / max_off * n_off).astype(np.int64), n_off - 1)
+                ai = np.minimum((az / POLAR_AZ_BIN_DEG).astype(np.int64), n_az - 1)
+                flat = oi * n_az + ai
+                possible = np.bincount(flat, minlength=n_off * n_az).reshape(n_off, n_az)
+                dep = float(p['deposit_t'])
+                pick = float(p['pickup_t']) if p.get('pickup_t') is not None else total_end
+                rec = (tt >= dep) & (tt <= pick)
+                recorded = np.bincount(flat[rec], minlength=n_off * n_az).reshape(n_off, n_az)
+
+                line = p['line']
+                st_list = stations.get(float(line))
+                si = int(p['station'])
+                station = st_list[si] if st_list and 0 <= si < len(st_list) else si + 1
+                fname = "obn_L%g_S%g.npz" % (line, station)
+                np.savez_compressed(os.path.join(out_dir, fname),
+                                    possible=possible.astype(np.int32),
+                                    recorded=recorded.astype(np.int32))
+                nodes.append({'file': fname, 'line': line, 'station': station,
+                              'x': nx, 'y': ny,
+                              'deposit_h': dep / 3600.0, 'pickup_h': pick / 3600.0,
+                              'n_possible': int(len(flat)), 'n_recorded': int(rec.sum())})
+                if k % update_every == 0:
+                    progress.setValue(k)
+                    QApplication.processEvents()
+                    if progress.wasCanceled():
+                        canceled = True
+                        break
+        finally:
+            progress.close()
+        if canceled:
+            self.statusbar.showMessage("Mapa Polar cancelado -- nada foi salvo por completo.", 8000)
+            return
+
+        index = {
+            'created': QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"),
+            'project': (os.path.basename(self.currentProjectPath)
+                        if getattr(self, 'currentProjectPath', None) else None),
+            'max_offset': max_off, 'offset_bins': n_off, 'az_bin_deg': POLAR_AZ_BIN_DEG,
+            'shots_source': shots_desc, 'total_h': total_end / 3600.0,
+            'azimuth_convention': 'do OBN para o tiro, 0 = Norte, horario',
+            'nodes': nodes,
+        }
+        with open(os.path.join(out_dir, POLAR_INDEX_FILENAME), 'w') as f:
+            json.dump(index, f, indent=1)
+        self._polarIndexCache = None
+        self._polarChosenDir = None
+        n_rec = sum(n['n_recorded'] for n in nodes)
+        n_pos = sum(n['n_possible'] for n in nodes)
+        self.statusbar.showMessage(
+            "Mapa Polar: %d OBNs salvos em %s -- %d de %d pares tiro-OBN registrados (%.1f%%)."
+            % (len(nodes), out_dir, n_rec, n_pos, 100.0 * n_rec / n_pos if n_pos else 0.0), 15000)
+
+    def _polarActiveDir(self):
+        """ Folder the P tool reads: the one chosen with the right-click
+        menu, or this project's last calculation (_polarDir). """
+        return getattr(self, '_polarChosenDir', None) or self._polarDir(create=False)
+
+    def _polarSourceMenu(self, global_pos):
+        """ Right-click on the P button: use the last calculation of this
+        project, or open the POLAR folder and pick another one (any
+        folder with an index.json, e.g. another project's or a saved copy
+        of an earlier strategy). Picking either also turns the tool on. """
+        menu = QMenu(self)
+        last = menu.addAction("Ultimo calculado (projeto atual)")
+        last.setCheckable(True)
+        last.setChecked(not getattr(self, '_polarChosenDir', None))
+        last.setStatusTip(self._polarDir(create=False))
+        other = menu.addAction("Abrir diretorio POLAR...")
+        if getattr(self, '_polarChosenDir', None):
+            cur = menu.addAction("Em uso: %s" % self._polarChosenDir)
+            cur.setEnabled(False)
+        chosen = menu.exec_(global_pos)
+        if chosen is last:
+            self._polarChosenDir = None
+            self.setPolarMode()
+        elif chosen is other:
+            start = self._polarChosenDir or self._polarDir(create=False)
+            if not os.path.isdir(start):
+                start = os.path.join(self.output_dir, "POLAR")
+            if not os.path.isdir(start):
+                start = self.output_dir
+            d = QFileDialog.getExistingDirectory(self, "Escolher pasta do Mapa Polar", start)
+            if not d:
+                return
+            if not os.path.isfile(os.path.join(d, POLAR_INDEX_FILENAME)):
+                QMessageBox.warning(self, "Mapa Polar",
+                    "A pasta escolhida nao tem %s:\n%s\n\nEscolha uma pasta gerada pela "
+                    "Vessel Operations Simulation (POLAR/<projeto>)." % (POLAR_INDEX_FILENAME, d))
+                return
+            self._polarChosenDir = d
+            self.setPolarMode()
+
+    def _loadPolarIndex(self):
+        """ The active POLAR index.json (cached until the file changes),
+        or None if there isn't one yet. """
+        path = os.path.join(self._polarActiveDir(), POLAR_INDEX_FILENAME)
+        if not os.path.isfile(path):
+            return None
+        mtime = os.path.getmtime(path)
+        cache = getattr(self, '_polarIndexCache', None)
+        if cache and cache[0] == path and cache[1] == mtime:
+            return cache[2]
+        try:
+            with open(path) as f:
+                index = json.load(f)
+        except Exception as e:
+            print("[polar] nao foi possivel ler %s: %s" % (path, e))
+            return None
+        self._polarIndexCache = (path, mtime, index)
+        return index
+
+    def setPolarMode(self):
+        self.map_canvas.setMapTool(self.tool_polar)
+        self.actionPolar.setChecked(True)
+        if self._loadPolarIndex() is None:
+            self.statusbar.showMessage("Mapa Polar: rode a Vessel Operations Simulation primeiro "
+                                       "(ela gera os dados em %s)." % self._polarActiveDir(), 10000)
+        else:
+            self.statusbar.showMessage("Mapa Polar: clique num OBN no mapa (dados de %s)."
+                                       % self._polarActiveDir(), 8000)
+
+    def _onPolarClick(self, point, button=None):
+        """ "P" map tool: the OBN nearest the click (within ~15 px) ->
+        its polar map (showPolarForNode). """
+        index = self._loadPolarIndex()
+        if index is None:
+            QMessageBox.information(self, "Mapa Polar",
+                "Ainda nao ha mapas polares para este projeto.\n\n"
+                "Rode a Vessel Operations Simulation: ao terminar o calculo ela gera "
+                "os offsets/azimutes de cada OBN em\n%s" % self._polarActiveDir())
+            return
+        nodes = index.get('nodes') or []
+        if not nodes:
+            return
+        best = min(nodes, key=lambda n: (n['x'] - point.x()) ** 2 + (n['y'] - point.y()) ** 2)
+        tol = 15 * self.map_canvas.mapUnitsPerPixel()
+        if math.hypot(best['x'] - point.x(), best['y'] - point.y()) > max(tol, 1.0):
+            self.statusbar.showMessage("Mapa Polar: nenhum OBN perto do clique.", 5000)
+            return
+        self.showPolarForNode(index, best)
+
+    def showPolarForNode(self, index, node):
+        """ Polar maps of one OBN, side by side: what it RECORDS (shots
+        fired while it was on the seafloor) and what it LOSES (shots
+        within the max offset fired before its deployment or after its
+        pickup). Rings = offset, angle = azimuth (OBN -> shot, 0 = N,
+        clockwise), color = number of shots. """
+        try:
+            import numpy as np
+            import matplotlib
+            matplotlib.use('Qt5Agg')
+            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+            from matplotlib.figure import Figure
+        except ImportError as e:
+            QMessageBox.warning(self, "Mapa Polar",
+                "Nao foi possivel carregar o matplotlib (backend Qt5):\n%s\n\n"
+                "Fedora: sudo dnf install python3-matplotlib python3-matplotlib-qt5" % e)
+            return
+        path = os.path.join(self._polarActiveDir(), node['file'])
+        try:
+            data = np.load(path)
+            recorded = data['recorded']
+            lost = data['possible'] - recorded
+        except Exception as e:
+            QMessageBox.warning(self, "Mapa Polar", "Nao foi possivel ler %s:\n%s" % (path, e))
+            return
+
+        max_off = float(index['max_offset'])
+        n_off, n_az = recorded.shape
+        theta = np.radians(np.linspace(0.0, 360.0, n_az + 1))
+        radii = np.linspace(0.0, max_off, n_off + 1)
+        T, R = np.meshgrid(theta, radii)
+        vmax = max(int(recorded.max()), 1)
+
+        # only the RECORDED map (what this OBN really gets); the lost
+        # shots are summed up in the header
+        fig = Figure(figsize=(9, 8.5))
+        ax = fig.add_axes([0.08, 0.06, 0.70, 0.72], projection='polar')
+        ax.set_theta_zero_location('N')
+        ax.set_theta_direction(-1)
+        mesh = ax.pcolormesh(T, R, np.ma.masked_equal(recorded, 0), cmap='jet',
+                             vmin=1, vmax=vmax, shading='flat')
+        ax.set_ylim(0, max_off)
+        ax.set_rlabel_position(22.5)
+        ax.tick_params(labelsize=10)
+        cax = fig.add_axes([0.86, 0.14, 0.03, 0.56])
+        fig.colorbar(mesh, cax=cax, label='Tiros por celula')
+
+        def _placeAxes(_event=None):
+            # polar circle centered under the header, colorbar right next
+            # to it -- recomputed on every resize so a wide/maximized
+            # window doesn't leave the colorbar far from the circle
+            W, H = fig.get_size_inches() * fig.dpi
+            if W <= 0 or H <= 0:
+                return
+            avail_h = 0.72 * H
+            d = min(avail_h, 0.80 * W)
+            cb_w, gap = 0.025 * d, 0.10 * d
+            total = d + gap + cb_w
+            x0 = (W - total) / 2.0
+            y0 = 0.05 * H + (avail_h - d) / 2.0
+            ax.set_position([x0 / W, y0 / H, d / W, d / H])
+            cax.set_position([(x0 + d + gap) / W, (y0 + 0.12 * d) / H, cb_w / W, 0.76 * d / H])
+        _placeAxes()
+        n_pos, n_rec = node['n_possible'], node['n_recorded']
+        fig.text(0.5, 0.975,
+            "OBN linha %g estacao %g" % (node['line'], node['station']),
+            ha='center', va='top', fontsize=15, fontweight='bold')
+        fig.text(0.5, 0.925,
+            "Lancado %.1f h, recolhido %.1f h (%.1f h no fundo)\n"
+            "Registrados %d de %d tiros ate %g m (%.1f%%) -- perdidos %d\n"
+            "Aneis de %g m, setores de %g graus | azimute OBN -> tiro, 0 = Norte"
+            % (node['deposit_h'], node['pickup_h'], node['pickup_h'] - node['deposit_h'],
+               n_rec, n_pos, max_off, 100.0 * n_rec / n_pos if n_pos else 0.0,
+               int(lost.sum()), max_off / n_off, 360.0 / n_az),
+            ha='center', va='top', fontsize=11, linespacing=1.5)
+        win = self._showFigureWindow(fig, FigureCanvas,
+                               "Mapa Polar - OBN L%g S%g" % (node['line'], node['station']))
+        try:
+            fig.canvas.mpl_connect('resize_event', _placeAxes)
+            _placeAxes()
+            fig.canvas.draw_idle()
+        except Exception:
+            pass
+        return win
+
     def showVesselSimulation(self):
         """Open the Vessel Simulation parameters first, exactly like
         Generate Nodes, Generate Shots and Fold Map: one click on the
@@ -9980,7 +10947,9 @@ class MainWindow(QMainWindow):
             pickup_min_per_node=self.simPickupMinPerNode,
             source_turn_min=self.surveyTurnTime, obn_turn_min=self.simObnTurnMin,
             alternate_lines=self.simAlternateLines, standby_pct=self.surveyStandbyPct,
-            n_sources=(self.shotsNSources if self.shotsNSources else self.shotsDesignNSources))
+            n_sources=(self.shotsNSources if self.shotsNSources else self.shotsDesignNSources),
+            deploy_offset_m=self.simDeployOffset or self.surveyMaxOffset,
+            recovery_offset_m=self.simRecoveryOffset or self.surveyMaxOffset)
         if dlg.engine is None:
             return   # engine build failed -- dlg already showed the warning
         dlg.exec_()
@@ -10762,10 +11731,12 @@ class MainWindow(QMainWindow):
             matplotlib.use('Qt5Agg')
             from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
             from matplotlib.figure import Figure
-        except ImportError:
+        except ImportError as e:
             QMessageBox.warning(self, title,
-                "The matplotlib library is not available in this QGIS Python environment.\n"
-                "Install it with: pip install matplotlib (in the same Python used by QGIS).")
+                "Could not load matplotlib with its Qt5 backend in this QGIS Python environment:\n"
+                f"{e}\n\n"
+                "Fedora: sudo dnf install python3-matplotlib python3-matplotlib-qt5\n"
+                "Other systems: pip install matplotlib (in the same Python used by QGIS).")
             return
 
         # Defaults below come from the Shots Grid (Design) parameters --
@@ -10848,9 +11819,9 @@ class MainWindow(QMainWindow):
         blend_s = pop / speed_ms if speed_ms > 0 else None
 
         info_text = (
-            "SI (shot interval): %.2f m\n"
+            "SI (shot interval): %.2f m     "
             "PI (pop interval): %.2f m\n"
-            "Lateral source separation: %.2f m\n"
+            "Lateral source separation: %.2f m     "
             "Sail line interval: %.2f m\n"
             "Blending: %s"
             % (dx, pop, dy, sailline_interval,
@@ -10889,18 +11860,22 @@ class MainWindow(QMainWindow):
             ax.scatter([center_x], [ys[-1]], marker='^', s=100, color='#1f4e8c', zorder=3)
 
         ax.set_aspect('equal', adjustable='box')
-        ax.set_xlabel('X (m)')
-        ax.set_ylabel('Y (m)')
-        ax.set_title('Shooting Diagram')
+        ax.set_xlabel('X (m)', fontsize=18)
+        ax.set_ylabel('Y (m)', fontsize=18)
+        ax.set_title('Shooting Diagram', fontsize=22, fontweight='bold')
+        ax.tick_params(axis='both', labelsize=15)
         ax.grid(True, linestyle=':', linewidth=0.5, alpha=0.5)
 
-        # Parameter legend (SI/PI/separation/sailline/blending) -- inside
-        # the plot area, bottom-right corner. This is a different thing
-        # from the old upper-left line/color legend that was removed
-        # before.
-        ax.text(0.98, 0.02, info_text, transform=ax.transAxes,
-                 va='bottom', ha='right', fontsize=9,
+        # Parameter legend (SI/PI/separation/sailline/blending) -- below
+        # the plot, centered, so the larger font never covers the shots.
+        # This is a different thing from the old upper-left line/color
+        # legend that was removed before.
+        fig.text(0.5, 0.02, info_text, va='bottom', ha='center', fontsize=14, linespacing=1.4,
                  bbox=dict(boxstyle='round', facecolor='white', edgecolor='#888888', alpha=0.9))
+
+        # use the figure area better (less empty margin around the axes);
+        # bottom leaves room for the X label plus the parameter box
+        fig.subplots_adjust(left=0.11, right=0.98, bottom=0.28, top=0.83)
 
         # GISIS logo -- top-right corner, outside the axes box (reuses
         # the same logo file as the rest of the app; silently skipped
@@ -10909,28 +11884,16 @@ class MainWindow(QMainWindow):
             if os.path.exists(getattr(self, 'logo_path', '')):
                 import matplotlib.image as mpimg
                 logo_img = mpimg.imread(self.logo_path)
-                logo_ax = fig.add_axes([0.84, 0.90, 0.11, 0.08])
+                # box anchored top-right: a square logo stays in the
+                # corner, a wide one (PRIO) uses the width
+                logo_ax = fig.add_axes([0.84, 0.94, 0.14, 0.048])
                 logo_ax.imshow(logo_img)
+                logo_ax.set_anchor('NE')
                 logo_ax.axis('off')
         except Exception:
             pass
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.resize(900, 750)
-        layout = QVBoxLayout(dialog)
-        canvas = FigureCanvas(fig)
-        # Navigation toolbar so the diagram window can be zoomed/panned,
-        # not just viewed static.
-        try:
-            from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-            toolbar = NavigationToolbar(canvas, dialog)
-            layout.addWidget(toolbar)
-        except Exception:
-            pass
-        layout.addWidget(canvas)
-        dialog.setLayout(layout)
-        dialog.exec_()
+        self._showFigureWindow(fig, FigureCanvas, title)
 
     def _findFieldIndex(self, layer, name):
         """ Case-insensitive field lookup on a layer; returns the field
@@ -11705,15 +12668,18 @@ class MainWindow(QMainWindow):
     def computeFoldMap(self):
         """Compute the Fold Map using a single parameter dialog."""
 
-        default_bin_size = 100.0
-        shots_layer = next((x for x in lay if x.name() == 'shots'), None)
-        shots_stats = self._layerLineStats(shots_layer, self.shotsAzimuth, self.shotsDx, self.shotsDy)
-        if shots_stats:
-            candidates = [v / 2.0 for v in
-                (shots_stats.get('avg_dx'), shots_stats.get('avg_dy')) if v]
-            if candidates:
-                avg_candidate = sum(candidates) / len(candidates)
-                default_bin_size = min(max(avg_candidate, 1.0), 100000.0)
+        # Bin X / Bin Y, separately -- same as NODESQC's _computeFold.
+        # Default: the last values used (fold_bin_x/fold_bin_y), else
+        # Shots dx/2 x Shots dy/2 (NODESQC's 'auto' bin), else 25 x 25 m.
+        default_bin_x = self.foldBinX
+        default_bin_y = self.foldBinY
+        if not default_bin_x or not default_bin_y:
+            shots_layer = next((x for x in lay if x.name() == 'shots'), None)
+            shots_stats = self._layerLineStats(shots_layer, self.shotsAzimuth, self.shotsDx, self.shotsDy)
+            sdx = shots_stats.get('avg_dx') if shots_stats else None
+            sdy = shots_stats.get('avg_dy') if shots_stats else None
+            default_bin_x = default_bin_x or (min(max(sdx / 2.0, 1.0), 100000.0) if sdx else 25.0)
+            default_bin_y = default_bin_y or (min(max(sdy / 2.0, 1.0), 100000.0) if sdy else 25.0)
 
         dialog = QDialog(self)
         dialog.setWindowTitle("Fold Map")
@@ -11730,8 +12696,10 @@ class MainWindow(QMainWindow):
         form.addRow(info)
 
         # Campos numericos simples (sem sliders), para permitir o preenchimento direto.
-        bin_box, bin_edit = _numericEdit(default_bin_size, 1.0, 100000.0, 1, 'm', dialog)
-        form.addRow('Tamanho do bin:', bin_box)
+        binx_box, binx_edit = _numericEdit(default_bin_x, 0.1, 100000.0, 2, 'm', dialog)
+        form.addRow('Bin X:', binx_box)
+        biny_box, biny_edit = _numericEdit(default_bin_y, 0.1, 100000.0, 2, 'm', dialog)
+        form.addRow('Bin Y:', biny_box)
 
         min_box, min_edit = _numericEdit(0.0, 0.0, 1000000.0, 1, 'm', dialog)
         form.addRow('Offset minimo:', min_box)
@@ -11740,8 +12708,9 @@ class MainWindow(QMainWindow):
         form.addRow('Offset maximo:', max_box)
 
         hint = QLabel(
-            "O tamanho do bin e sugerido automaticamente a partir do espacamento "
-            "dos shots, mas pode ser ajustado manualmente.")
+            "Bin X e Bin Y sao independentes (como no NODESQC). Na primeira vez "
+            "sao sugeridos a partir do espacamento dos shots (dx/2 x dy/2); "
+            "depois ficam os ultimos valores usados.")
         hint.setWordWrap(True)
         form.addRow(hint)
 
@@ -11757,7 +12726,8 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            bin_size = _readNumericEdit(bin_edit, 1.0, 100000.0)
+            bin_x = _readNumericEdit(binx_edit, 0.1, 100000.0)
+            bin_y = _readNumericEdit(biny_edit, 0.1, 100000.0)
             min_offset = _readNumericEdit(min_edit, 0.0, 1000000.0)
             max_offset = _readNumericEdit(max_edit, 0.0, 1000000.0)
         except ValueError as exc:
@@ -11783,10 +12753,10 @@ class MainWindow(QMainWindow):
             # each midpoint is snapped to the NEAREST bin/grid node
             # (col, row), not floored into the cell it falls inside. The
             # bin polygon built below is centered on that node to match
-            # (xmin + col*bin_size +/- bin_size/2), not anchored at its
-            # lower-left corner as it would be with floor()/int().
-            col = int(round((mx - xmin) / bin_size))
-            row = int(round((my - ymin) / bin_size))
+            # (xmin + col*bin_x +/- bin_x/2, same in Y with bin_y), not
+            # anchored at its lower-left corner as with floor()/int().
+            col = int(round((mx - xmin) / bin_x))
+            row = int(round((my - ymin) / bin_y))
             key = (col, row)
             fold_grid[key] = fold_grid.get(key, 0) + 1
 
@@ -11806,15 +12776,16 @@ class MainWindow(QMainWindow):
             "Polygon?crs=%s&field=fold:integer" % self._crsParam(), "fold_map", "memory")
         prov = fold_layer.dataProvider()
         feats = []
-        half = bin_size / 2.0
+        half_x = bin_x / 2.0
+        half_y = bin_y / 2.0
         for (col, row), count in fold_grid.items():
             # cell centered on the (col, row) grid node itself -- see the
             # round()-based indexing above -- not anchored at its
             # lower-left corner
-            cx = xmin + col * bin_size
-            cy = ymin + row * bin_size
-            x0, x1 = cx - half, cx + half
-            y0, y1 = cy - half, cy + half
+            cx = xmin + col * bin_x
+            cy = ymin + row * bin_y
+            x0, x1 = cx - half_x, cx + half_x
+            y0, y1 = cy - half_y, cy + half_y
             ring = [QgsPointXY(x0, y0), QgsPointXY(x1, y0),
                     QgsPointXY(x1, y1), QgsPointXY(x0, y1), QgsPointXY(x0, y0)]
             geom = QgsGeometry.fromPolygonXY([ring])
@@ -11827,6 +12798,9 @@ class MainWindow(QMainWindow):
 
         self.foldLastMinOffset = min_offset
         self.foldLastMaxOffset = max_offset
+        self.foldBinX = bin_x
+        self.foldBinY = bin_y
+        self._saveParams()   # remember the bin for the next Fold Map
         self.applyFoldRenderer(fold_layer)
 
         self.replaceLayerInLay('fold_map', fold_layer)
@@ -11863,7 +12837,7 @@ class MainWindow(QMainWindow):
                 try:
                     with open(os.path.splitext(fold_save_path)[0] + '.json', 'w') as f:
                         json.dump({'min_offset': min_offset, 'max_offset': max_offset,
-                                   'bin_size': bin_size}, f, indent=2)
+                                   'bin_x': bin_x, 'bin_y': bin_y}, f, indent=2)
                 except Exception:
                     pass
             else:
@@ -11875,8 +12849,10 @@ class MainWindow(QMainWindow):
         cache_note = ("" if self.pairs_from_cache else
                      "\n\nCache CMP salvo em: %s" % self.cmp_file)
         QMessageBox.information(self, "Fold Map",
-            "Fold calculado (offset %s - %s m): %d bins, fold minimo = %d, fold maximo = %d%s%s"
-            % (min_offset, max_offset, len(fold_grid), min(fold_values), max(fold_values),
+            "Fold calculado (offset %s - %s m, bin %g x %g m): %d bins, "
+            "fold minimo = %d, fold maximo = %d%s%s"
+            % (min_offset, max_offset, bin_x, bin_y, len(fold_grid),
+               min(fold_values), max(fold_values),
                cache_note, save_note))
 
     def loadFoldRaster(self):
@@ -12869,20 +13845,15 @@ class MainWindow(QMainWindow):
             from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
             from matplotlib.figure import Figure
             import numpy as np
-        except ImportError:
+        except ImportError as e:
             QMessageBox.warning(self, "Fold Rose",
-                "A biblioteca matplotlib nao esta disponivel neste ambiente Python do QGIS.\n"
-                "Instale com: pip install matplotlib (no mesmo Python usado pelo QGIS).")
+                "Nao foi possivel carregar o matplotlib (backend Qt5) neste ambiente Python do QGIS:\n"
+                f"{e}\n\n"
+                "Fedora: sudo dnf install python3-matplotlib python3-matplotlib-qt5\n"
+                "Outros sistemas: pip install matplotlib (no mesmo Python usado pelo QGIS).")
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Fold Rose - offset %s - %s m" % (min_offset, max_offset))
-        dialog.resize(700, 700)
-        layout = QVBoxLayout(dialog)
-
         fig = Figure(figsize=(6.5, 6.5))
-        canvas = FigureCanvas(fig)
-        layout.addWidget(canvas)
 
         ax = fig.add_subplot(111, projection='polar')
         ax.set_theta_zero_location('N')
@@ -12899,8 +13870,74 @@ class MainWindow(QMainWindow):
         ax.set_title("Fold por azimute x offset (%d setores, %d aneis)"
                      % (n_sectors, n_rings), va='bottom')
 
-        dialog.setLayout(layout)
-        dialog.exec_()
+        self._showFigureWindow(fig, FigureCanvas,
+                               "Fold Rose - offset %s - %s m" % (min_offset, max_offset))
+
+    def _showFigureWindow(self, fig, FigureCanvas, title):
+        """ Show a matplotlib figure (Shooting Diagram, Fold Rose) in its
+        own window:
+        - a normal top-level window (Qt.Window with minimize/maximize/
+          close), NOT a modal QDialog -- GNOME attaches a modal dialog
+          to the main window, so its minimize/maximize buttons did
+          nothing; the main window also stays usable meanwhile;
+        - opens at 85% of the screen, with the matplotlib zoom/pan
+          toolbar;
+        - the fonts grow with the window (see _scaleFigureFonts): fixed
+          point sizes looked small once the window was enlarged. """
+        win = QDialog(self)
+        win.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
+                           Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        win.setAttribute(Qt.WA_DeleteOnClose, True)
+        win.setModal(False)
+        win.setWindowTitle(title)
+        layout = QVBoxLayout(win)
+        canvas = FigureCanvas(fig)
+        try:
+            from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+            layout.addWidget(NavigationToolbar(canvas, win))
+        except Exception:
+            pass
+        layout.addWidget(canvas)
+
+        # fonts scale with the canvas size, relative to the figure's own
+        # natural size (figsize x dpi), never below their original size
+        import matplotlib.text as mtext
+        ref_w, ref_h = fig.get_size_inches() * fig.dpi
+        tick_ids = set()
+        axes_ticks = []
+        for ax in fig.axes:
+            labels = ax.get_xticklabels() + ax.get_yticklabels()
+            tick_ids.update(id(t) for t in labels)
+            base = labels[0].get_fontsize() if labels else 10.0
+            axes_ticks.append((ax, base))
+        texts = [(t, t.get_fontsize()) for t in fig.findobj(mtext.Text)
+                 if id(t) not in tick_ids and t.get_text()]
+
+        def _scaleFigureFonts(event=None):
+            w, h = canvas.width(), canvas.height()
+            if w <= 0 or h <= 0:
+                return
+            f = max(1.0, min(w / float(ref_w), h / float(ref_h)))
+            for t, base in texts:
+                t.set_fontsize(base * f)
+            for ax, base in axes_ticks:
+                ax.tick_params(labelsize=base * f)
+        canvas.mpl_connect('resize_event', _scaleFigureFonts)
+
+        screen = self.screen().availableGeometry() if hasattr(self, 'screen') else None
+        if screen is not None and screen.width() > 0:
+            win.resize(int(screen.width() * 0.85), int(screen.height() * 0.85))
+        else:
+            win.resize(1200, 950)
+        # keep a reference while it's open (non-modal: nothing else holds it)
+        if not hasattr(self, '_figureWindows'):
+            self._figureWindows = []
+        self._figureWindows.append(win)
+        win.finished.connect(lambda *_a, w=win: self._figureWindows.remove(w)
+                             if w in self._figureWindows else None)
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _foldNodeSpacing(self):
         """ (dx, dy) of the node grid used for the theoretical fold:
@@ -13189,14 +14226,116 @@ class MainWindow(QMainWindow):
             self.applyFoldRenderer(fold_layer)
             self.map_canvas.refresh()
 
-    def updateFoldLegend(self):
-        # clear previous legend rows
-        while self.foldLegendLayout.count():
-            item = self.foldLegendLayout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+    def setFoldLegendVisible(self, visible):
+        """ Turn the fold legend on/off -- the x on the legend, the
+        right-click option on the Fold Map in ACTIVE LAYERS, and the
+        legend button (actShowFoldLegend) all go through here so they
+        stay in step. """
+        if hasattr(self, 'actShowFoldLegend'):
+            self.actShowFoldLegend.setChecked(bool(visible))
+        self.toggleFoldLegend(bool(visible))
 
+    def _foldBinOfLayer(self, layer):
+        """ (bin_x, bin_y) of a fold_map layer, read from its first cell
+        (works for a fold just computed or loaded from a .gpkg). """
+        try:
+            for f in layer.getFeatures(QgsFeatureRequest().setLimit(1)):
+                bb = f.geometry().boundingBox()
+                return bb.width(), bb.height()
+        except Exception:
+            pass
+        return None, None
+
+    def _buildFoldLegendPixmap(self):
+        """ Paint the fold legend in the style of NODESQC's
+        _buildLegendPixmap + _buildFoldInfoPixmap: title, vertical color
+        bar with a tick + value at each class limit (lowest at the
+        bottom), and below it the "Mapa de Fold" panel with the bin and
+        offset range of the fold on the map.
+        Every class gets the SAME height on the bar (the classes are not
+        evenly spaced in value -- e.g. 0-75-150-225-860 -- and a bar
+        proportional to the values squeezed the small ones together),
+        and all widths come from the font metrics, so nothing is cut or
+        overlaps whatever the screen's font scaling. """
+        ranges = self.foldRanges
+        pad, tick_gap, bar_w, close_w = 8, 5, 22, 20
+        title = "Fold Map"
+        title_font = QFont("Sans Serif", 9, QFont.Bold)
+        body_font = QFont("Sans Serif", 9)
+        title_fm = QFontMetrics(title_font)
+        body_fm = QFontMetrics(body_font)
+
+        # info rows (bin + offset), as NODESQC's _foldRasterInfoText
+        rows = []
+        fold_layer = next((x for x in lay if x.name() == 'fold_map'), None)
+        bx, by = self._foldBinOfLayer(fold_layer) if fold_layer else (None, None)
+        if bx and by:
+            rows.append("Bin: %g x %g m" % (round(bx, 2), round(by, 2)))
+        if self.foldLastMaxOffset:
+            rows.append("Offset: %g-%g m" % (self.foldLastMinOffset or 0.0, self.foldLastMaxOffset))
+
+        ticks = [ranges[0][0]] + [r[1] for r in ranges]
+        tick_texts = ["%d" % round(v) for v in ticks]
+        tick_w = max(body_fm.width(t) for t in tick_texts)
+        block_h = max(18, body_fm.height() + 4)
+        bar_h = block_h * len(ranges)
+
+        title_h = title_fm.height()
+        bar_y = pad + title_h + 8 + body_fm.ascent() // 2
+        scale_h = bar_y + bar_h + body_fm.height() // 2 + pad
+        width = max(pad + bar_w + tick_gap + tick_w + pad,
+                    pad + title_fm.width(title) + close_w)
+        info_h = 0
+        if rows:
+            width = max(width, pad + max([title_fm.width("Mapa de Fold")] +
+                                         [body_fm.width(r) for r in rows]) + pad)
+            info_h = pad + title_h + 3 + len(rows) * (body_fm.height() + 3) + pad
+        gap = 6 if rows else 0
+        height = scale_h + gap + info_h
+
+        pm = QPixmap(width, height)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        try:
+            p.setRenderHint(QPainter.TextAntialiasing)
+            bg = QColor(255, 255, 255, 225)
+            p.fillRect(0, 0, width, scale_h, bg)
+            p.setFont(title_font)
+            p.setPen(QColor(20, 20, 20))
+            p.drawText(pad, pad + title_fm.ascent(), title)
+
+            bar_x = pad
+            n = len(ranges)
+            for k, (lower, upper, color, label) in enumerate(ranges):
+                y_top = bar_y + (n - 1 - k) * block_h      # class 0 at the bottom
+                p.fillRect(bar_x, y_top, bar_w, block_h, color)
+            p.setPen(QColor(60, 60, 60))
+            p.drawRect(bar_x, bar_y, bar_w, bar_h)
+
+            p.setFont(body_font)
+            for k, text in enumerate(tick_texts):
+                y = bar_y + (n - k) * block_h               # limit k: bottom of class k
+                p.drawLine(bar_x + bar_w, y, bar_x + bar_w + 3, y)
+                p.drawText(bar_x + bar_w + tick_gap, y + body_fm.ascent() // 2 - 1, text)
+
+            if rows:
+                iy = scale_h + gap
+                p.fillRect(0, iy, width, info_h, bg)
+                y = iy + pad + title_fm.ascent()
+                p.setFont(title_font)
+                p.setPen(QColor(20, 20, 20))
+                p.drawText(pad, y, "Mapa de Fold")
+                y += title_fm.descent() + 3
+                p.setFont(body_font)
+                for r in rows:
+                    y += body_fm.ascent()
+                    p.drawText(pad, y, r)
+                    y += body_fm.descent() + 3
+        finally:
+            p.end()
+        return pm
+
+    def updateFoldLegend(self):
         # Nothing to show yet -- no "Fold map ainda nao foi calculado"
         # placeholder either: just stay hidden until there's an actual
         # fold map, same as every other layer-not-there case fixed
@@ -13204,34 +14343,35 @@ class MainWindow(QMainWindow):
         if not self.foldLegendVisible or not self.foldRanges:
             self.foldLegendWidget.hide()
             return
-
-        for lower, upper, color, label in self.foldRanges:
-            row_widget = QWidget()
-            row_widget.setStyleSheet("background: transparent;")
-            row_layout = QHBoxLayout()
-            row_layout.setContentsMargins(2, 2, 2, 2)
-            swatch = QLabel()
-            swatch.setFixedSize(20, 14)
-            swatch.setStyleSheet("background-color: %s; border: 1px solid black;" % color.name())
-            row_layout.addWidget(swatch)
-            label_widget = QLabel(label)
-            row_layout.addWidget(label_widget)
-            row_widget.setLayout(row_layout)
-            self.foldLegendLayout.addWidget(row_widget)
-
+        self.foldLegendWidget.setPixmap(self._buildFoldLegendPixmap())
         self.foldLegendWidget.adjustSize()
         self.foldLegendWidget.show()
         self.foldLegendWidget.raise_()
         self._positionFoldLegend()
 
+    def _foldLegendDragged(self, new_pos):
+        """ _DraggableLegend dragged: remember where (fraction of the
+        canvas, so it stays put when the window is resized). """
+        cw, ch = max(self.map_canvas.width(), 1), max(self.map_canvas.height(), 1)
+        self._foldLegendPos = (min(max(new_pos.x() / cw, 0.0), 1.0),
+                               min(max(new_pos.y() / ch, 0.0), 1.0))
+        self._positionFoldLegend()
+
     def _positionFoldLegend(self):
-        """ Keep the fold-map legend overlay pinned to the top-right
-        corner of the map canvas, with a small margin. """
-        if not getattr(self, 'foldLegendWidget', None):
+        """ Fold legend: where the user dragged it, else pinned to the
+        top-right corner of the map canvas, with a small margin. """
+        w = getattr(self, 'foldLegendWidget', None)
+        if not w:
+            return
+        cw, ch = self.map_canvas.width(), self.map_canvas.height()
+        pos = getattr(self, '_foldLegendPos', None)
+        if pos:
+            x = min(max(int(pos[0] * cw), 0), max(cw - w.width(), 0))
+            y = min(max(int(pos[1] * ch), 0), max(ch - w.height(), 0))
+            w.move(x, y)
             return
         margin = 10
-        x = max(self.map_canvas.width() - self.foldLegendWidget.width() - margin, 0)
-        self.foldLegendWidget.move(x, margin)
+        w.move(max(cw - w.width() - margin, 0), margin)
 
     def applyAzimuthRenderer(self, layer):
         """ Apply a graduated color-wheel renderer on the 'azimuth' field

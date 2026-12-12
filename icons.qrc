@@ -26,5 +26,9 @@
         <file alias="shot_out.png">ICONS/shot_out.png</file>
         <file alias="sail_out.png">ICONS/sail_out.png</file>
         <file alias="fold_out.png">ICONS/fold_out.png</file>
+        <file alias="operation.png">ICONS/operation.png</file>
+        <file alias="obn.png">ICONS/obn.png</file>
+        <file alias="shots_ast.png">ICONS/shots_ast.png</file>
+        <file alias="polar.png">ICONS/polar.png</file>
     </qresource>
 </RCC>

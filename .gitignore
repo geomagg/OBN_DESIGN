@@ -5,6 +5,7 @@ GPKG_in/
 GPKG_out/
 GPKG/
 RASTER/
+POLAR/
 SNAPS/
 OLD/
 *.cmp

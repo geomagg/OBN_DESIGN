@@ -1,4 +1,4 @@
-# OBN Design 1.0
+# OBN Design 1.3
 
 Aplicativo desktop em **PyQt5 + PyQGIS** para desenho e QC de aquisição sísmica OBN (Ocean Bottom Node): plotagem de nodes, shots, sail lines, polígonos de área, geração de grid de nodes, cálculo de mapas de fold, azimute e diagramas de rosa offset-azimute, geração de relatório de survey (Survey Report), e preview da disposição de linhas de tiro/navegação (Shooting Diagram).
 
@@ -11,7 +11,7 @@ Aplicativo desktop em **PyQt5 + PyQGIS** para desenho e QC de aquisição sísmi
 ## Como rodar
 
 ```bash
-./map
+./design
 ```
 ou
 ```bash
@@ -24,14 +24,15 @@ O executável `map` chama `Map.py`, que inicializa o ambiente QGIS (`app.initQgi
 
 | Arquivo | O que é |
 |---|---|
-| `map` | Script de entrada (chama `Map.py`) |
+| `design` | Script de entrada (chama `Map.py`) |
 | `Map.py` | Inicializa QGIS e abre a `MainWindow` |
 | `mapMenu.py` | Arquivo principal — toda a UI, menus, cálculos (fold, azimute, fold rose, design de nodes/shots, shooting diagram, survey report) |
 | `map_tool.py` | Ferramentas de mapa customizadas: `ConnectTool` (distância/azimute), `infoTool` (identificar feição — destaca a linha em amarelo e o ponto clicado em branco), `RectSelectTool` (seleção de área) |
 | `info_tool.py` | Versão antiga/duplicada do `infoTool` — não é usada (o app importa de `map_tool.py`); pode ser removida |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados: TODOS os ícones da toolbar/menus ficam listados em `icons.qrc` e são acessados como `:/icons/<nome>.png`. Depois de adicionar ou trocar um PNG, listar no `icons.qrc` e rodar `./icon.sh` (`pyrcc5 icons.qrc -o icons.py`) |
 | `map.spec` | Spec do PyInstaller, se for gerar um executável empacotado |
-| `gisis_logo.png` | Logo da GISIS — usado como ícone da janela/taskbar, como overlay no canto **inferior esquerdo** do canvas do mapa (reposicionado automaticamente ao redimensionar a janela ou abrir/fechar a legenda de fold/azimuth), e embutido automaticamente (base64) no cabeçalho do Survey Report; tudo condicional a esse arquivo existir na pasta do app |
+| `ICONS/logo.png` | Logo (hoje o da PRIO; troque o arquivo para mudar) — usado como overlay no canto **inferior esquerdo** do canvas do mapa (reposicionado automaticamente ao redimensionar a janela ou abrir/fechar a legenda de fold/azimuth), no Shooting Diagram e embutido automaticamente (base64) no cabeçalho do Survey Report. Pode ser trocado por projeto pela chave `"logo"` do JSON (caminho absoluto ou relativo à pasta do programa). Sem ele, usa `ICONS/gisis_logo.png` |
+| `ICONS/logo_icon.png` | Ícone quadrado da janela e do lançador `.desktop` (barra de tarefas do GNOME). Pode ser trocado por projeto pela chave `"icon"` do JSON; o programa atualiza o `Icon=` do lançador, e a mudança aparece na próxima abertura |
 | `colorbar.png` | Ícone (gradiente jet) usado nos botões de escala de cor/legenda do Fold Map (Layer Preferences e toolbar) |
 | `nodes.txt`, `shots.txt`, `sail.txt`, `grid.txt`, `pol2.txt`, `polshot.txt`/`pol3.txt` | Arquivos de dados (ver formato abaixo) |
 | `cmp_cache.cmp` | Cache binário dos pares fonte-receptor (gerado automaticamente, ver seção Arquivo CMP) |
@@ -67,17 +68,17 @@ Recarregar qualquer camada (nodes, shots, sail, grid, polígonos) **substitui** 
   - **Gerar Shots (grid no Polígono)** — mesma lógica dentro do polígono `polshot` (ou do **Halo**, se configurado), com suporte a 1 (sem flip-flop), 2 (flip-flop), 3 (flip-flap-flop), 4 ou 6 fontes. **As Sail Lines são calculadas e salvas junto, automaticamente**, a partir dos shots reais já gerados (sem pergunta extra): espaçamento entre sail lines = nº de fontes × espaçamento entre linhas de tiro, cada sail line centrada no seu grupo de linhas de fonte, espaçamento entre pontos na linha = "pop" (intervalo de tiro / nº de fontes). Roda inteiramente **em segundo plano** (QThread) — o programa não trava, uma barra de progresso na barra de status acompanha cada etapa (grid, salvar shots.txt, sail lines, salvar sail.txt, carregar as camadas) — e **nem shots nem sail são exibidos automaticamente no mapa** ao terminar: marque o checkbox correspondente em `View` quando quiser vê-los (já ficam carregados e utilizáveis em Edit/CMP/Survey Report antes disso).
   - **Shooting Diagram (Disposição de linhas)** — abre uma janela com um diagrama (matplotlib) das camadas `nodes` e `shots` **já carregadas** (e `sail`, se também estiver carregada), em coordenadas reais — não pede nenhum parâmetro. O item só fica habilitado quando nodes e shots estiverem ambos carregados. As linhas de tiro (agrupadas pelo atributo `L` dos shots) aparecem numa gradação de vermelho a verde, ordenadas pela posição X média de cada linha; os pops (pontos de tiro) têm a mesma cor da sua linha; os nodes aparecem como pontos cinza pequenos, só de contexto; e a linha de navegação (sail), se carregada, aparece em azul com um triângulo marcando o navio. Se as sail lines ainda não tiverem sido geradas, o diagrama mostra normalmente, só sem a camada azul.
 - **Computations**:
-  - **Fold Map** — mapa de fold (cobertura CMP) por bin, com faixa de offset configurável. Mostra barra de progresso durante o cálculo, inclusive ao reaproveitar um `cmp_cache.cmp` já existente (levantamentos grandes podem levar um tempo pra ler o cache inteiro). A legenda de cores aparece automaticamente ao terminar
+  - **Fold Map** — mapa de fold (cobertura CMP) por bin, com faixa de offset configurável e **Bin X / Bin Y independentes** (mesmo cálculo do NODESQC; sugeridos como dx/2 × dy/2 dos shots na primeira vez, depois ficam os últimos valores usados, gravados em `fold_bin_x`/`fold_bin_y`). Mostra barra de progresso durante o cálculo, inclusive ao reaproveitar um `cmp_cache.cmp` já existente (levantamentos grandes podem levar um tempo pra ler o cache inteiro). A legenda de cores aparece automaticamente ao terminar
   - **Azimuth Map** — azimute médio (circular) por bin
   - **Fold Rose (Azimute)** — diagrama polar offset × azimute (requer matplotlib)
-  - **Survey Report (PDF)** (`Ctrl+R`, também na toolbar) — relatório com estatísticas de linhas por camada (nodes/shots/sail), calculadas por agrupamento geométrico dos pontos (não pelo atributo `l` do arquivo): número de linhas, densidade, mínimo/máximo de elementos por linha, e a **direção (azimute)** da linha de tiro (shots) e da linha de receptores (nodes) -- "informado" quando foi digitado ao carregar a camada (ou é conhecido exatamente de uma camada gerada pelo Design), "estimado" quando calculado geometricamente a partir dos pontos. A seção de shots também mostra o **número de fontes** (flip-flop/flip-flap-flop) usado: o valor informado/gerado para a camada carregada, ou o padrão de Design (Computations) quando esse valor não é conhecido. Exibido em janela (com opção de exportar como PDF) e inclui o logo da GISIS no cabeçalho, quando `gisis_logo.png` está disponível. Algumas estatísticas exigem que o azimute da camada tenha sido informado ao carregá-la.
+  - **Survey Report (PDF)** (`Ctrl+R`, também na toolbar) — relatório com estatísticas de linhas por camada (nodes/shots/sail), calculadas por agrupamento geométrico dos pontos (não pelo atributo `l` do arquivo): número de linhas, densidade, mínimo/máximo de elementos por linha, e a **direção (azimute)** da linha de tiro (shots) e da linha de receptores (nodes) -- "informado" quando foi digitado ao carregar a camada (ou é conhecido exatamente de uma camada gerada pelo Design), "estimado" quando calculado geometricamente a partir dos pontos. A seção de shots também mostra o **número de fontes** (flip-flop/flip-flap-flop) usado: o valor informado/gerado para a camada carregada, ou o padrão de Design (Computations) quando esse valor não é conhecido. Exibido em janela (com opção de exportar como PDF) e inclui o logo (`ICONS/logo.png`, ou o da chave `"logo"` do JSON) no cabeçalho. Algumas estatísticas exigem que o azimute da camada tenha sido informado ao carregá-la.
   - **Arquivo CMP** — gera/salva/carrega manualmente o cache binário de pares fonte-receptor (ver seção própria abaixo)
 
 ## Toolbar
 
 - Pan, Zoom in/out/full extent
 - **Connect** — clique em dois pontos, mostra distância (km) e azimute entre eles
-- **Select Area** — arraste um retângulo no mapa; um combo ao lado do botão escolhe **qual camada** é reportada: **Nodes**/**Shots** (contagem de pontos dentro do retângulo) ou **Fold Map** (número de bins e fold mínimo/máximo/médio na área)
+- **Select Area** — selecione uma área no mapa: **botão direito no botão** escolhe **Retângulo** (arrastar), **Círculo** (centro + raio) ou **Polígono** desenhado (cliques nos vértices; botão direito/duplo clique/Enter fecha, Backspace desfaz, Esc cancela) — a escolha fica em `area_select_mode` no JSON; mostra também a área selecionada (km²); um combo ao lado do botão escolhe **qual camada** é reportada: **Nodes**/**Shots** (contagem de pontos dentro do retângulo) ou **Fold Map** (número de bins e fold mínimo/máximo/médio na área)
 - **Info tool** — clique numa feição pra ver seus atributos (linha/estação, X/Y); ao identificar, destaca no mapa a linha inteira em **amarelo** e o node/shot clicado em **branco**
 - **Select** / **Deselect** / **Undo** — ferramentas de edição (ver seção do menu Edit no manual embutido, `Help > Manual / Help`); a forma de seleção (Point/Rectangle/Circle) escolhida no diálogo do Select fica gravada como padrão para a próxima vez
 - **Layer Order** — mesmo botão de `View > Layer Order...` (`Ctrl+Shift+L`), reordenar/mostrar-esconder/descarregar camadas
