@@ -1,0 +1,40 @@
+<section id="blending" data-transition="fade" style="background:#F7F8F6;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:96px 128px 160px;display:flex;flex-direction:column;gap:28px">
+<p style="font-size:24px;font-weight:600;color:#C2611A;letter-spacing:2px;text-transform:uppercase">Source configuration</p>
+<h2 style="font-size:64px;font-weight:600;line-height:1.1;color:#14213D">Blending time vs. number of sources</h2>
+<p style="position:absolute;left:128px;top:262px;width:1100px;font-size:26px;color:#4A5568">Blending time (s) = time between consecutive shots (pop) at 4.5 kn</p>
+<svg aria-label="Bar chart of blending time in seconds against number of sources: 2 sources 10.8 s, 3 sources 7.2 s, 4 sources 5.4 s, 5 sources 4.3 s, 6 sources 3.6 s" width="1100" height="560" viewBox="0 0 1100 560" style="position:absolute;left:128px;top:300px;width:1100px;height:560px">
+<rect x="75" y="84" width="110" height="396" fill="#14213D"/>
+<rect x="285" y="216" width="110" height="264" fill="#3E7CB8"/>
+<rect x="495" y="282" width="110" height="198" fill="#3E7CB8"/>
+<rect x="705" y="321.6" width="110" height="158.4" fill="#3E7CB8"/>
+<rect x="915" y="348" width="110" height="132" fill="#C2611A"/>
+<line x1="30" y1="480" x2="1070" y2="480" stroke="#4A5568" stroke-width="3"/>
+</svg>
+<p style="position:absolute;left:198px;top:342px;width:120px;font-size:30px;font-weight:700;text-align:center;color:#14213D">10.8 s</p>
+<p style="position:absolute;left:408px;top:474px;width:120px;font-size:30px;font-weight:700;text-align:center;color:#2F6299">7.2 s</p>
+<p style="position:absolute;left:618px;top:540px;width:120px;font-size:30px;font-weight:700;text-align:center;color:#2F6299">5.4 s</p>
+<p style="position:absolute;left:828px;top:579px;width:120px;font-size:30px;font-weight:700;text-align:center;color:#2F6299">4.3 s</p>
+<p style="position:absolute;left:1038px;top:606px;width:120px;font-size:30px;font-weight:700;text-align:center;color:#C2611A">3.6 s</p>
+<p style="position:absolute;left:178px;top:792px;width:160px;font-size:24px;line-height:1.3;text-align:center;color:#14213D"><b>2 sources</b><br>pop 25.0 m</p>
+<p style="position:absolute;left:388px;top:792px;width:160px;font-size:24px;line-height:1.3;text-align:center;color:#14213D"><b>3 sources</b><br>pop 16.7 m</p>
+<p style="position:absolute;left:598px;top:792px;width:160px;font-size:24px;line-height:1.3;text-align:center;color:#14213D"><b>4 sources</b><br>pop 12.5 m</p>
+<p style="position:absolute;left:808px;top:792px;width:160px;font-size:24px;line-height:1.3;text-align:center;color:#14213D"><b>5 sources</b><br>pop 10.0 m</p>
+<p style="position:absolute;left:1018px;top:792px;width:160px;font-size:24px;line-height:1.3;text-align:center;color:#14213D"><b>6 sources</b><br>pop 8.3 m</p>
+<div style="position:absolute;left:1300px;top:262px;width:492px;display:flex;flex-direction:column;gap:20px">
+<div style="display:flex;flex-direction:column;gap:6px;background:#14213D;border-radius:12px;padding:24px 28px">
+<p style="font-size:24px;color:#BFD0E6">Blending time · 2 → 6 sources</p>
+<p style="font-size:56px;font-weight:700;line-height:1.1;color:#F7F8F6">10.8 → 3.6 s</p>
+<p style="font-size:26px;color:#F2B57C">−67 %</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px;background:#FFFFFF;border:1px solid #D5DAE1;border-radius:12px;padding:24px 28px">
+<p style="font-size:26px;font-weight:600;color:#14213D">How it is computed</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">pop = 50 m / number of sources<br>blending time = pop / 2.31 m/s (4.5 kn)</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px;background:#FFFFFF;border:1px solid #D5DAE1;border-radius:12px;padding:24px 28px">
+<p style="font-size:26px;font-weight:600;color:#14213D">Trade-off</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Fewer days at sea, but shots fire closer in time: more overlap between records to separate in processing.</p>
+</div>
+</div>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#4A5568">Shot grid 50 m × 50 m · source vessel 4.5 kn · flip-flop firing across the sources</p>
+<aside>Blending time is the interval between consecutive shots of the vessel: the pop (50 m divided by the number of sources) divided by the vessel speed. Going from 2 to 6 sources cuts it from 10.8 s to 3.6 s, so consecutive records overlap more and deblending becomes more important.</aside>
+</section>
