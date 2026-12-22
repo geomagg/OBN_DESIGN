@@ -32,6 +32,7 @@ from map_tool import PointPickTool
 from map_tool import MoveSelectionTool
 from map_tool import CircleSelectTool
 from map_tool import PolygonDrawTool
+from assistente_claude import AssistenteClaude, localizarClaude
 import math
 import re
 import bisect
@@ -5291,6 +5292,18 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.actionTakeSnapshot)
         self.toolbar.addAction(self.actionManageSnapshots)
 
+        # Claude -- conversa com o Claude Code desta maquina sobre o
+        # desenho aberto (assistente_claude.py). So aparece se o Claude
+        # Code estiver instalado.
+        self.claudeExe = localizarClaude()
+        self.janelaClaude = None
+        if self.claudeExe:
+            self.actionClaude = QAction('Claude', self)
+            self.actionClaude.setStatusTip('Pedir ao Claude uma tarefa sobre o desenho aberto')
+            self.actionClaude.triggered.connect(self.abrirClaude)
+            self.toolbar.addAction(self.actionClaude)
+            self._iconeBotaoClaude()
+
         # Exit -- a separator sets it visually apart from the Calculate
         # Nodes/Shots/Shooting Diagram/Fold Map/Survey Report shortcuts,
         # but it stays in the same toolbar (past the expanding spacer
@@ -5389,6 +5402,111 @@ class MainWindow(QMainWindow):
             print("Falha ao reprojetar camada '{}' para o CRS do projeto: {}".format(
                 layer.name() if layer else "?", exc))
             return layer
+
+    # ------------------------------------------------------------------
+    # Claude (assistente_claude.py)
+    # ------------------------------------------------------------------
+    def _iconeBotaoClaude(self):
+        """ O botao Claude mostra o icone do cliente do projeto aberto
+        (o "icon" do JSON, ou o logo se nao houver icone -- ver
+        _applyLogoSettings); sem nenhum dos dois, ICONS/assistente.png.
+        Chamado ao criar o botao e a cada projeto aberto. """
+        act = getattr(self, 'actionClaude', None)
+        if act is None:
+            return
+        icone = getattr(self, 'iconeProjeto', None)
+        if not icone or not os.path.isfile(icone):
+            icone = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                 'ICONS', 'assistente.png')
+        act.setIcon(QIcon(icone))
+
+    def abrirClaude(self):
+        """ Botao Claude: abre (ou traz para frente) a janela de conversa. """
+        if self.janelaClaude is None:
+            self.janelaClaude = AssistenteClaude(self, self.claudeExe,
+                                                 self._contextoClaude,
+                                                 self._camadasDoClaude)
+        self.janelaClaude.show()
+        self.janelaClaude.raise_()
+        self.janelaClaude.activateWindow()
+
+    def _contextoClaude(self):
+        """ Desenho aberto, em texto, para acompanhar cada pedido. """
+        app = os.path.dirname(os.path.realpath(__file__))
+        pasta = self.output_dir
+        if not pasta or not os.path.isdir(pasta) or os.path.realpath(pasta) == app:
+            pasta = os.path.expanduser('~/OBN_DESIGN_CLAUDE')
+            os.makedirs(pasta, exist_ok=True)
+        r = self.map_canvas.extent()
+        linhas = [
+            "Projeto (JSON com os parametros do desenho): %s"
+            % (self.currentProjectPath or 'nenhum aberto; parametros em %s' % self._paramsFilePath()),
+            "Input directory: %s" % self.input_dir,
+            "Output directory: %s" % self.output_dir,
+            "CRS do projeto: %s" % self.projectCRS,
+            "Area visivel: x %.0f-%.0f, y %.0f-%.0f"
+            % (r.xMinimum(), r.xMaximum(), r.yMinimum(), r.yMaximum()),
+            "Camadas no mapa (nome, arquivo de origem, feicoes, selecionadas):"]
+        for x in list(lay):
+            try:
+                origem = (getattr(self, 'layerSourceFile', {}) or {}).get(x.name()) or x.source()
+                if not isinstance(x, QgsVectorLayer):
+                    linhas.append("  %s | %s | raster" % (x.name(), origem))
+                    continue
+                nsel = x.selectedFeatureCount()
+                linhas.append("  %s | %s | %d | %d" % (x.name(), origem, x.featureCount(), nsel))
+                campos = [f.name() for f in x.fields()]
+                for i, f in enumerate(x.getSelectedFeatures()):
+                    if i == 20:
+                        linhas.append("    (... %d selecionadas)" % nsel)
+                        break
+                    g = f.geometry()
+                    pos = ''
+                    if g is not None and not g.isNull():
+                        c = g.centroid().asPoint()
+                        pos = '(%.1f, %.1f) ' % (c.x(), c.y())
+                    linhas.append("    %s%s" % (pos, dict(zip(campos, f.attributes()))))
+            except Exception:
+                pass
+        leitura = []
+        for d in (self.input_dir,
+                  os.path.dirname(self.currentProjectPath) if self.currentProjectPath else None):
+            if d and os.path.isdir(d) and os.path.realpath(d) != app and d not in leitura:
+                leitura.append(d)
+        return {'pasta': pasta, 'app': app, 'crs': self.projectCRS,
+                'texto': "\n".join(linhas), 'leitura': leitura}
+
+    def _camadasDoClaude(self, arquivos):
+        """ Poe no mapa os vetores que o Claude gravou: uma camada por
+        arquivo (ou por tabela de um GPKG com varias), chave
+        'claude:<nome>', no topo do Layer Order, reprojetada para o CRS
+        do projeto por replaceLayerInLay. Recarregar o mesmo arquivo
+        substitui a camada. """
+        for arq in arquivos:
+            base = os.path.splitext(os.path.basename(arq))[0]
+            fontes = [(arq, base)]
+            if arq.lower().endswith('.gpkg'):
+                try:
+                    con = sqlite3.connect(arq)
+                    tabs = [r[0] for r in con.execute(
+                        "SELECT table_name FROM gpkg_contents WHERE data_type='features'")]
+                    con.close()
+                except Exception:
+                    tabs = []
+                if len(tabs) > 1:
+                    fontes = [("%s|layername=%s" % (arq, tb), "%s_%s" % (base, tb)) for tb in tabs]
+            for fonte, nome in fontes:
+                chave = 'claude:' + nome
+                camada = QgsVectorLayer(fonte, chave, 'ogr')
+                if not camada.isValid():
+                    continue
+                self.replaceLayerInLay(chave, camada)
+                lay[-1].setName(chave)
+                LAYER_ORDER_LABELS[chave] = 'Claude - ' + nome
+                if chave in self.layerOrder:
+                    self.layerOrder.remove(chave)
+                self.layerOrder.insert(0, chave)
+        self.showVisibleMapLayers()
 
     def replaceLayerInLay(self, name, new_layer):
         """Remove the previous layer and add the incoming vector layer.
@@ -5758,6 +5876,13 @@ class MainWindow(QMainWindow):
      else:
        if self.actShowAzimuthLayer.isChecked():
          self.actShowAzimuthLayer.setChecked(False)
+
+     # Camadas gravadas pelo Claude (chave 'claude:<arquivo>'): sem
+     # item no menu View; ficam visiveis ate serem apagadas no Layer
+     # Order, e usam o estilo padrao do QGIS.
+     for x in lay:
+       if x.name().startswith('claude:'):
+         styled[x.name()] = x
 
      # Assemble lay1 following self.layerOrder (topmost key first -- see
      # View > Layer Order...); fall back to the default order for any
@@ -8756,6 +8881,8 @@ class MainWindow(QMainWindow):
         if icon:
             self.setWindowIcon(QIcon(icon))
             self._syncDesktopIcon(icon)
+        self.iconeProjeto = icon or None
+        self._iconeBotaoClaude()
         self._refreshLogoOverlay()
 
     def _syncDesktopIcon(self, icon):

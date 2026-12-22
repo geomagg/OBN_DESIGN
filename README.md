@@ -27,6 +27,7 @@ O executável `map` chama `Map.py`, que inicializa o ambiente QGIS (`app.initQgi
 | `design` | Script de entrada (chama `Map.py`) |
 | `Map.py` | Inicializa QGIS e abre a `MainWindow` |
 | `mapMenu.py` | Arquivo principal — toda a UI, menus, cálculos (fold, azimute, fold rose, design de nodes/shots, shooting diagram, survey report) |
+| `assistente_claude.py` | Janela do assistente Claude (botão **Claude** da toolbar) — ver "Assistente Claude" abaixo |
 | `map_tool.py` | Ferramentas de mapa customizadas: `ConnectTool` (distância/azimute), `infoTool` (identificar feição — destaca a linha em amarelo e o ponto clicado em branco), `RectSelectTool` (seleção de área) |
 | `info_tool.py` | Versão antiga/duplicada do `infoTool` — não é usada (o app importa de `map_tool.py`); pode ser removida |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados: TODOS os ícones da toolbar/menus ficam listados em `icons.qrc` e são acessados como `:/icons/<nome>.png`. Depois de adicionar ou trocar um PNG, listar no `icons.qrc` e rodar `./icon.sh` (`pyrcc5 icons.qrc -o icons.py`) |
@@ -83,6 +84,27 @@ Recarregar qualquer camada (nodes, shots, sail, grid, polígonos) **substitui** 
 - **Select** / **Deselect** / **Undo** — ferramentas de edição (ver seção do menu Edit no manual embutido, `Help > Manual / Help`); a forma de seleção (Point/Rectangle/Circle) escolhida no diálogo do Select fica gravada como padrão para a próxima vez
 - **Layer Order** — mesmo botão de `View > Layer Order...` (`Ctrl+Shift+L`), reordenar/mostrar-esconder/descarregar camadas
 - À direita: **Calculate Nodes** / **Calculate Shots** / **Shooting Diagram** / **Fold Map** / **Survey Report** (`Ctrl+R`) — atalhos de um clique para as ações equivalentes de Design/Computations, mais um botão extra ao lado de **Fold Map** que liga/desliga a legenda de cores do fold (atalho `Ctrl+Shift+B`)
+
+## Assistente Claude (botão na toolbar)
+
+O botão **Claude** (círculo azul com estrela, depois dos snapshots) abre uma
+janela de conversa. O pedido é enviado ao **Claude Code** instalado na
+máquina (`claude --print`, com o login de quem roda o app, sem chave de API),
+junto com o desenho aberto: JSON do projeto, Input/Output directory, CRS,
+área visível e camadas no mapa, com os atributos das feições selecionadas
+(até 20 por camada). Ctrl+Enter envia.
+
+- **Pasta de trabalho:** o Output directory (ou `~/OBN_DESIGN_CLAUDE` se não
+  houver). O Claude também lê o Input directory e o código/README do app.
+- **Mapa:** os vetores (`.gpkg`, `.shp`, `.geojson`) que o Claude gravar em
+  `<Output directory>/CLAUDE/` entram no mapa no fim do pedido, como camadas
+  `claude:<arquivo>` no topo do Layer Order (reprojetadas para o CRS do
+  projeto). Para tirar, use Delete no Layer Order.
+- **Conversa:** os pedidos seguintes continuam a mesma conversa; **Nova
+  conversa** recomeça e **Parar** interrompe.
+- **Pode executar comandos:** ligado, o Claude roda comandos (python, gdal...);
+  desligado, só lê e grava arquivos.
+- Sem o Claude Code instalado, o botão não aparece.
 
 ## Barra de status
 
