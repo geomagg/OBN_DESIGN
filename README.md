@@ -133,3 +133,9 @@ Fold Map, Azimuth Map e Fold Rose compartilham a mesma busca espacial (pares fon
 - O Shooting Diagram plota as camadas `nodes`/`shots`/`sail` já carregadas, em coordenadas reais de mapa — não é mais uma prévia esquemática/paramétrica.
 - Gerar Nodes/Shots usa um "geometry engine" preparado do GEOS pra testar quais pontos caem dentro do polígono, reaproveitado para todos os pontos candidatos (bem mais rápido que testar cada ponto contra o polígono do zero), e processa eventos do Qt periodicamente durante o cálculo para a interface não travar em grids grandes; se o engine preparado não estiver disponível nessa instalação do QGIS, cai automaticamente no método antigo (mais lento, mas com o mesmo resultado).
 - A lentidão ao selecionar (retângulo/círculo/clique) em camadas grandes (shots, 100k+ pontos) na aba Edit não vinha do `QgsFeatureRequest.setFilterRect` nem do índice espacial declarado na URI (`spatialIndex=yes`) — na prática, com o provider `delimitedtext`, isso ainda custava ~O(total de features). A correção foi construir um `QgsSpatialIndex` próprio (R-tree em memória, ver nota acima) por cima da camada. Outras duas otimizações menores no mesmo processo: os `QgsRubberBand.addPoint()` da prévia de seleção passaram a usar `doUpdate=False` em todos os pontos menos o último (evita um repaint por ponto), e um Point Cluster renderer chegou a ser testado para os shots, mas foi revertido — não reduzia o tempo de leitura/plotagem (só o número de símbolos desenhados) e trocava a estrela por bolotas coloridas. O símbolo de shots continua sendo uma estrela.
+
+## Licença
+
+MIT — ver [`LICENSE`](LICENSE). Copyright (c) 2026 Marcos Antonio Gallotti Guimarães.
+Uso livre, inclusive comercial, com modificação e redistribuição, desde que o aviso de
+copyright e a licença acompanhem as cópias. Sem garantia.
