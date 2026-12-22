@@ -610,7 +610,10 @@ obstrucoes), e <i>GPKG_out</i>, onde o programa grava o que ele mesmo
 <b>gera</b> em <i>Design</i> (nodes.gpkg, shots.gpkg, sail.gpkg). O
 submenu <i>GeoPackage (input - GPKG_in)</i> e o raster de batimetria ja
 abrem em GPKG_in; o submenu <i>Design output (GPKG_out)</i> carrega as
-camadas geradas (todas de uma vez, ou uma a uma). Na janela <i>Layer
+camadas geradas (todas de uma vez, ou uma a uma), e o seu ultimo item,
+<i>Manage GPKG_out...</i>, lista tudo o que esta em GPKG_out (subpastas
+de cada projeto e o cache CMP incluidos) e apaga os arquivos
+selecionados, descarregando antes do mapa as camadas que vem deles. Na janela <i>Layer
 Order</i>, cada camada mostra de onde veio: <i>[GPKG_in]</i> ou
 <i>[GPKG_out]</i>. Projetos antigos que ainda tem a pasta <i>GPKG</i>
 continuam carregando dela enquanto nao houver o arquivo em GPKG_out.</p>
@@ -4196,6 +4199,11 @@ class MainWindow(QMainWindow):
             _act.triggered.connect(
                 lambda checked=False, k=_key, l=_label: self.loadDesignLayerFromGpkg(k, l))
             outMenu.addAction(_act)
+        outMenu.addSeparator()
+        manageGpkgOutAct = QAction('Manage GPKG_out...', self)
+        manageGpkgOutAct.setStatusTip('Apagar arquivos gerados em GPKG_out (GeoPackages, cache CMP...)')
+        manageGpkgOutAct.triggered.connect(self.manageGpkgOut)
+        outMenu.addAction(manageGpkgOutAct)
         layerMenu.addMenu(outMenu)
 
         readAct.triggered.connect(self.ogrNodesInput)
@@ -6928,14 +6936,15 @@ class MainWindow(QMainWindow):
 
         # logo/icon of this project (see _applyLogoSettings); a JSON
         # without them keeps the defaults
+        # (always re-applied: even with no "logo"/"icon" keys, the images
+        # in this project's working folder are looked up)
         logo = params.get('logo')
         icon = params.get('icon')
-        if (isinstance(logo, str) and logo.strip()) or (isinstance(icon, str) and icon.strip()):
-            if isinstance(logo, str) and logo.strip():
-                self.logoSetting = logo.strip()
-            if isinstance(icon, str) and icon.strip():
-                self.iconSetting = icon.strip()
-            self._applyLogoSettings()
+        if isinstance(logo, str) and logo.strip():
+            self.logoSetting = logo.strip()
+        if isinstance(icon, str) and icon.strip():
+            self.iconSetting = icon.strip()
+        self._applyLogoSettings()
 
         # 'snaps_dir' (if present in an older/other saved params file) is
         # intentionally NOT read back here -- see the note on
@@ -7643,6 +7652,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Save Project", "Could not save project (%s): %s" % (path, str(e)))
             return
         self.currentProjectPath = path
+        self._applyLogoSettings()   # images of the new project folder
         self._updateProjectNameLabel()
         self._saveParams()   # remember it as the project to reopen at startup
         QMessageBox.information(self, "Save Project", "Project saved to:\n%s" % path)
@@ -7723,6 +7733,7 @@ class MainWindow(QMainWindow):
         # _resolveShotsGeometry.
         self._projectOpened = True
         self.currentProjectPath = path
+        self._applyLogoSettings()   # now that the project folder is known
         self._updateProjectNameLabel()
         self._updateCrsLabel()
 
@@ -8867,16 +8878,25 @@ class MainWindow(QMainWindow):
         icon in the taskbar, so its Icon= line is updated -- visible
         from the next time the app is opened). A file that doesn't
         exist is reported in the terminal and the default is used. """
-        logo = _resolveAppFile(self.logoSetting)
-        if self.logoSetting and not logo:
-            print("[logo] arquivo do JSON nao encontrado: %s (usando o padrao)" % self.logoSetting)
+        # Each project belongs to a client: images in the project's own
+        # working folder (see _workDirLogoIcon) win over the app's
+        # defaults in ICONS/; an explicit non-default path in the JSON
+        # still wins over both.
+        wd_logo, wd_icon = self._workDirLogoIcon()
+        logo_set = self.logoSetting if self.logoSetting not in (LOGO_FILENAMES[0], '') else None
+        icon_set = self.iconSetting if self.iconSetting not in (ICON_FILENAME, '') else None
+
+        logo = _resolveAppFile(logo_set) if logo_set else None
+        if logo_set and not logo:
+            print("[logo] arquivo do JSON nao encontrado: %s" % logo_set)
+        logo = logo or wd_logo or _resolveAppFile(self.logoSetting)
         _setLogoFile(logo)
         self.logo_path = _logoFilePath() or ''
 
-        icon = _resolveAppFile(self.iconSetting)
-        if self.iconSetting and not icon:
-            print("[icon] arquivo do JSON nao encontrado: %s (usando o padrao)" % self.iconSetting)
-            icon = _resolveAppFile(ICON_FILENAME)
+        icon = _resolveAppFile(icon_set) if icon_set else None
+        if icon_set and not icon:
+            print("[icon] arquivo do JSON nao encontrado: %s" % icon_set)
+        icon = icon or wd_icon or _resolveAppFile(ICON_FILENAME)
         icon = icon or self.logo_path
         if icon:
             self.setWindowIcon(QIcon(icon))
@@ -8884,6 +8904,44 @@ class MainWindow(QMainWindow):
         self.iconeProjeto = icon or None
         self._iconeBotaoClaude()
         self._refreshLogoOverlay()
+
+    def _workDirLogoIcon(self):
+        """ (logo, icon) found in the project's working folder -- the
+        folder of the open project's .json, then output_dir, then
+        input_dir (top level only). Icon: an image whose name contains
+        "icon" (e.g. UFF_icon.png); logo: an image whose name contains
+        "logo", or else the only other image there (e.g. UFF.png).
+        None for what isn't found. """
+        exts = ('.png', '.jpg', '.jpeg', '.svg')
+        dirs = []
+        if getattr(self, 'currentProjectPath', None):
+            dirs.append(os.path.dirname(self.currentProjectPath))
+        dirs += [getattr(self, 'output_dir', None), getattr(self, 'input_dir', None)]
+        app_dir = os.path.dirname(os.path.realpath(__file__))
+        logo = icon = None
+        seen = set()
+        for d in dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            d = os.path.realpath(d)
+            if d in seen or d == app_dir:
+                continue
+            seen.add(d)
+            try:
+                imgs = sorted(f for f in os.listdir(d)
+                              if f.lower().endswith(exts) and os.path.isfile(os.path.join(d, f)))
+            except OSError:
+                continue
+            icons = [f for f in imgs if 'icon' in f.lower()]
+            others = [f for f in imgs if 'icon' not in f.lower()]
+            logos = [f for f in others if 'logo' in f.lower()] or (others if len(others) == 1 else [])
+            if icon is None and icons:
+                icon = os.path.join(d, icons[0])
+            if logo is None and logos:
+                logo = os.path.join(d, logos[0])
+            if logo and icon:
+                break
+        return logo, icon
 
     def _syncDesktopIcon(self, icon):
         """ Point the Icon= line of this app's .desktop launcher
@@ -13099,6 +13157,140 @@ class MainWindow(QMainWindow):
         if ok:
             self.statusbar.showMessage("Fold Map carregado de %s" % path, 6000)
 
+    def manageGpkgOut(self):
+        """ Layers > Design output (GPKG_out) > Manage GPKG_out... --
+        lists every file under output_dir/GPKG_out (subfolders per
+        project included: GeoPackages, cmp_cache.cmp...) with size and
+        date, and deletes the selected ones after a confirmation. A file
+        that is loaded on the map has its layer unloaded first (same as
+        Layer Order > Delete); a deleted CMP cache in use is dropped
+        (self.cmp_file = None). GeoPackage -wal/-shm/-journal leftovers
+        go too, and subfolders left empty are removed. """
+        title = "Manage GPKG_out"
+        root = self._gpkgDir()
+        files = []
+        for d, _subs, names in os.walk(root):
+            for n in names:
+                if n.endswith(('-wal', '-shm', '-journal')):
+                    continue
+                files.append(os.path.join(d, n))
+        files.sort(key=lambda f: os.path.relpath(f, root).lower())
+        if not files:
+            QMessageBox.information(self, title, "Nenhum arquivo em:\n%s" % root)
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(640, 420)
+        vbox = QVBoxLayout(dlg)
+        vbox.addWidget(QLabel(
+            "Arquivos gerados em (output_dir/GPKG_out):\n%s\n\n"
+            "Selecione um ou mais e clique em Delete para apaga-los do disco. "
+            "Camadas carregadas no mapa a partir deles sao descarregadas antes." % root))
+        listWidget = QListWidget(dlg)
+        listWidget.setSelectionMode(QAbstractItemView.ExtendedSelection)
+
+        def _fill():
+            listWidget.clear()
+            total = 0
+            for f in files:
+                try:
+                    size = os.path.getsize(f)
+                    total += size
+                    mtime = QDateTime.fromSecsSinceEpoch(int(os.path.getmtime(f))).toString(
+                        "yyyy-MM-dd HH:mm")
+                    label = "%s  (%.1f MB, %s)" % (os.path.relpath(f, root), size / 1048576.0, mtime)
+                except OSError:
+                    label = os.path.relpath(f, root)
+                it = QListWidgetItem(label)
+                it.setData(Qt.UserRole, f)
+                listWidget.addItem(it)
+            totalLabel.setText("%d arquivo(s), %.1f MB no total" % (len(files), total / 1048576.0))
+
+        totalLabel = QLabel()
+        vbox.addWidget(listWidget)
+        vbox.addWidget(totalLabel)
+        _fill()
+
+        def _loadedKeysFor(path):
+            real = os.path.realpath(path)
+            keys = []
+            for key, src in list((getattr(self, 'layerSourceFile', {}) or {}).items()):
+                if src and os.path.realpath(src) == real:
+                    keys.append(key)
+            for x in list(lay):
+                try:
+                    s = str(x.source()).split('|')[0].split('?')[0]
+                    if s.startswith('file://'):
+                        s = s[len('file://'):]
+                    if os.path.isfile(s) and os.path.realpath(s) == real and x.name() not in keys:
+                        keys.append(x.name())
+                except Exception:
+                    pass
+            return keys
+
+        def _delete():
+            items = listWidget.selectedItems()
+            if not items:
+                return
+            paths = [it.data(Qt.UserRole) for it in items]
+            names = [os.path.relpath(p, root) for p in paths]
+            loaded = sorted(set(k for p in paths for k in _loadedKeysFor(p)))
+            msg = "Apagar %d arquivo(s) do disco?\n\n%s" % (len(paths), "\n".join(names))
+            if loaded:
+                msg += ("\n\nCamadas no mapa que serao descarregadas: %s"
+                        % ", ".join(LAYER_ORDER_LABELS.get(k, k) for k in loaded))
+            if QMessageBox.question(dlg, title, msg, QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) != QMessageBox.Yes:
+                return
+            for k in loaded:
+                self._unloadLayer(k)
+            if loaded:
+                self.showVisibleMapLayers()
+            errors = []
+            forgot = False
+            for p in paths:
+                try:
+                    if getattr(self, 'cmp_file', None) and \
+                            os.path.realpath(self.cmp_file) == os.path.realpath(p):
+                        self.cmp_file = None
+                    os.remove(p)
+                    for suf in ('-wal', '-shm', '-journal'):
+                        if os.path.exists(p + suf):
+                            os.remove(p + suf)
+                    files.remove(p)
+                    for k, meta in list(self.designLayerPaths.items()):
+                        if (meta or {}).get('path') and \
+                                os.path.realpath(meta['path']) == os.path.realpath(p):
+                            del self.designLayerPaths[k]
+                            forgot = True
+                except OSError as e:
+                    errors.append("%s: %s" % (os.path.relpath(p, root), e))
+            # subfolders left empty
+            for d, _subs, _names in sorted(os.walk(root), key=lambda w: -len(w[0])):
+                if d != root:
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        pass
+            if forgot:
+                self._saveParams()
+            _fill()
+            if errors:
+                QMessageBox.warning(dlg, title,
+                    "Alguns arquivos nao puderam ser apagados:\n" + "\n".join(errors))
+
+        btnRow = QHBoxLayout()
+        deleteBtn = QPushButton("Delete")
+        deleteBtn.clicked.connect(_delete)
+        btnRow.addWidget(deleteBtn)
+        btnRow.addStretch()
+        closeBtn = QPushButton("Close")
+        closeBtn.clicked.connect(dlg.close)
+        btnRow.addWidget(closeBtn)
+        vbox.addLayout(btnRow)
+        dlg.exec_()
+
     def manageRasters(self):
         """ Layers > raster files > Manage Rasters... -- lists the
         fold_map_*.gpkg files saved to output_dir/RASTER by computeFoldMap
@@ -13288,7 +13480,12 @@ class MainWindow(QMainWindow):
         GPKG/<name>.gpkg from before the GPKG_in/GPKG_out split). """
         meta = self.designLayerPaths.get(layer_name)
         if meta and meta.get('path'):
-            return meta['path']
+            # only a file inside the CURRENT output_dir's GPKG_out (or the
+            # legacy GPKG/) counts -- a path recorded when the project
+            # pointed elsewhere would load a file that isn't in GPKG_out
+            if self._insideGpkgOut(meta['path']):
+                return meta['path']
+            return None
         if getattr(self, 'currentProjectPath', None):
             return None
         path = os.path.join(self._gpkgDir(), "%s.gpkg" % layer_name)
@@ -13297,6 +13494,28 @@ class MainWindow(QMainWindow):
             if os.path.exists(legacy):
                 return legacy
         return path
+
+    def _insideGpkgOut(self, path):
+        """ True if path is under output_dir/GPKG_out or the legacy
+        output_dir/GPKG folder. """
+        try:
+            real = os.path.realpath(path)
+            for d in (os.path.join(self.output_dir, GPKG_OUT_SUBDIR),
+                      os.path.join(self.output_dir, GPKG_LEGACY_SUBDIR)):
+                d = os.path.realpath(d)
+                if real == d or real.startswith(d + os.sep):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _recordedDesignPathOutside(self, layer_name):
+        """ The path this project recorded for layer_name when it lies
+        OUTSIDE the current GPKG_out (see _designGpkgPath), else None --
+        so the message can say why it wasn't loaded. """
+        meta = self.designLayerPaths.get(layer_name) or {}
+        p = meta.get('path')
+        return p if p and not self._insideGpkgOut(p) else None
 
     def _recordDesignLayer(self, layer_name, path, meta=None):
         """ Remember, in the project, which file is this project's
@@ -13508,7 +13727,15 @@ class MainWindow(QMainWindow):
         friendly = {'nodes': 'Nodes', 'shots': 'Shots', 'sail': 'Sail Lines'}.get(layer_name, layer_name)
         path = self._designGpkgPath(layer_name)
         if not path:
-            QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly, self._noDesignLayerMsg(friendly))
+            fora = self._recordedDesignPathOutside(layer_name)
+            if fora:
+                QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly,
+                    "O projeto aponta para um arquivo fora do GPKG_out atual:\n%s\n\n"
+                    "GPKG_out atual: %s\n\nNada foi carregado. Gere a camada pelo Design "
+                    "de novo, ou carregue esse arquivo por Layers > GeoPackage."
+                    % (fora, self._gpkgDir()))
+            else:
+                QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly, self._noDesignLayerMsg(friendly))
             return
         if not os.path.exists(path):
             QMessageBox.warning(self, "Load %s (GPKG_out)" % friendly,
