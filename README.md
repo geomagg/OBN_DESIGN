@@ -32,7 +32,7 @@ O executável `map` chama `Map.py`, que inicializa o ambiente QGIS (`app.initQgi
 | `info_tool.py` | Versão antiga/duplicada do `infoTool` — não é usada (o app importa de `map_tool.py`); pode ser removida |
 | `icons.py` / `icons.qrc` | Recursos Qt compilados: TODOS os ícones da toolbar/menus ficam listados em `icons.qrc` e são acessados como `:/icons/<nome>.png`. Depois de adicionar ou trocar um PNG, listar no `icons.qrc` e rodar `./icon.sh` (`pyrcc5 icons.qrc -o icons.py`) |
 | `map.spec` | Spec do PyInstaller, se for gerar um executável empacotado |
-| `ICONS/logo.png` | Logo (hoje o da PRIO; troque o arquivo para mudar) — usado como overlay no canto **inferior esquerdo** do canvas do mapa (reposicionado automaticamente ao redimensionar a janela ou abrir/fechar a legenda de fold/azimuth), no Shooting Diagram e embutido automaticamente (base64) no cabeçalho do Survey Report. Pode ser trocado por projeto pela chave `"logo"` do JSON (caminho absoluto ou relativo à pasta do programa). Sem ele, usa `ICONS/gisis_logo.png` |
+| `ICONS/logo.png` | Logo neutro do OBN Design, usado quando o projeto não tem logo próprio (o logo e o ícone de cada cliente vêm da pasta do projeto: imagem com "logo" no nome, ou a única imagem, e imagem com "icon" no nome) — usado como overlay no canto **inferior esquerdo** do canvas do mapa (reposicionado automaticamente ao redimensionar a janela ou abrir/fechar a legenda de fold/azimuth), no Shooting Diagram e embutido automaticamente (base64) no cabeçalho do Survey Report. Pode ser trocado por projeto pela chave `"logo"` do JSON (caminho absoluto ou relativo à pasta do programa). Sem ele, usa `ICONS/gisis_logo.png` |
 | `ICONS/logo_icon.png` | Ícone quadrado da janela e do lançador `.desktop` (barra de tarefas do GNOME). Pode ser trocado por projeto pela chave `"icon"` do JSON; o programa atualiza o `Icon=` do lançador, e a mudança aparece na próxima abertura |
 | `colorbar.png` | Ícone (gradiente jet) usado nos botões de escala de cor/legenda do Fold Map (Layer Preferences e toolbar) |
 | `nodes.txt`, `shots.txt`, `sail.txt`, `grid.txt`, `pol2.txt`, `polshot.txt`/`pol3.txt` | Arquivos de dados (ver formato abaixo) |
@@ -87,7 +87,7 @@ Recarregar qualquer camada (nodes, shots, sail, grid, polígonos) **substitui** 
 
 ## Assistente Claude (botão na toolbar)
 
-O botão **Claude** (círculo azul com estrela, depois dos snapshots) abre uma
+O botão **Claude** (capacete amarelo, depois dos snapshots) abre uma
 janela de conversa. O pedido é enviado ao **Claude Code** instalado na
 máquina (`claude --print`, com o login de quem roda o app, sem chave de API),
 junto com o desenho aberto: JSON do projeto, Input/Output directory, CRS,

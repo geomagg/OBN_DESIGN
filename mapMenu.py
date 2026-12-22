@@ -432,8 +432,9 @@ PARAMS_FILENAME = "obn_design_params.json"
 # Logo image, in the ICONS folder next to mapMenu.py -- used as the
 # window/taskbar icon, as a corner overlay on the map canvas, in the
 # Shooting Diagram and in the Survey Report. The first file of
-# LOGO_FILENAMES that exists wins (ICONS/logo.png -- currently the PRIO
-# logo; replace the file to change it -- falling back to GISIS). If
+# LOGO_FILENAMES that exists wins (ICONS/logo.png -- the app's own neutral
+# OBN Design logo; each client's logo comes from the project folder,
+# see _workDirLogoIcon -- falling back to GISIS). If
 # none exists, the app runs normally with no logo shown (see
 # __init__/initUI). The square taskbar icon used by the .desktop
 # launcher is ICONS/logo_icon.png.
@@ -447,9 +448,9 @@ ICON_FILENAME = "ICONS/logo_icon.png"
 REPORT_LOGO_URL = "gisislogo.png"
 # Max height/width (px) of the logo overlay in the bottom-left corner of
 # the map -- the logo is scaled to fit inside this box keeping its aspect
-# ratio, so a wide logo (PRIO) doesn't cover half the canvas.
+# ratio, so a wide logo doesn't cover half the canvas.
 LOGO_HEIGHT_PX = 110
-LOGO_MAX_WIDTH_PX = 320
+LOGO_MAX_WIDTH_PX = 480
 # Icon size (px) of the Nodes/Shots/Diagram/Fold/Simulation/Report
 # buttons on the right side of the toolbar (the rest uses the default)
 TOOLBAR_BIG_ICON_PX = 40
@@ -5415,18 +5416,14 @@ class MainWindow(QMainWindow):
     # Claude (assistente_claude.py)
     # ------------------------------------------------------------------
     def _iconeBotaoClaude(self):
-        """ O botao Claude mostra o icone do cliente do projeto aberto
-        (o "icon" do JSON, ou o logo se nao houver icone -- ver
-        _applyLogoSettings); sem nenhum dos dois, ICONS/assistente.png.
-        Chamado ao criar o botao e a cada projeto aberto. """
+        """ O botao Claude usa sempre ICONS/assistente.png (um capacete),
+        o mesmo em todo projeto -- o logo/icone do cliente fica na janela,
+        no mapa e nos relatorios. """
         act = getattr(self, 'actionClaude', None)
         if act is None:
             return
-        icone = getattr(self, 'iconeProjeto', None)
-        if not icone or not os.path.isfile(icone):
-            icone = os.path.join(os.path.dirname(os.path.realpath(__file__)),
-                                 'ICONS', 'assistente.png')
-        act.setIcon(QIcon(icone))
+        act.setIcon(QIcon(os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                       'ICONS', 'assistente.png')))
 
     def abrirClaude(self):
         """ Botao Claude: abre (ou traz para frente) a janela de conversa. """
@@ -7592,6 +7589,9 @@ class MainWindow(QMainWindow):
 
         self.currentProjectPath = None
         self._projectOpened = False
+        self.logoSetting = LOGO_FILENAMES[0]   # no explicit logo/icon in a new project
+        self.iconSetting = ICON_FILENAME
+        self._applyLogoSettings()   # the previous project's client logo goes away
         self._saveParams()   # no project to reopen at the next startup
 
         self._updateProjectNameLabel()
@@ -8216,6 +8216,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Diretorio de Trabalho",
                 "Diretorio invalido, mantendo o anterior:\n%s" % self.output_dir)
 
+        self._applyLogoSettings()   # logo/icon of the chosen folder
         self._saveParams()
 
     def setWorkDir(self):
@@ -8237,6 +8238,7 @@ class MainWindow(QMainWindow):
         if new_dir:
             self.input_dir = new_dir
             self.output_dir = new_dir
+            self._applyLogoSettings()   # logo/icon of the new folder
             self._saveParams()
             self._tryAutoLoadCMPCache(notify=True)
 
